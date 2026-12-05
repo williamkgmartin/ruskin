@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ruskin-train"
+version = "0.1.0"
+description = "Fast low-VRAM LoRA fine-tuning of MoE models straight from GGUF with GPU/RAM/NVMe expert streaming"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [{ name = "William Martin" }]
+keywords = ["moe", "lora", "qlora", "gguf", "fine-tuning", "triton", "qwen4", "inkling"]
+dependencies = [
+    "torch>=2.5",
+    "triton>=3.0",
+    "transformers>=4.48",
+    "flash-linear-attention",
+    "numpy>=1.26",
+    "psutil>=5.9",
+    "gguf>=0.17.0",
+    "safetensors>=0.4",
+    "tokenizers>=0.20",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "peft>=0.14", "pyarrow>=17.0"]
+datasets = ["datasets>=3.0", "pyarrow>=17.0"]
+wandb = ["wandb>=0.18"]
+
+[project.scripts]
+ruskin = "ruskin.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["ruskin"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

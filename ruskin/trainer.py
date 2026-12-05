@@ -1,0 +1,659 @@
+"""Main training engine for ruskin (library API + CLI backend).
+
+Handles Qwen4-35B, Inkling 2 Mini, Qwen3.5/3.6 (35B/122B/397B), Qwen3-Next, and Qwen3-MoE directly from GGUF,
+with automatic hardware planning, dynamic NVMe telemetry, checkpoint/resume, and optional WandB logging.
+"""
+from __future__ import annotations
+
+import glob
+import json
+import math
+import os
+import random
+import signal
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import psutil
+import torch
+
+from . import ggml
+from .arch.model import (
+    Model,
+    Timer,
+    layer_major_eval,
+    layer_major_step,
+    lm_loss,
+    load_lora_state,
+    row_losses,
+    save_lora_state,
+)
+from .data import encode_chat, load_hf_dataset, load_jsonl, load_tokenizer
+from .gguf_file import GGUFModel
+from .kernels import f16 as f16_mod
+from .planner import auto_plan, detect_hardware, format_plan, inspect_gguf
+from .runtime.host_tier import HostTier
+from .runtime.offload_adam import OffloadAdamW
+from .runtime.prefix_cache import PrefixCacheReader, build_prefix_cache, make_indexed_step
+from .runtime.streaming import StreamingExperts
+from .select import select as select_experts, share as select_share
+
+
+def _nvme_block_dev(path: str) -> str | None:
+    """Resolve the NVMe block device name backing ``path`` (e.g. ``nvme0n1``), or None if not NVMe."""
+    try:
+        st = os.stat(path)
+        maj, min_ = os.major(st.st_dev), os.minor(st.st_dev)
+        sys_dev = os.path.realpath(f"/sys/dev/block/{maj}:{min_}")
+        name = os.path.basename(sys_dev)
+        # Partition (e.g. nvme0n1p2) -> parent block device (nvme0n1)
+        parent = os.path.basename(os.path.dirname(sys_dev))
+        if parent.startswith("nvme"):
+            return parent
+        return name if name.startswith("nvme") else None
+    except OSError:
+        return None
+
+
+def _nvme_read_gb(dev: str | None) -> float:
+    if not dev:
+        return float("nan")
+    try:
+        return int(open(f"/sys/block/{dev}/stat").read().split()[2]) * 512 / 1e9
+    except OSError:
+        return float("nan")
+
+
+def _nvme_temp_c(dev: str | None) -> float:
+    if not dev:
+        return float("nan")
+    ctrl = dev.split("n")[0] if "n" in dev else "nvme0"
+    for f in glob.glob(f"/sys/class/nvme/{ctrl}/hwmon*/temp1_input"):
+        try:
+            return int(open(f).read()) / 1000.0
+        except OSError:
+            pass
+    return float("nan")
+
+
+def _on_ac() -> bool | None:
+    for d in Path("/sys/class/power_supply").glob("*"):
+        try:
+            if (d / "type").read_text().strip() == "Mains":
+                return (d / "online").read_text().strip() == "1"
+        except OSError:
+            pass
+    return None
+
+
+def _rss_anon_gb() -> float:
+    try:
+        for line in open("/proc/self/status"):
+            if line.startswith("RssAnon:"):
+                return int(line.split()[1]) / (1 << 20)
+    except OSError:
+        pass
+    return float("nan")
+
+
+@torch.no_grad()
+def head_argmax(model: Model, h: torch.Tensor, chunk: int = 16384, blocks=None) -> torch.Tensor:
+    hf = model.final_hidden(h, blocks=blocks).float()
+    best_v = torch.full((hf.shape[0],), -float("inf"), device=h.device)
+    best_i = torch.zeros(hf.shape[0], dtype=torch.long, device=h.device)
+    head = model.head
+    raw = head.raw.view(-1, ggml.row_bytes(head.qtype, head.k))
+    V = model.c.unpadded_vocab if (0 < model.c.unpadded_vocab < raw.shape[0]) else raw.shape[0]
+    for v0 in range(0, V, chunk):
+        v1 = min(V, v0 + chunk)
+        z = hf @ ggml.dequantize(raw[v0:v1], head.qtype, head.k, torch.float32).t()
+        v, i = z.max(-1)
+        better = v > best_v
+        best_v, best_i = torch.where(better, v, best_v), torch.where(better, i + v0, best_i)
+    return best_i
+
+
+def evaluate(model: Model, provider, examples, tokens_per_micro: int, pad_id: int, micro_cost: int = 256,
+             token_mean: bool = False, cache: PrefixCacheReader | None = None) -> dict:
+    micros, micro_ex_ids = make_indexed_step(examples, list(range(len(examples))), tokens_per_micro, pad_id, token_mean, micro_cost)
+    stats = {"correct": 0, "tokens": 0, "exact": 0, "n": 0}
+    dev = model._device
+
+    def loss_fn(m, h, blocks=None):
+        mb = micros[m]
+        loss, _ = lm_loss(model, h, mb.ids, mb.weights, grad=False, blocks=blocks)
+        w = mb.weights[:, 1:].to(dev)
+        mask = w > 0
+        b_masked = [b[:, :-1][mask] for b in blocks] if blocks is not None else None
+        pred = head_argmax(model, h[:, :-1][mask], blocks=b_masked)
+        ok = torch.zeros_like(w, dtype=torch.bool)
+        ok[mask] = pred == mb.ids[:, 1:].to(dev)[mask]
+        stats["correct"] += ok.sum().item()
+        stats["tokens"] += mask.sum().item()
+        stats["exact"] += ((ok | ~mask).all(1)).sum().item()
+        stats["n"] += mask.shape[0]
+        return loss
+
+    loss, i = 0.0, 0
+    while i < len(micros):
+        j, n = i, 0
+        while j < len(micros) and (j == i or n + micros[j].ids.numel() <= 16384):
+            n += micros[j].ids.numel()
+            j += 1
+        fn = (lambda m, h, blks=None, i=i: loss_fn(i + m, h, blks)) if model.c.arch == "inkling2_loop" else (lambda m, h, i=i: loss_fn(i + m, h))
+        inputs = ([cache.load_microbatch(ex_ids) for ex_ids in micro_ex_ids[i:j]]
+                  if cache is not None else [mb.ids for mb in micros[i:j]])
+        loss = loss + layer_major_eval(model, inputs, fn, provider, batched_ffn=True, pad_id=pad_id,
+                                       lengths=[mb.lengths for mb in micros[i:j]])
+        i = j
+    return {
+        "eval_loss": float(loss),
+        "eval_tok_acc": stats["correct"] / max(1, stats["tokens"]),
+        "eval_exact": stats["exact"] / max(1, stats["n"]),
+    }
+
+
+@dataclass
+class TrainConfig:
+    model: str
+    data: str
+    out: str
+    eval_data: str = ""
+    preset: str = "exact"
+    thinking: bool = False
+    layers: int = 0
+    steps: int = 0
+    epochs: float = 0.0
+    examples: int = 0  # 0 = auto from tokens_per_step
+    tokens_per_step: int = 0  # 0 = auto from planner
+    tokens_per_micro: int = 0
+    max_examples: int = 0
+    max_len: int = 1024
+    lr: float = 2e-4
+    warmup: int = 10
+    rank: int = 16
+    alpha: float = 32.0
+    token_mean: bool = False
+    micro_cost: int = 256
+    # Optional explicit hardware overrides (None / 0 = auto from planner)
+    max_ram_gb: float = 0.0
+    max_vram_gb: float = 0.0
+    slots: int = 0
+    reserve_gb: float = 0.0
+    dense_offload: bool | None = None
+    host_cache_gb: float | None = None
+    pin_gguf: bool | None = None
+    opt_cpu: bool | None = None
+    use_f16: bool | None = None
+    act_device: str = ""
+    act_quant: str = ""
+    recompute_mids: bool | None = None
+    moe_chunk: int = 0
+    disk_threads: int = 8
+    # Routed expert LoRA
+    expert_lora_k: int = 0
+    expert_lora_rank: int = 16
+    expert_lora_select: str = "top"
+    profile_n: int = 128
+    expert_lora_from: str = ""
+    routing_from: str = ""
+    # Approximation overrides (None = use preset)
+    bwd_topk_mass: int | None = None
+    fwd_topm: int | None = None
+    train_topk: int | None = None
+    sel_bp: float | None = None
+    sel_mode: str = ""
+    prefix_cache_layer: int | None = None
+    prefix_cache_dir: str = ""
+    # Checkpointing & eval
+    eval_every: int = 50
+    eval_n: int = 64
+    save_every: int = 50
+    ckpt_every: int = 0
+    resume: bool = False
+    init_lora: str = ""
+    seed: int = 0
+    wandb_project: str = ""
+
+
+def _load_examples(cfg: TrainConfig, tok):
+    if cfg.data.startswith("hf:"):
+        rows = load_hf_dataset(cfg.data, max_examples=cfg.max_examples)
+    else:
+        rows = load_jsonl(cfg.data)
+    rng = random.Random(cfg.seed)
+    rng.shuffle(rows)
+    if cfg.eval_data:
+        held_rows = load_hf_dataset(cfg.eval_data, max_examples=cfg.eval_n) if cfg.eval_data.startswith("hf:") else load_jsonl(cfg.eval_data)[: cfg.eval_n]
+    else:
+        n_eval = min(cfg.eval_n, max(0, len(rows) // 10))
+        held_rows, rows = rows[:n_eval], rows[n_eval:]
+    if cfg.max_examples > 0:
+        rows = rows[: cfg.max_examples]
+    enc = lambda r: encode_chat(tok, r, enable_thinking=cfg.thinking)
+    train = [t for t in map(enc, rows) if len(t[0]) <= cfg.max_len and len(t[0]) > t[1]]
+    test = [t for t in map(enc, held_rows) if len(t[0]) <= cfg.max_len and len(t[0]) > t[1]]
+    if len(train) < len(rows):
+        print(f"filtered {len(rows) - len(train)} training examples (> --max-len {cfg.max_len} or empty completion)", flush=True)
+    assert train, "no training examples left after filtering"
+    return train, test
+
+
+def run_train(cfg: TrainConfig) -> dict:
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    out = Path(cfg.out).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
+    ckpt_path = out / "ckpt.pt"
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False) if cfg.resume and ckpt_path.exists() else None
+    if ckpt is not None and (cfg.expert_lora_k or cfg.expert_lora_from):
+        cfg.expert_lora_from = str(out / "expert_lora.json")
+
+    torch.manual_seed(cfg.seed)
+    random.seed(cfg.seed)
+
+    g = GGUFModel(cfg.model)
+    tok = load_tokenizer(g.path)
+    pad = tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0)
+    train, test = _load_examples(cfg, tok)
+
+    total_layers = cfg.layers or g.config.n_layers
+    hw = detect_hardware()
+    fp = inspect_gguf(g, list(range(total_layers)))
+    plan = auto_plan(
+        fp, hw, preset=cfg.preset, max_ram_gb=cfg.max_ram_gb, max_vram_gb=cfg.max_vram_gb,
+        tokens_per_step=cfg.tokens_per_step, rank=cfg.rank, expert_lora_k=cfg.expert_lora_k,
+    )
+
+    # Apply explicit user overrides cleanly on top of auto-plan
+    use_f16 = plan.use_f16 if cfg.use_f16 is None else cfg.use_f16
+    dense_offload = plan.dense_offload if cfg.dense_offload is None else cfg.dense_offload
+    host_cache_gb = plan.host_cache_gb if cfg.host_cache_gb is None else cfg.host_cache_gb
+    pin_gguf = plan.pin_gguf if cfg.pin_gguf is None else cfg.pin_gguf
+    opt_cpu = plan.opt_cpu if cfg.opt_cpu is None else cfg.opt_cpu
+    act_device = cfg.act_device or plan.act_device
+    act_quant = cfg.act_quant or plan.act_quant
+    recompute_mids = plan.recompute_mids if cfg.recompute_mids is None else cfg.recompute_mids
+    reserve_gb = cfg.reserve_gb or plan.reserve_gb
+    tokens_per_micro = cfg.tokens_per_micro or plan.tokens_per_micro
+    moe_chunk = cfg.moe_chunk or plan.moe_chunk
+    bwd_topk_mass = plan.bwd_topk_mass if cfg.bwd_topk_mass is None else cfg.bwd_topk_mass
+    fwd_topm = plan.fwd_topm if cfg.fwd_topm is None else cfg.fwd_topm
+    train_topk = plan.train_topk if cfg.train_topk is None else cfg.train_topk
+    sel_bp = plan.sel_bp if cfg.sel_bp is None else cfg.sel_bp
+    sel_mode = cfg.sel_mode or plan.sel_mode
+    prefix_K = plan.prefix_cache_layer if cfg.prefix_cache_layer is None else cfg.prefix_cache_layer
+    if g.config.arch == "inkling2_loop" and prefix_K > 0:
+        raise ValueError("--prefix-cache-layer is not supported for looped architecture inkling2_loop")
+
+    f16_mod.set_enabled(use_f16)
+    mean_len = sum(len(t[0]) for t in train) / len(train)
+    target_tps = cfg.tokens_per_step or plan.tokens_per_step
+    examples_per_step = cfg.examples or max(1, min(len(train), round(target_tps / max(1.0, mean_len))))
+    if cfg.steps > 0:
+        total_steps = cfg.steps
+    elif cfg.epochs > 0:
+        total_steps = max(1, math.ceil(cfg.epochs * len(train) / examples_per_step))
+    else:
+        total_steps = max(1, math.ceil(len(train) / examples_per_step))
+
+    print(format_plan(fp, hw, plan), flush=True)
+    print(f"Dataset  : {len(train)} train (mean {mean_len:.0f} tok), {len(test)} eval | "
+          f"{examples_per_step} ex/step (~{examples_per_step * mean_len:.0f} tok/step) x {total_steps} steps", flush=True)
+
+    saved_args = {
+        **cfg.__dict__,
+        "resolved_plan": plan.to_dict(),
+        "examples_per_step": examples_per_step,
+        "total_steps": total_steps,
+    }
+    (out / ("args_resume.json" if ckpt is not None else "args.json")).write_text(json.dumps(saved_args, indent=2))
+
+    routing_data = None
+    routing_src = cfg.routing_from or (
+        str(Path(cfg.expert_lora_from).with_name("routing.pt"))
+        if cfg.expert_lora_from and Path(cfg.expert_lora_from).with_name("routing.pt").exists()
+        else ""
+    )
+    if routing_src:
+        routing_data = torch.load(routing_src, map_location="cpu", weights_only=False)
+
+    train_cache: PrefixCacheReader | None = None
+    eval_cache: PrefixCacheReader | None = None
+    if prefix_K > 0:
+        cache_dir = Path(cfg.prefix_cache_dir) if cfg.prefix_cache_dir else (out / f"prefix_cache_l{prefix_K}")
+        meta_key = {
+            "gguf_name": Path(g.path).name,
+            "shard_sizes": [Path(p).stat().st_size for p in g.shards],
+            "prefix_layer": prefix_K,
+            "data": cfg.data,
+            "max_examples": cfg.max_examples,
+            "eval_n": cfg.eval_n,
+            "max_len": cfg.max_len,
+            "seed": cfg.seed,
+        }
+        build_prefix_cache(
+            g, prefix_K, cache_dir, meta_key, train, test, pad,
+            n_slots=cfg.slots, reserve_gb=reserve_gb, dense_offload=dense_offload,
+            host_cache_gb=host_cache_gb, disk_threads=cfg.disk_threads, moe_chunk=moe_chunk,
+            tokens_per_micro=tokens_per_micro, micro_cost=cfg.micro_cost,
+            batch_tokens=max(16384, moe_chunk),
+            routing_counts=routing_data.get("counts") if routing_data else None,
+            ple_cache_mb=plan.ple_cache_mb, ple_ram_resident=plan.ple_ram_resident,
+        )
+        train_cache = PrefixCacheReader(cache_dir, "train")
+        eval_cache = PrefixCacheReader(cache_dir, "eval") if test else None
+
+    layers = list(range(prefix_K, total_layers))
+    t0 = time.perf_counter()
+    model = Model(
+        g, layers, rank=cfg.rank, dtype=torch.bfloat16, dense_offload=dense_offload,
+        ple_cache_mb=plan.ple_cache_mb, ple_ram_resident=plan.ple_ram_resident,
+    )
+    for mod in model.modules():
+        if getattr(mod, "rank", 0):
+            mod.scale = cfg.alpha / mod.rank
+    for L in model.layers:
+        L.mlp.token_chunk = moe_chunk
+        L.mlp.bwd_topk_mass = bwd_topk_mass
+        L.mlp.train_topk = train_topk
+    torch.cuda.synchronize()
+    print(f"model built in {time.perf_counter() - t0:.1f}s, VRAM {torch.cuda.memory_allocated() / (1 << 30):.2f} GiB, "
+          f"LoRA params {sum(p.numel() for p in model.lora_parameters()) / 1e6:.1f}M", flush=True)
+
+    free_vram, _ = torch.cuda.mem_get_info()
+    slot_bytes = max(sum(g.expert_slices(l, p)[0].shape[1] for p in ("gate", "up", "down")) for l in layers)
+    slot_bytes = (slot_bytes + 255) // 256 * 256
+    c = g.config
+    expert_lora_bytes = 16 * cfg.expert_lora_k * len(layers) * cfg.expert_lora_rank * (2 * c.hidden + 3 * c.expert_dim)
+    max_slots = len(layers) * c.n_experts
+    n_slots = cfg.slots or min(max_slots, max(c.top_k * 2, int((free_vram - reserve_gb * (1 << 30) - expert_lora_bytes) // slot_bytes)))
+
+    host = None
+    if host_cache_gb > 0:
+        h0 = HostTier(g, layers, n_slots=1, threads=cfg.disk_threads)
+        hsb = h0.slot_bytes
+        h0.close()
+        host = HostTier(g, layers, n_slots=max(c.top_k * 2, int(host_cache_gb * 1e9 // hsb)), threads=cfg.disk_threads)
+        print(f"host tier: {host.n_slots} slots ({host.nbytes / 1e9:.1f} GB pinned, "
+              f"{host.n_slots / c.n_experts:.1f} layers)", flush=True)
+
+    provider = StreamingExperts(g, layers, n_slots=n_slots, host=host, pin_gguf=pin_gguf)
+    model.set_experts(provider)
+    print(f"expert pool: {n_slots}/{max_slots} slots ({n_slots * provider.slot_bytes / (1 << 30):.2f} GiB)", flush=True)
+
+    # Optional routed-expert LoRA selection
+    profile_gates = None
+    if cfg.expert_lora_from:
+        sel = json.loads(Path(cfg.expert_lora_from).read_text())
+        for L in model.layers:
+            L.mlp.add_expert_lora(sel["layers"][str(L.layer)]["experts"], sel["rank"], cfg.alpha)
+        (out / "expert_lora.json").write_text(json.dumps(sel))
+    elif cfg.expert_lora_k > 0:
+        n_prof = min(cfg.profile_n, len(train))
+        prof, prof_ids = make_indexed_step([train[i] for i in range(n_prof)], list(range(n_prof)),
+                                           tokens_per_micro, pad, cfg.token_mean, cfg.micro_cost)
+        for L in model.layers:
+            L.mlp.route_counts = torch.zeros(c.n_experts, dtype=torch.long, device="cuda")
+            L.mlp.route_gates = torch.zeros(c.n_experts, dtype=torch.float32, device="cuda")
+        for i in range(0, len(prof), 4):
+            p_inputs = ([train_cache.load_microbatch(ex_ids) for ex_ids in prof_ids[i:i + 4]]
+                        if train_cache is not None else [mb.ids for mb in prof[i:i + 4]])
+            layer_major_eval(model, p_inputs, lambda m, h, *_: torch.zeros((), device="cuda"), provider,
+                             batched_ffn=True, pad_id=pad, lengths=[mb.lengths for mb in prof[i:i + 4]])
+        counts = {L.layer: L.mlp.route_counts.cpu() for L in model.layers}
+        gates = {L.layer: L.mlp.route_gates.cpu() for L in model.layers}
+        profile_gates = gates
+        for L in model.layers:
+            L.mlp.route_counts = L.mlp.route_gates = None
+        torch.save({"counts": counts, "gates": gates}, out / "routing.pt")
+        model.seed_active_experts(counts)
+        chosen, erank = select_experts(counts, gates, cfg.expert_lora_select, cfg.expert_lora_k, cfg.expert_lora_rank, cfg.seed)
+        for L in model.layers:
+            L.mlp.add_expert_lora(chosen[L.layer], erank, cfg.alpha)
+        sel = {l: {"experts": e, "share": counts[l][e].sum().item() / max(1, counts[l].sum().item())} for l, e in chosen.items()}
+        (out / "expert_lora.json").write_text(json.dumps({"rule": cfg.expert_lora_select, "rank": erank, "layers": sel}))
+        print(f"expert LoRA ({cfg.expert_lora_select}, r={erank}): {sum(len(e) for e in chosen.values())} experts, "
+              f"{select_share(counts, chosen):.1%} routed share", flush=True)
+
+    if routing_data is not None and "counts" in routing_data:
+        model.seed_active_experts(routing_data["counts"])
+
+    need_step1_topm = False
+    if 0 < fwd_topm < c.n_experts:
+        if routing_data is not None:
+            model.set_fwd_topm(fwd_topm, routing_data.get("gates", routing_data["counts"]))
+        elif profile_gates is not None:
+            model.set_fwd_topm(fwd_topm, profile_gates)
+        else:
+            need_step1_topm = True
+
+    if act_device == "cpu" and model.act_arena is not None:
+        per_layer = 1 if recompute_mids else 2
+        bpe = {"bf16": 2.0, "fp8": 1.005, "int4": 0.54}[act_quant]
+        n_act_layers = len(g.config.schedule()) if g.config.arch == "inkling2_loop" else len(layers)
+        est = int((per_layer * n_act_layers + 2) * c.stream_dim * bpe * 1.25 * examples_per_step * mean_len)
+        model.act_arena.reserve(est)
+
+    if cfg.init_lora:
+        load_lora_state(model, torch.load(cfg.init_lora, map_location="cpu", weights_only=False))
+
+    params = model.lora_parameters()
+    opt = OffloadAdamW(params, lr=cfg.lr, weight_decay=0.0) if opt_cpu else torch.optim.AdamW(params, lr=cfg.lr, weight_decay=0.0)
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt,
+        lambda s: min(1.0, (s + 1) / max(1, cfg.warmup)) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, s / max(1, total_steps))))),
+    )
+
+    wb = None
+    if cfg.wandb_project:
+        import wandb
+        wb = wandb.init(project=cfg.wandb_project, config=saved_args, dir=str(out))
+
+    nvme_dev = _nvme_block_dev(g.path)
+    log = open(out / "log.jsonl", "a")
+    order = list(range(len(train)))
+    random.shuffle(order)
+    proc = psutil.Process()
+    pos, start = 0, 1
+
+    if ckpt is not None:
+        load_lora_state(model, ckpt["lora"])
+        opt.load_state_dict(ckpt["opt"])
+        sched.load_state_dict(ckpt["sched"])
+        order, pos, start = ckpt["order"], ckpt["pos"], ckpt["step"] + 1
+        random.setstate(ckpt["py_rng"])
+        torch.set_rng_state(ckpt["torch_rng"])
+        torch.cuda.set_rng_state(ckpt["cuda_rng"])
+        print(f"resumed from {ckpt_path} at step {ckpt['step']}", flush=True)
+        del ckpt
+
+    def save_ckpt(step):
+        tmp = ckpt_path.with_suffix(".tmp")
+        torch.save({
+            "lora": save_lora_state(model),
+            "opt": opt.state_dict(), "sched": sched.state_dict(),
+            "order": order, "pos": pos, "step": step,
+            "py_rng": random.getstate(), "torch_rng": torch.get_rng_state(), "cuda_rng": torch.cuda.get_rng_state(),
+        }, tmp)
+        os.replace(tmp, ckpt_path)
+
+    def do_eval(step):
+        if not test:
+            return None
+        provider.stats.reset()
+        t = time.perf_counter()
+        r = evaluate(model, provider, test, tokens_per_micro, pad, cfg.micro_cost, cfg.token_mean, cache=eval_cache)
+        r |= {"step": step, "eval_s": time.perf_counter() - t}
+        print("EVAL", json.dumps(r), flush=True)
+        log.write(json.dumps(r) + "\n")
+        log.flush()
+        if wb is not None:
+            wb.log(r, step=step)
+        return r
+
+    if cfg.eval_every and start == 1:
+        do_eval(0)
+
+    stop_sig = [None]
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _on_signal(signum, _frame):
+        if stop_sig[0] is None:
+            stop_sig[0] = signum
+            print(f"\n[signal {signum}] finishing current step and saving checkpoint...", flush=True)
+        else:
+            signal.signal(signal.SIGINT, prev_sigint)
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            raise KeyboardInterrupt if signum == signal.SIGINT else SystemExit(128 + signum)
+
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+    last_rec = {}
+    try:
+        for step in range(start, total_steps + 1):
+            if pos + examples_per_step > len(order):
+                random.shuffle(order)
+                pos = 0
+            batch_indices = order[pos:pos + examples_per_step]
+            batch = [train[i] for i in batch_indices]
+            pos += examples_per_step
+            micros, micro_ex_ids = make_indexed_step(batch, batch_indices, tokens_per_micro, pad, cfg.token_mean, cfg.micro_cost)
+            step_inputs = ([train_cache.load_microbatch(ex_ids) for ex_ids in micro_ex_ids]
+                           if train_cache is not None else [mb.ids for mb in micros])
+            provider.stats.reset()
+            if host is not None:
+                host.stats.reset()
+            if model.dense is not None:
+                model.dense.bytes_h2d = 0
+            torch.cuda.reset_peak_memory_stats()
+            timer = Timer()
+            t = time.perf_counter()
+            disk0 = _nvme_read_gb(nvme_dev)
+            opt.zero_grad(set_to_none=True)
+            mult = [None] * len(micros)
+
+            def select_fn(last):
+                rl = [row_losses(model, h, mb.ids, mb.weights) for h, mb in zip(last, micros)]
+                wsum = [mb.weights.sum(1).to(rl[0].device) for mb in micros]
+                allr = torch.cat(rl)
+                allw = torch.cat(wsum)
+                n = allr.numel()
+                k = max(1, math.ceil(sel_bp * n))
+                if sel_mode == "top":
+                    keep = torch.zeros(n, dtype=torch.bool, device=allr.device)
+                    keep[allr.topk(k).indices] = True
+                    f = torch.where(keep, allw.sum() / allw[keep].sum(), 0.0)
+                else:
+                    l = allr.clamp_min(1e-6)
+                    capped = torch.zeros(n, dtype=torch.bool, device=l.device)
+                    for _ in range(n):
+                        c_val = (k - capped.sum()) / l[~capped].sum()
+                        new = ~capped & (c_val * l >= 1)
+                        if not new.any():
+                            break
+                        capped |= new
+                    p_val = torch.where(capped, torch.ones_like(l), c_val * l).clamp_max(1.0)
+                    keep = torch.rand(n, device=allr.device) < p_val
+                    if not keep.any():
+                        keep[allr.argmax()] = True
+                    f = torch.where(keep, 1.0 / p_val, 0.0)
+                out_rows, o = [], 0
+                for m, r in enumerate(rl):
+                    kk = keep[o:o + r.numel()]
+                    mult[m] = f[o:o + r.numel()].cpu()
+                    out_rows.append(kk.nonzero().flatten().cpu())
+                    o += r.numel()
+                return out_rows
+
+            if g.config.arch == "inkling2_loop":
+                def loss_grad(m, h, blocks=None):
+                    mb = micros[m]
+                    return lm_loss(model, h, mb.ids, mb.weights, grad=True, blocks=blocks)
+            else:
+                def loss_grad(m, h, rows=None):
+                    mb = micros[m]
+                    if rows is None:
+                        return lm_loss(model, h, mb.ids, mb.weights)
+                    return lm_loss(model, h, mb.ids[rows], mb.weights[rows] * mult[m][rows, None])
+
+            if need_step1_topm:
+                for L in model.layers:
+                    L.mlp.route_gates = torch.zeros(c.n_experts, dtype=torch.float32, device="cuda")
+
+            use_select = select_fn if (sel_bp < 1.0 and g.config.arch != "inkling2_loop") else None
+            loss = layer_major_step(
+                model, step_inputs, loss_grad,
+                provider=provider, act_device=act_device, timer=timer, batched_ffn=True, pad_id=pad,
+                lengths=[mb.lengths for mb in micros], recompute_mids=recompute_mids,
+                select=use_select, act_quant=act_quant,
+            )
+
+            if need_step1_topm:
+                step1_gates = {L.layer: L.mlp.route_gates.cpu() for L in model.layers}
+                for L in model.layers:
+                    L.mlp.route_gates = None
+                model.set_fwd_topm(fwd_topm, step1_gates)
+                need_step1_topm = False
+
+            with timer("optim"):
+                gnorm = torch.nn.utils.clip_grad_norm_(params, 1.0)
+                if not torch.isfinite(gnorm):
+                    raise RuntimeError(f"step {step}: non-finite gradient norm")
+                opt.step()
+                sched.step()
+
+            dt = time.perf_counter() - t
+            st = provider.stats
+            provider.tune(dt)
+            ntok = sum(mb.n_tokens for mb in micros)
+            disk_gb = _nvme_read_gb(nvme_dev) - disk0
+            rec = {
+                "step": step, "loss": loss.item(), "grad_norm": gnorm.item(), "lr": sched.get_last_lr()[0],
+                "tokens": ntok, "step_s": dt, "tok_s": ntok / dt,
+                "t_forward": timer.t["forward"], "t_backward": timer.t["backward"], "t_loss": timer.t["loss"],
+                "h2d_gb": st.bytes_h2d / 1e9, "hit_rate": st.hits / max(1, st.hits + st.misses),
+                "peak_vram_gb": torch.cuda.max_memory_allocated() / (1 << 30),
+                "rss_anon_gb": _rss_anon_gb(), "disk_gb": disk_gb, "nvme_c": _nvme_temp_c(nvme_dev),
+                "ac": _on_ac(), "alloc_retries": torch.cuda.memory_stats().get("num_alloc_retries", 0),
+            }
+            last_rec = rec
+            log.write(json.dumps(rec) + "\n")
+            log.flush()
+            if wb is not None:
+                wb.log(rec, step=step)
+            disk_str = f" disk {disk_gb:.1f}GB" if math.isfinite(disk_gb) else ""
+            temp_str = f" nvme {rec['nvme_c']:.0f}C" if math.isfinite(rec["nvme_c"]) else ""
+            print(
+                f"step {step}/{total_steps} loss {rec['loss']:.4f} tok {ntok} {dt:.1f}s {rec['tok_s']:.0f} tok/s "
+                f"h2d {rec['h2d_gb']:.1f}GB hit {rec['hit_rate']:.2f} "
+                f"vram {rec['peak_vram_gb']:.2f}GiB anon {rec['rss_anon_gb']:.1f}GB{disk_str}{temp_str}"
+                + ("" if rec["ac"] is not False else " ON BATTERY"),
+                flush=True,
+            )
+            if cfg.eval_every and step % cfg.eval_every == 0:
+                do_eval(step)
+            stop_file = out / "STOP"
+            stopping = stop_file.exists() or stop_sig[0] is not None
+            if (cfg.save_every and (step % cfg.save_every == 0 or step == total_steps)) or stopping:
+                torch.save(save_lora_state(model), out / "lora.pt")
+            if (cfg.ckpt_every and step % cfg.ckpt_every == 0) or stopping:
+                save_ckpt(step)
+            if stopping:
+                if stop_file.exists():
+                    stop_file.unlink()
+                break
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        log.close()
+        provider.close()
+        model.close()
+        if train_cache is not None:
+            train_cache.close()
+        if eval_cache is not None:
+            eval_cache.close()
+        if wb is not None:
+            wb.finish()
+    return last_rec

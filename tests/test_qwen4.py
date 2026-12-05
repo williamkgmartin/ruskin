@@ -1,0 +1,262 @@
+"""Real-model Qwen4-35B-A3B (``qwen4exp``) verification tests for ruskin.
+
+Automatically skipped if a local Qwen4-35B-A3B GGUF is not available (set ``RUSKIN_QWEN4_GGUF`` to override).
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import gguf
+import numpy as np
+import pytest
+import torch
+
+from ruskin import ggml
+from ruskin.arch.model import Model, layer_major_eval, layer_major_step, lm_loss, save_lora_state
+from ruskin.arch.qwen4 import GatedResidual, ple_hash_rows
+from ruskin.data import load_tokenizer
+from ruskin.gguf_file import GGUFModel
+from ruskin.kernels import f16 as f16_mod
+from ruskin.runtime.streaming import StreamingExperts
+
+GGUF = os.environ.get(
+    "RUSKIN_QWEN4_GGUF",
+    os.path.expanduser("~/models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"),
+)
+LLAMA_TOKENIZE = os.path.expanduser("~/models/engine/llama.cpp-qwen4/build/bin/llama-tokenize")
+KLD_BASE = os.environ.get(
+    "RUSKIN_QWEN4_KLD_BASE",
+    os.path.expanduser("~/dev/expert-cache-lora-finetuning/runs/qwen4/kld_base_512.bin"),
+)
+
+
+@pytest.fixture(scope="module")
+def g():
+    if not os.path.exists(GGUF):
+        pytest.skip(f"Qwen4 GGUF not found at {GGUF} (set RUSKIN_QWEN4_GGUF to run)")
+    return GGUFModel(GGUF)
+
+
+def test_qwen4_gguf_config(g):
+    c = g.config
+    assert c.arch == "qwen4exp"
+    assert c.n_layers == 40
+    assert (c.hidden, c.n_heads, c.n_kv_heads, c.head_dim, c.rope_dim) == (2048, 16, 2, 256, 64)
+    assert (c.n_k_heads, c.n_v_heads, c.k_head_dim, c.v_head_dim) == (16, 32, 128, 128)
+    assert (c.n_experts, c.top_k, c.expert_dim, c.shared_dim) == (256, 8, 512, 512)
+    assert (c.hc_count, c.hc_lowrank, c.stream_dim) == (4, 256, 8192)
+    assert (c.ple_dim, c.ple_layers, c.ple_ngram_size, c.ple_heads_per_ngram, c.ple_conv_kernel) == (2048, (1,), 3, 8, 4)
+
+
+def test_qwen4_iq4_nl_ple_dequant_gpu(g):
+    ref = g.ref("per_layer_token_embd")
+    assert ref.qtype == ggml.IQ4_NL
+    rb = ggml.row_bytes(ref.qtype, ref.k)
+    raw_np = np.array(g.raw_bytes(ref).reshape(-1, rb)[:128], copy=True)
+    got = ggml.dequantize(torch.from_numpy(raw_np).cuda(), ref.qtype, ref.k, torch.float32).cpu()
+    want = torch.from_numpy(
+        gguf.quants.dequantize(raw_np, gguf.GGMLQuantizationType(ref.qtype)).reshape(128, ref.k).astype(np.float32)
+    )
+    assert (got - want).abs().max().item() == 0.0
+
+
+def test_qwen4_tokenizer_parity(g):
+    if not os.path.exists(LLAMA_TOKENIZE):
+        pytest.skip("llama-tokenize binary missing")
+    tok = load_tokenizer(GGUF)
+    prompt = "Explain café crème & 東京 in Python:\ndef f(x):\n    return x * 2  # ok\n"
+    got = tok(prompt, add_special_tokens=False)["input_ids"]
+    res = subprocess.run(
+        [LLAMA_TOKENIZE, "--no-bos", "--ids", "-m", GGUF, "-p", prompt],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    want = [int(tok_id.strip()) for tok_id in res.stdout.strip().strip("[]").split(",") if tok_id.strip()]
+    assert got == want
+
+
+def test_qwen4_ple_hash_parity(g):
+    c = g.config
+    eos = c.ple_eos_token_id
+    ids = torch.tensor([[101, 202, eos, 303, 404, 101], [eos, 5, 6, 7, eos, 9]], dtype=torch.long)
+    got = ple_hash_rows(ids, c.ple_multipliers, c.ple_head_vocab_sizes, c.ple_head_offsets, eos)
+
+    mask64 = (1 << 64) - 1
+
+    def wrap_mul(a: int, b: int) -> int:
+        u = ((a & mask64) * (b & mask64)) & mask64
+        return u - (1 << 64) if u >= (1 << 63) else u
+
+    want = torch.empty_like(got)
+    m0, m1, m2 = c.ple_multipliers
+    heads = len(c.ple_head_vocab_sizes)
+    half = heads // 2
+    for b in range(ids.shape[0]):
+        row_seq = ids[b].tolist()
+        for t in range(ids.shape[1]):
+            prev1 = row_seq[t - 1] if t >= 1 else eos
+            prev2 = eos if prev1 == eos else (row_seq[t - 2] if t >= 2 else eos)
+            bigram = wrap_mul(row_seq[t], m0) ^ wrap_mul(prev1, m1)
+            trigram = bigram ^ wrap_mul(prev2, m2)
+            for h in range(heads):
+                val = bigram if h < half else trigram
+                want[b, t, h] = (val % c.ple_head_vocab_sizes[h]) + c.ple_head_offsets[h]
+    assert torch.equal(got, want)
+
+
+def test_qwen4_gated_residual_cuda_parity(g):
+    torch.manual_seed(0)
+    hc = GatedResidual(g, "blk.0.hc_attn", use_combine=True, device="cuda")
+    r = torch.randn(2, 5, g.config.stream_dim, dtype=torch.float32, device="cuda")
+    x, s = hc.mix(r)
+    y = torch.randn(2, 5, g.config.hidden, dtype=torch.float32, device="cuda")
+    r_out = hc.combine(r, y, s)
+
+    norm_w = g.dequant("blk.0.hc_attn_norm", torch.float32, device="cuda").reshape(-1)
+    di_w = g.dequant("blk.0.hc_attn_down_inject", torch.float32, device="cuda")
+    up_w = g.dequant("blk.0.hc_attn_up", torch.float32, device="cuda")
+    rf = r.unflatten(-1, (g.config.hc_count, g.config.hidden))
+    rn = (rf * torch.rsqrt(rf.pow(2).mean(-1, keepdim=True) + g.config.eps)).flatten(-2) * norm_w
+    di_out = rn @ di_w.t()
+    lora, s_ref = di_out[..., : g.config.hc_lowrank], di_out[..., g.config.hc_lowrank :]
+    gate = torch.nn.functional.silu(lora / g.config.hc_count) @ up_w.t()
+    x_ref = (torch.sigmoid(gate) * rn).unflatten(-1, (g.config.hc_count, g.config.hidden)).mean(-2)
+    r_ref = r + (2.0 * torch.sigmoid(s_ref / g.config.hc_count).unsqueeze(-1) * y.unsqueeze(-2)).flatten(-2)
+
+    assert (x - x_ref).abs().max().item() < 1e-4
+    assert (s - s_ref).abs().max().item() < 1e-4
+    assert (r_out - r_ref).abs().max().item() < 1e-4
+
+
+def test_qwen4_cuda_layer_major_step_parity(g):
+    """Compare layer_major_step (StreamingExperts + DenseOffload + standalone Triton dequant) vs standard autograd."""
+    torch.manual_seed(11)
+    prev_f16 = f16_mod.ENABLED
+    f16_mod.set_enabled(False)
+    layers = [0, 1, 2, 3]
+    ids = torch.tensor([[101, 202, 303, 404, 505, 606, 707, 808]], dtype=torch.long)
+    w = torch.tensor([[0.0, 0.0, 0.2, 0.2, 0.2, 0.2, 0.2, 0.0]], dtype=torch.float32)
+
+    ref = Model(g, layers=layers, rank=4, dtype=torch.float32, head=True, dense_offload=False, device="cuda")
+    prov = StreamingExperts(g, layers, n_slots=128)
+    ref.set_experts(prov)
+    try:
+        with torch.no_grad():
+            h = ref.embed(ids)
+            for l in ref.layers:
+                if l.layer == 3:
+                    hm = l.mix(h, ids=ids)
+                    x, _ = l.mlp_hc.mix(hm.reshape(-1, g.config.stream_dim))
+                    _, idx = l.mlp.route(x)
+                    active_l3 = sorted(set(idx.reshape(-1).tolist()))[:4]
+                h = l(h, ids=ids)
+        ref.layers[-1].mlp.add_expert_lora(active_l3, rank=4, alpha=16.0)
+        with torch.no_grad():
+            for p in ref.lora_parameters():
+                p.normal_(0.0, 0.02)
+        init_sd = {k: v.clone() for k, v in save_lora_state(ref).items()}
+
+        h = ref.embed(ids).detach().requires_grad_()
+        for l in ref.layers:
+            h = l(h, ids=ids)
+        loss_ref, g_h = lm_loss(ref, h.detach(), ids, w, grad=True)
+        h.backward(g_h)
+        ref_grads = {name: p.grad.detach().cpu().clone() for name, p in ref.named_parameters() if p.requires_grad}
+        loss_ref_val = float(loss_ref.item())
+        ref.close()
+        del ref
+        torch.cuda.empty_cache()
+
+        cand = Model(g, layers=layers, rank=4, dtype=torch.float32, head=True, dense_offload=True, device="cuda")
+        cand.set_experts(prov)
+        cand.layers[-1].mlp.add_expert_lora(active_l3, rank=4, alpha=16.0)
+        with torch.no_grad():
+            for name, p in cand.named_parameters():
+                if p.requires_grad:
+                    p.copy_(init_sd[name].to(p.device))
+
+        loss_cand = layer_major_step(
+            cand, [ids], lambda m, h_last: lm_loss(cand, h_last, ids, w, grad=True),
+            provider=prov, act_device="cpu", batched_ffn=True,
+        )
+        assert abs(float(loss_cand.item()) - loss_ref_val) < 1e-4
+
+        for name, p in cand.named_parameters():
+            if not p.requires_grad:
+                continue
+            assert p.grad is not None and torch.isfinite(p.grad).all(), f"bad grad on {name}"
+            g_cand = p.grad.detach().cpu()
+            g_ref = ref_grads[name]
+            rel = (g_cand - g_ref).norm().item() / max(g_ref.norm().item(), 1e-6)
+            assert rel < 1e-3, f"grad mismatch on {name}: rel_l2={rel:.4e}"
+        cand.close()
+    finally:
+        f16_mod.set_enabled(prev_f16)
+        prov.close()
+        torch.cuda.empty_cache()
+
+
+def test_qwen4_full_40_layer_kld_parity(g):
+    """End-to-end 40-layer Qwen4-35B forward KLD parity vs llama.cpp-qwen4 baseline using standalone Triton dequant."""
+    kld_path = Path(KLD_BASE)
+    if not kld_path.exists():
+        pytest.skip(f"KLD baseline not found at {kld_path}")
+
+    raw_file = np.memmap(kld_path, dtype=np.uint8, mode="r")
+    assert bytes(raw_file[:8]) == b"_logits_"
+    n_ctx, n_vocab, n_chunk = (int(v) for v in np.frombuffer(raw_file[8:20].tobytes(), dtype=np.int32))
+    off = 20
+    tokens = np.frombuffer(raw_file[off : off + 4 * n_chunk * n_ctx].tobytes(), dtype=np.int32).reshape(n_chunk, n_ctx)
+    off += 4 * n_chunk * n_ctx
+    first = n_ctx // 2
+    n_score = n_ctx - 1 - first
+    nv = 2 * ((n_vocab + 1) // 2) + 4
+    lp_mm = np.memmap(kld_path, dtype=np.uint16, mode="r", offset=off, shape=(n_chunk * n_score, nv))
+
+    prev_f16 = f16_mod.ENABLED
+    f16_mod.set_enabled(False)
+    model = Model(g, None, rank=0, dtype=torch.bfloat16, head=True)
+    prov = StreamingExperts(g, list(range(g.config.n_layers)), n_slots=1200)
+    model.set_experts(prov)
+    metrics = {}
+    try:
+        ids = [torch.from_numpy(tokens[0].astype("int64"))[None]]
+
+        @torch.no_grad()
+        def fn(m, h):
+            hs = model.final_hidden(h[0, first : n_ctx - 1]).float()
+            head = model.head
+            raw = head.raw.view(-1, ggml.row_bytes(head.qtype, head.k))
+            chunks = []
+            for v0 in range(0, raw.shape[0], 16384):
+                v1 = min(raw.shape[0], v0 + 16384)
+                w = ggml.dequantize(raw[v0:v1], head.qtype, head.k, torch.float32)
+                chunks.append(hs @ w.t())
+            lg = torch.cat(chunks, dim=-1)[:, :n_vocab]
+            logq = torch.log_softmax(lg, dim=-1)
+
+            q = torch.from_numpy(np.array(lp_mm[0:n_score], copy=True)).to(h.device)
+            hdr = q[:, :4].contiguous().view(torch.int16).view(torch.float32)
+            logp = hdr[:, 1:2] + hdr[:, 0:1] * q[:, 4 : 4 + n_vocab].to(torch.int32).float()
+            lk = logp.masked_fill(logp <= -16.0, -float("inf"))
+            p = lk.exp()
+            kl = torch.where(p > 0, p * (lk - logq), torch.zeros_like(p)).sum(dim=-1).clamp_min(0).mean().item()
+            top1 = (logp.argmax(-1) == logq.argmax(-1)).float().mean().item()
+            metrics["kl"] = kl
+            metrics["top1"] = top1
+            return torch.zeros((), device=h.device)
+
+        layer_major_eval(model, ids, fn, prov, batched_ffn=True, lengths=[torch.tensor([n_ctx])])
+    finally:
+        f16_mod.set_enabled(prev_f16)
+        prov.close()
+        model.close()
+        del model
+        torch.cuda.empty_cache()
+
+    print(f"Qwen4-35B 40-layer KLD parity: kl={metrics['kl']:.4e}, top1={metrics['top1']:.4f}")
+    assert metrics["kl"] < 0.05, f"40-layer KLD too high: {metrics}"
+    assert metrics["top1"] > 0.90, f"40-layer top1 too low: {metrics}"

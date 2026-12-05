@@ -1,0 +1,1181 @@
+"""Core MoE decoder layers built straight from GGUF bytes, with LoRA and custom MoE autograd.
+
+Frozen base matrices stay packed as ggml bytes on the GPU and are dequantized on use. Routed experts come from
+an ``ExpertProvider`` (resident or streamed from RAM / NVMe). Supports Qwen3/3.5/3.6/3-Next/4 and Inkling 2 Mini
+(merged gate_up, per-expert global scales, sigmoid+bias routing, and SiTU softcapped SwiGLU).
+"""
+from __future__ import annotations
+
+import collections
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.utils.checkpoint
+
+from .. import ggml, guards
+from .._env import env_bool, env_float, env_int, env_str
+from ..gguf_file import Config, GGUFModel
+from ..kernels import f16 as f16_mod
+from ..kernels.f16 import check_fp16_range, mm_scaled, rowscale16, shared_input, unscale
+
+
+# --------------------------------------------------------------------------------------------- frozen weights + LoRA
+
+DEQ_CACHE = [env_int("DEQ_CACHE", 8)]
+_DEQ: collections.OrderedDict = collections.OrderedDict()
+
+
+class QWeight:
+    """A frozen ``[n, k]`` matrix as raw ggml rows on the GPU."""
+
+    def __init__(self, raw: torch.Tensor, qtype: int, k: int):
+        self.raw, self.qtype, self.k = raw, qtype, k
+        self.n = raw.numel() // ggml.row_bytes(qtype, k)
+
+    @classmethod
+    def load(cls, g: GGUFModel, name: str, device="cuda") -> "QWeight":
+        raw, ref = g.to_gpu_raw(name, device)
+        return cls(raw, ref.qtype, ref.k)
+
+    def get(self, dtype) -> torch.Tensor:
+        if dtype == torch.float16 and f16_mod.ENABLED and not getattr(self, "_f16_checked", False):
+            check_fp16_range(ggml.dequantize(self.raw, self.qtype, self.k, torch.float16), "a dense weight")
+            self._f16_checked = True
+        if not DEQ_CACHE[0] or not self.raw.is_cuda:
+            return ggml.dequantize(self.raw, self.qtype, self.k, dtype)
+        key = (id(self), dtype)
+        hit = _DEQ.get(key)
+        if hit is not None and hit[0] is self.raw:
+            _DEQ.move_to_end(key)
+            return hit[1]
+        w = ggml.dequantize(self.raw, self.qtype, self.k, dtype)
+        _DEQ[key] = (self.raw, w, self)
+        while len(_DEQ) > DEQ_CACHE[0]:
+            _DEQ.popitem(last=False)
+        return w
+
+    @property
+    def nbytes(self) -> int:
+        return self.raw.numel()
+
+
+class _QLinearFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, qw: QWeight):
+        ctx.qw = qw
+        if f16_mod.ENABLED and x.is_cuda and x.dtype != torch.float32:
+            return mm_scaled(x.reshape(-1, x.shape[-1]), qw.get(torch.float16), True, x.dtype, cache=True).view(
+                *x.shape[:-1], -1)
+        return F.linear(x, qw.get(x.dtype))
+
+    @staticmethod
+    def backward(ctx, gy):
+        if f16_mod.ENABLED and gy.is_cuda and gy.dtype != torch.float32:
+            return mm_scaled(gy.reshape(-1, gy.shape[-1]), ctx.qw.get(torch.float16), False, gy.dtype).view(
+                *gy.shape[:-1], -1), None
+        return gy @ ctx.qw.get(gy.dtype), None
+
+
+class QLinear(nn.Module):
+    """Frozen quantized linear layer without LoRA (auto-handled by ``DenseOffload`` via ``self.qw``)."""
+
+    def __init__(self, qw: QWeight):
+        super().__init__()
+        self.qw = qw
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return _QLinearFn.apply(x, self.qw)
+
+
+class LoRALinear(nn.Module):
+    """``x W^T + scale * (x A^T) B^T`` with W frozen and quantized. LoRA params are fp32 masters."""
+
+    def __init__(self, qw: QWeight, rank: int = 0, alpha: float = 32.0):
+        super().__init__()
+        self.qw = qw
+        self.rank = rank
+        if rank:
+            self.A = nn.Parameter(torch.empty(rank, qw.k, device=qw.raw.device))
+            self.B = nn.Parameter(torch.zeros(qw.n, rank, device=qw.raw.device))
+            nn.init.kaiming_uniform_(self.A, a=math.sqrt(5))
+            self.scale = alpha / rank
+
+    def forward(self, x):
+        y = _QLinearFn.apply(x, self.qw)
+        if self.rank:
+            xa = F.linear(x, self.A.to(x.dtype))
+            y = torch.addmm(y.reshape(-1, y.shape[-1]), xa.reshape(-1, self.rank), self.B.to(x.dtype).t(),
+                            alpha=self.scale).view(y.shape)
+        m = GRAD_ROW_MASK[0]
+        if m is not None and y.requires_grad and y.shape[:-1] == m.shape:
+            y.register_hook(lambda g: g * m[..., None].to(g.dtype))
+        return y
+
+
+GRAD_ROW_MASK = [None]
+_FUSED_RMS = env_bool("FUSED_RMS", True)
+FLA_FUSED = env_bool("FLA_FUSED", True)
+
+
+def rms_norm(x, w, eps):
+    if _FUSED_RMS and x.is_cuda:
+        from ..kernels.rmsnorm import RMSNormFn
+        return RMSNormFn.apply(x, w, eps)
+    xf = x.float()
+    return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps) * w.float()).type_as(x)
+
+
+# --------------------------------------------------------------------------------------------- token mixers
+
+def _gdn_cpu(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, gdecay: torch.Tensor, beta: torch.Tensor) -> torch.Tensor:
+    B, T, nv, dk = q.shape
+    dv = v.shape[-1]
+    qf = F.normalize(q.float(), p=2, dim=-1, eps=1e-12) * (dk ** -0.5)
+    kf = F.normalize(k.float(), p=2, dim=-1, eps=1e-12)
+    vf = v.float()
+    gf = gdecay.float().exp()
+    bf = beta.float()
+    state = qf.new_zeros(B, nv, dk, dv)
+    outs = []
+    for t in range(T):
+        state = state * gf[:, t, :, None, None]
+        kv_mem = (state * kf[:, t, :, :, None]).sum(dim=-2)
+        delta = (vf[:, t] - kv_mem) * bf[:, t, :, None]
+        state = state + kf[:, t, :, :, None] * delta[:, :, None, :]
+        outs.append((state * qf[:, t, :, :, None]).sum(dim=-2))
+    return torch.stack(outs, dim=1).to(v.dtype)
+
+
+class GatedDeltaNet(nn.Module):
+    def __init__(self, g: GGUFModel, layer: int, rank: int, dtype, device="cuda"):
+        super().__init__()
+        c, p = g.config, f"blk.{layer}."
+        self.c = c
+        self.grouped = g.meta["general.architecture"] == "qwen3next"
+        self.fused_qkv_gate = g.has(p + "attn_qkv_gate")
+        self.fused_in = (not self.fused_qkv_gate) and g.has(p + "ssm_in")
+        if self.fused_qkv_gate:
+            self.qkvz = LoRALinear(QWeight.load(g, p + "attn_qkv_gate", device), rank)
+        elif self.fused_in:
+            self.qkvz = LoRALinear(QWeight.load(g, p + "ssm_in", device), rank)
+        else:
+            self.qkv = LoRALinear(QWeight.load(g, p + "attn_qkv", device), rank)
+            self.z = LoRALinear(QWeight.load(g, p + "attn_gate", device), rank)
+        ba = next((n for n in ("ssm_ba", "ssm_beta_alpha", "ssm_beta_alpha_cat") if g.has(p + n)), None)
+        self.fused_ba = ba is not None
+        self.concat_ba = ba in ("ssm_beta_alpha", "ssm_beta_alpha_cat") and c.arch == "qwen4exp"
+        if self.fused_ba:
+            self.register_buffer("w_ba", g.dequant(p + ba, dtype, device), persistent=False)
+        else:
+            self.register_buffer("w_beta", g.dequant(p + "ssm_beta", dtype, device), persistent=False)
+            self.register_buffer("w_alpha", g.dequant(p + "ssm_alpha", dtype, device), persistent=False)
+        self.out = LoRALinear(QWeight.load(g, p + "ssm_out", device), rank)
+        self.register_buffer("conv_w", g.dequant(p + "ssm_conv1d", dtype, device), persistent=False)
+        self.register_buffer("ssm_a", g.dequant(p + "ssm_a", torch.float32, device).reshape(-1), persistent=False)
+        self.register_buffer("dt_bias", g.dequant(p + "ssm_dt.bias", torch.float32, device).reshape(-1), persistent=False)
+        self.register_buffer("norm_w", g.dequant(p + "ssm_norm", dtype, device).reshape(-1), persistent=False)
+
+    def forward(self, x):
+        c = self.c
+        B, T, _ = x.shape
+        nk, nv, dk, dv = c.n_k_heads, c.n_v_heads, c.k_head_dim, c.v_head_dim
+        r = nv // nk
+        if self.fused_qkv_gate:
+            qkv, z = self.qkvz(x).split([2 * nk * dk + nv * dv, nv * dv], dim=-1)
+        elif self.fused_in:
+            q, k, v, z = self.qkvz(x).view(B, T, nk, 2 * dk + 2 * r * dv).split([dk, dk, r * dv, r * dv], dim=-1)
+            qkv = torch.cat([q.reshape(B, T, -1), k.reshape(B, T, -1), v.reshape(B, T, -1)], -1)
+        else:
+            with shared_input():
+                qkv, z = self.qkv(x), self.z(x)
+        if self.concat_ba:
+            b, a = F.linear(x, self.w_ba).split([nv, nv], dim=-1)
+        elif self.fused_ba:
+            b, a = F.linear(x, self.w_ba).view(B, T, nk, 2 * r).split([r, r], dim=-1)
+            b, a = b.reshape(B, T, nv), a.reshape(B, T, nv)
+        else:
+            b, a = F.linear(x, self.w_beta), F.linear(x, self.w_alpha)
+        if FLA_FUSED and x.is_cuda:
+            from fla.modules.causal_conv1d import causal_conv1d
+            qkv = causal_conv1d(qkv.contiguous(), weight=self.conv_w, activation="silu")[0]
+        else:
+            qkv = qkv.transpose(1, 2)
+            C = qkv.shape[1]
+            qkv = F.silu(F.conv1d(qkv, self.conv_w.unsqueeze(1), padding=c.conv_kernel - 1, groups=C)[..., :T]).transpose(1, 2)
+        q, k, v = qkv.split([nk * dk, nk * dk, nv * dv], dim=-1)
+        q, k = q.reshape(B, T, nk, dk), k.reshape(B, T, nk, dk)
+        if self.grouped:
+            q, k = q.repeat_interleave(r, dim=2), k.repeat_interleave(r, dim=2)
+        else:
+            q, k = q.repeat(1, 1, r, 1), k.repeat(1, 1, r, 1)
+        v = v.reshape(B, T, nv, dv)
+        z = z.reshape(B, T, nv, dv)
+        beta = b.sigmoid()
+        gdecay = self.ssm_a * F.softplus(a.float() + self.dt_bias)
+        if x.is_cuda:
+            from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+            o, _ = chunk_gated_delta_rule(q, k, v, g=gdecay, beta=beta, use_qk_l2norm_in_kernel=True)
+        else:
+            o = _gdn_cpu(q, k, v, gdecay, beta)
+        gate_act = "sigmoid" if c.arch == "qwen4exp" else "swish"
+        if FLA_FUSED and x.is_cuda:
+            from fla.modules.norm.fused_norm_gate import rms_norm_gated
+            o = rms_norm_gated(o, z, self.norm_w, None, activation=gate_act, eps=c.eps).to(x.dtype)
+        else:
+            of = o.float()
+            of = of * torch.rsqrt(of.pow(2).mean(-1, keepdim=True) + c.eps)
+            gz = torch.sigmoid(z.float()) if gate_act == "sigmoid" else F.silu(z.float())
+            o = (self.norm_w * of.to(x.dtype) * gz).to(x.dtype)
+        return self.out(o.reshape(B, T, nv * dv))
+
+
+def rope_cos_sin(c: Config, T: int, device, dtype, offset: int = 0):
+    inv = 1.0 / (c.rope_theta ** (torch.arange(0, c.rope_dim, 2, device=device, dtype=torch.float32) / c.rope_dim))
+    f = torch.arange(offset, offset + T, device=device, dtype=torch.float32)[:, None] * inv
+    emb = torch.cat([f, f], -1)
+    return emb.cos().to(dtype), emb.sin().to(dtype)
+
+
+def _rotate_half(x):
+    a, b = x.chunk(2, -1)
+    return torch.cat([-b, a], -1)
+
+
+def apply_rope(x, cos, sin):
+    rd = cos.shape[-1]
+    xr, xp = x[..., :rd], x[..., rd:]
+    return torch.cat([xr * cos + _rotate_half(xr) * sin, xp], -1)
+
+
+class Attention(nn.Module):
+    def __init__(self, g: GGUFModel, layer: int, rank: int, dtype, device="cuda"):
+        super().__init__()
+        c, p = g.config, f"blk.{layer}."
+        self.c = c
+        self.q = LoRALinear(QWeight.load(g, p + "attn_q", device), rank)
+        self.k = LoRALinear(QWeight.load(g, p + "attn_k", device), rank)
+        self.v = LoRALinear(QWeight.load(g, p + "attn_v", device), rank)
+        self.o = LoRALinear(QWeight.load(g, p + "attn_output", device), rank)
+        self.register_buffer("q_norm", g.dequant(p + "attn_q_norm", torch.float32, device).reshape(-1), persistent=False)
+        self.register_buffer("k_norm", g.dequant(p + "attn_k_norm", torch.float32, device).reshape(-1), persistent=False)
+        self.gated = self.q.qw.n == 2 * c.n_heads * c.head_dim
+
+    def forward(self, x):
+        c = self.c
+        B, T, _ = x.shape
+        hd = c.head_dim
+        with shared_input():
+            qx, kx, vx = self.q(x), self.k(x), self.v(x)
+        if self.gated:
+            q, gate = qx.view(B, T, c.n_heads, 2 * hd).chunk(2, dim=-1)
+            gate = gate.reshape(B, T, -1)
+        else:
+            q, gate = qx.view(B, T, c.n_heads, hd), None
+        q = rms_norm(q, self.q_norm, c.eps).transpose(1, 2)
+        k = rms_norm(kx.view(B, T, c.n_kv_heads, hd), self.k_norm, c.eps).transpose(1, 2)
+        v = vx.view(B, T, c.n_kv_heads, hd).transpose(1, 2)
+        cos, sin = rope_cos_sin(c, T, x.device, x.dtype)
+        q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        o = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True, scale=hd**-0.5)
+        o = o.transpose(1, 2).reshape(B, T, -1)
+        return self.o(o * torch.sigmoid(gate) if gate is not None else o)
+
+
+# --------------------------------------------------------------------------------------------- MoE
+
+class ExpertProvider:
+    def prepare(self, layer: int, experts: list[int]) -> None:
+        pass
+
+    def get(self, layer: int, e: int, dtype, part: str) -> torch.Tensor:
+        raise NotImplementedError
+
+
+class ResidentExperts(ExpertProvider):
+    """All experts of the given layers resident on the GPU as raw ggml bytes."""
+
+    def __init__(self, g: GGUFModel, layers, device="cuda"):
+        self.w = {}
+        for l in layers:
+            for proj in ("gate", "up", "down"):
+                sl, ref = g.expert_slices(l, proj)
+                self.w[l, proj] = (torch.from_numpy(sl.copy()).to(device), ref.qtype, ref.k)
+
+    def get(self, layer, e, dtype, part):
+        deq = lambda p: ggml.dequantize(self.w[layer, p][0][e], self.w[layer, p][1], self.w[layer, p][2], dtype)
+        return torch.cat([deq("gate"), deq("up")]) if part == "gu" else deq("down")
+
+
+def _group(idx: torch.Tensor, n_experts: int):
+    flat = idx.reshape(-1)
+    order = torch.argsort(flat, stable=True)
+    counts = torch.bincount(flat, minlength=n_experts).tolist()
+    segs, s = [], 0
+    for e, n in enumerate(counts):
+        if n:
+            segs.append((e, s, n))
+        s += n
+    return order, segs
+
+
+def _group_by_count(idx: torch.Tensor, n_experts: int):
+    flat = idx.reshape(-1)
+    counts = torch.bincount(flat, minlength=n_experts)
+    rank = torch.empty_like(counts)
+    by = torch.argsort(counts * n_experts + torch.arange(n_experts, device=idx.device), stable=True)
+    rank[by] = torch.arange(n_experts, device=idx.device)
+    order = torch.argsort(rank[flat], stable=True)
+    cl, bl = counts.tolist(), by.tolist()
+    segs, s = [], 0
+    for e in bl:
+        if cl[e]:
+            segs.append((e, s, cl[e]))
+        s += cl[e]
+    return order, segs
+
+
+@torch.compile(dynamic=True)
+def _swiglu(gu):
+    I = gu.shape[1] // 2
+    return F.silu(gu[:, :I]) * gu[:, I:]
+
+
+@torch.compile(dynamic=True)
+def _swiglu_scaled(gu, s):
+    I = gu.shape[1] // 2
+    sf = s[:, None]
+    return F.silu(gu[:, :I].float() * sf) * (gu[:, I:].float() * sf)
+
+
+@torch.compile(dynamic=True)
+def _swiglu_backward(gu, p, ws, s=None, out_dtype=None):
+    I = gu.shape[1] // 2
+    g, u = gu[:, :I].float(), gu[:, I:].float()
+    if s is not None:
+        g, u = g * s[:, None], u * s[:, None]
+    pf = p.float()
+    sg = torch.sigmoid(g)
+    a = g * sg
+    dws = (pf * a * u).sum(-1)
+    dh = pf * ws[:, None]
+    dgu = torch.cat([dh * u * (sg * (1 + g * (1 - sg))), dh * a], -1).to(out_dtype or gu.dtype)
+    return dgu, dws
+
+
+def _situ(gu, alpha: float, limit: float):
+    """Inkling 2 softcapped SwiGLU (SiTU): ``alpha*tanh(g/alpha) * sigmoid(g) * limit*tanh(u/limit)``."""
+    I = gu.shape[1] // 2
+    g, u = gu[:, :I].float(), gu[:, I:].float()
+    h = (alpha * torch.tanh(g / alpha) * torch.sigmoid(g)) * (limit * torch.tanh(u / limit))
+    return h.to(gu.dtype)
+
+
+def _situ_scaled(gu, s, alpha: float, limit: float):
+    I = gu.shape[1] // 2
+    sf = s[:, None]
+    g, u = gu[:, :I].float() * sf, gu[:, I:].float() * sf
+    return (alpha * torch.tanh(g / alpha) * torch.sigmoid(g)) * (limit * torch.tanh(u / limit))
+
+
+def _situ_backward(gu, p, ws, alpha: float, limit: float, s=None, out_dtype=None):
+    I = gu.shape[1] // 2
+    g, u = gu[:, :I].float(), gu[:, I:].float()
+    if s is not None:
+        g, u = g * s[:, None], u * s[:, None]
+    pf = p.float()
+    tg = torch.tanh(g / alpha)
+    tu = torch.tanh(u / limit)
+    sg = alpha * tg
+    su = limit * tu
+    sig = torch.sigmoid(g)
+    a = sg * sig
+    dws = (pf * a * su).sum(-1)
+    dh = pf * ws[:, None]
+    # d(alpha*tanh(g/alpha)*sigmoid(g))/dg = (1 - tg^2)*sig + sg*sig*(1 - sig)
+    dg = dh * su * ((1.0 - tg * tg) * sig + a * (1.0 - sig))
+    du = dh * a * (1.0 - tu * tu)
+    dgu = torch.cat([dg, du], -1).to(out_dtype or gu.dtype)
+    return dgu, dws
+
+
+def _act_fwd(gu, c: Config, s=None):
+    if c.gate_softcap > 0 and c.up_softcap > 0:
+        return _situ_scaled(gu, s, c.gate_softcap, c.up_softcap) if s is not None else _situ(gu, c.gate_softcap, c.up_softcap)
+    return _swiglu_scaled(gu, s) if s is not None else _swiglu(gu)
+
+
+def _act_bwd(gu, p, ws, c: Config, s=None, out_dtype=None):
+    if c.gate_softcap > 0 and c.up_softcap > 0:
+        return _situ_backward(gu, p, ws, c.gate_softcap, c.up_softcap, s, out_dtype)
+    return _swiglu_backward(gu, p, ws, s, out_dtype)
+
+
+def _per_expert(provider, layer, segs, dtype, part, fn, scales=None):
+    provider.prepare(layer, [e for e, _, _ in segs])
+    for e, s, n in segs:
+        if scales is not None:
+            W = (provider.get(layer, e, torch.float32, part) * scales[e]).to(dtype)
+        else:
+            W = provider.get(layer, e, dtype, part)
+        fn(e, W, s, n)
+
+
+class ExpertLoRA(nn.Module):
+    """LoRA on selected routed experts, stacked at one rank per layer."""
+
+    def __init__(self, experts, H: int, I: int, rank: int, alpha: float, device):
+        super().__init__()
+        self.experts = [int(e) for e in experts]
+        self.slot = {e: i for i, e in enumerate(self.experts)}
+        self.rank, self.scale = rank, alpha / rank
+        K = len(self.experts)
+        self.A_gu = nn.Parameter(torch.empty(K, rank, H, device=device))
+        self.B_gu = nn.Parameter(torch.zeros(K, 2 * I, rank, device=device))
+        self.A_d = nn.Parameter(torch.empty(K, rank, I, device=device))
+        self.B_d = nn.Parameter(torch.zeros(K, H, rank, device=device))
+        with torch.no_grad():
+            for i in range(K):
+                nn.init.kaiming_uniform_(self.A_gu[i], a=math.sqrt(5))
+                nn.init.kaiming_uniform_(self.A_d[i], a=math.sqrt(5))
+
+    def weights(self, e: int, dtype, part: str) -> torch.Tensor:
+        i, sc = self.slot[e], self.scale
+        return (sc * self.B_gu[i] @ self.A_gu[i] if part == "gu" else sc * self.B_d[i] @ self.A_d[i]).to(dtype)
+
+
+EXPERTS_MODE = env_str("EXPERTS", "fused")
+assert EXPERTS_MODE in ("loop", "grouped", "fused"), EXPERTS_MODE
+HOST_SEQ = env_bool("HOST_SEQ", True)
+FUSED_MAX_N = env_int("FUSED_MAX_N", 128)
+GROUP_BYTES = int(env_float("GROUP_MB", 128.0) * (1 << 20))
+CHUNK_ROWS = env_int("CHUNK_ROWS", 4096)
+STREAM_MOE = env_bool("STREAM_MOE", True)
+
+
+def _chunks(segs, c: Config):
+    C = max(1, GROUP_BYTES // (2 * c.expert_dim * c.hidden * 2))
+    out, ch, rows = [], [], 0
+
+    def flush():
+        s0, s1 = ch[0][1], ch[-1][1] + ch[-1][2]
+        offs = torch.tensor([s + n - s0 for _, s, n in ch], dtype=torch.int32).to("cuda", non_blocking=True)
+        out.append((ch, s0, s1, offs))
+
+    for seg in segs:
+        if ch and (len(ch) >= C or rows + seg[2] > CHUNK_ROWS):
+            flush()
+            ch, rows = [], 0
+        ch.append(seg)
+        rows += seg[2]
+    if ch:
+        flush()
+    return out
+
+
+_F16_CHECKED: set = set()
+
+
+def _check_experts(layer, es, Ws, part, dtype):
+    if dtype != torch.float16:
+        return
+    for e, W in zip(es, Ws):
+        if (layer, e, part) not in _F16_CHECKED:
+            check_fp16_range(W, f"layer {layer} expert {e} {part}")
+            _F16_CHECKED.add((layer, e, part))
+
+
+class _DenseChunk:
+    def __init__(self, provider, layer, es, dtype, ch, s0, offs, scales=None):
+        self.p, self.layer, self.es, self.dtype, self.ch, self.s0 = provider, layer, es, dtype, ch, s0
+        self.scale_gu, self.scale_d = scales if scales is not None else (None, None)
+        self.Wgu = self.Wd = None
+
+    def _w(self, part):
+        if part == "gu":
+            if self.Wgu is None:
+                if self.scale_gu is not None:
+                    self.Wgu = [(self.p.get(self.layer, e, torch.float32, "gu") * self.scale_gu[e]).to(self.dtype) for e in self.es]
+                else:
+                    self.Wgu = [self.p.get(self.layer, e, self.dtype, "gu") for e in self.es]
+                _check_experts(self.layer, self.es, self.Wgu, "gu", self.dtype)
+            return self.Wgu
+        if self.Wd is None:
+            if self.scale_d is not None:
+                self.Wd = [(self.p.get(self.layer, e, torch.float32, "d") * self.scale_d[e]).to(self.dtype) for e in self.es]
+            else:
+                self.Wd = [self.p.get(self.layer, e, self.dtype, "d") for e in self.es]
+            _check_experts(self.layer, self.es, self.Wd, "d", self.dtype)
+        return self.Wd
+
+    def _mm(self, x, Ws, trans):
+        if len(Ws) == 1:
+            return torch.mm(x, Ws[0].t() if trans else Ws[0])
+        out = x.new_empty(x.shape[0], Ws[0].shape[0] if trans else Ws[0].shape[1])
+        for (_, s, n), W in zip(self.ch, Ws):
+            a = s - self.s0
+            torch.mm(x[a:a + n], W.t() if trans else W, out=out[a:a + n])
+        return out
+
+    def gu(self, x):
+        return self._mm(x, self._w("gu"), True)
+
+    def gu_t(self, x):
+        return self._mm(x, self._w("gu"), False)
+
+    def d(self, x):
+        return self._mm(x, self._w("d"), True)
+
+    def d_t(self, x):
+        return self._mm(x, self._w("d"), False)
+
+    def release_gu(self):
+        self.Wgu = None
+
+    def release_d(self):
+        self.Wd = None
+
+    def close(self):
+        self.Wgu = self.Wd = None
+
+
+class _PoolChunk(_DenseChunk):
+    """Dequantizes a chunk straight from ``StreamingExperts.pool`` into contiguous GPU buffers."""
+
+    def __init__(self, provider, layer, es, dtype, ch, s0, offs, scales=None):
+        super().__init__(provider, layer, es, dtype, ch, s0, offs, scales=scales)
+        p = provider
+        (og, ng, qg, kg, rg), (ou, nu, qu, ku, ru), (od, nd, qd, kd, rd) = p.layout[layer]
+        slots = p.acquire_many(layer, es)
+        flat, sb = p.pool.view(-1), p.slot_bytes
+        n = len(es)
+        dev = p.pool.device
+        Wgu = torch.empty(n, rg + ru, kg, dtype=dtype, device=dev)
+        Wd = torch.empty(n, rd, kd, dtype=dtype, device=dev)
+        rbg, rbd = ggml.row_bytes(qg, kg), ggml.row_bytes(qd, kd)
+        s_gu, s_d = self.scale_gu, self.scale_d
+        tmp_gu = torch.empty(rg + ru, kg, dtype=torch.float32, device=dev) if s_gu is not None else None
+        tmp_d = torch.empty(rd, kd, dtype=torch.float32, device=dev) if s_d is not None else None
+        for i, (e, sl) in enumerate(zip(es, slots)):
+            b = sl * sb
+            if s_gu is not None:
+                ggml.dequantize(flat.narrow(0, b + og, ng + nu).view(-1, rbg), qg, kg, torch.float32, out=tmp_gu)
+                Wgu[i].copy_(tmp_gu * s_gu[e])
+            else:
+                ggml.dequantize(flat.narrow(0, b + og, ng + nu).view(-1, rbg), qg, kg, dtype, out=Wgu[i])
+            if s_d is not None:
+                ggml.dequantize(flat.narrow(0, b + od, nd).view(-1, rbd), qd, kd, torch.float32, out=tmp_d)
+                Wd[i].copy_(tmp_d * s_d[e])
+            else:
+                ggml.dequantize(flat.narrow(0, b + od, nd).view(-1, rbd), qd, kd, dtype, out=Wd[i])
+        p.release_many(layer, es, slots)
+        self.Wgu, self.Wd = Wgu, Wd
+        _check_experts(layer, es, Wgu, "gu", dtype)
+        _check_experts(layer, es, Wd, "d", dtype)
+
+    def _w(self, part):
+        return self.Wgu if part == "gu" else self.Wd
+
+
+def _pool_ok(provider, layer) -> bool:
+    if not hasattr(provider, "acquire_many"):
+        return False
+    (og, ng, qg, kg, _), (ou, nu, qu, ku, _), (od, nd, qd, kd, _) = provider.layout[layer]
+    return qg == qu and kg == ku and og + ng == ou and all(q not in (ggml.F32, ggml.F16, ggml.BF16) for q in (qg, qd))
+
+
+class _FusedChunk:
+    def __init__(self, provider, layer, es, dtype, ch, s0, offs, scales=None):
+        from ..kernels.qgemm import qgemm
+        self.qgemm = qgemm
+        self.p, self.layer, self.es = provider, layer, es
+        self.slots = provider.acquire_many(layer, es)
+        self.base = torch.tensor(self.slots, dtype=torch.int64).to("cuda", non_blocking=True) * provider.slot_bytes
+        self.xoff = torch.cat([offs.new_zeros(1), offs])
+        self.max_n = max(n for _, _, n in ch)
+        (self.og, self.ng, self.qg, self.kg, self.rg), (self.ou, self.nu, self.qu, self.ku, self.ru), \
+            (self.od, self.nd, self.qd, self.kd, self.rd) = provider.layout[layer]
+        self.joint = self.qg == self.qu and self.kg == self.ku and self.og + self.ng == self.ou
+
+    def _q(self, x, off, R, K, qt, trans, out=None):
+        return self.qgemm(x.contiguous(), self.p.pool, self.base + off, self.xoff, self.max_n, R, K, qt, trans, out)
+
+    def gu(self, x):
+        if self.joint:
+            return self._q(x, self.og, self.rg + self.ru, self.kg, self.qg, True)
+        y = x.new_empty(x.shape[0], self.rg + self.ru)
+        self._q(x, self.og, self.rg, self.kg, self.qg, True, y[:, :self.rg])
+        self._q(x, self.ou, self.ru, self.ku, self.qu, True, y[:, self.rg:])
+        return y
+
+    def gu_t(self, x):
+        if self.joint:
+            return self._q(x, self.og, self.rg + self.ru, self.kg, self.qg, False)
+        return self._q(x[:, :self.rg], self.og, self.rg, self.kg, self.qg, False) + \
+            self._q(x[:, self.rg:], self.ou, self.ru, self.ku, self.qu, False)
+
+    def d(self, x):
+        return self._q(x, self.od, self.rd, self.kd, self.qd, True)
+
+    def d_t(self, x):
+        return self._q(x, self.od, self.rd, self.kd, self.qd, False)
+
+    def release_gu(self):
+        pass
+
+    def release_d(self):
+        pass
+
+    def close(self):
+        self.p.release_many(self.layer, self.es, self.slots)
+
+
+def _fused_ok(provider, layer, scales=None) -> bool:
+    if scales is not None and (scales[0] is not None or scales[1] is not None):
+        return False
+    if EXPERTS_MODE != "fused" or not hasattr(provider, "acquire_many"):
+        return False
+    from ..kernels.qgemm import FAST
+    return all(q in FAST and k % 256 == 0 for _, _, q, k, _ in provider.layout[layer])
+
+
+def _combine_rows(rows, order, w, k, dtype=None, scale=None):
+    if rows.is_cuda:
+        from ..kernels.combine import combine
+        pos = torch.empty_like(order)
+        pos[order] = torch.arange(order.numel(), device=order.device)
+        return combine(rows, pos, w, k, dtype, scale)
+    if w is not None:
+        rows = rows * w.reshape(-1)[order, None]
+    y = torch.empty_like(rows)
+    y[order] = rows
+    return y.view(-1, k, rows.shape[1]).sum(1)
+
+
+POOL_CHUNK = env_bool("POOL_CHUNK", True)
+BALANCE_CHUNKS = env_bool("BALANCE_CHUNKS", True)
+
+
+def _chunk_kind(fused: bool, ch, pool: bool = False):
+    if fused and max(n for _, _, n in ch) <= FUSED_MAX_N:
+        return _FusedChunk
+    return _PoolChunk if pool else _DenseChunk
+
+
+def _subchunks(ch, s0, s1, fused):
+    if not fused and len(ch) == 1 and s1 - s0 > CHUNK_ROWS:
+        e = ch[0][0]
+        return [(a, min(a + CHUNK_ROWS, s1), [(e, a, min(a + CHUNK_ROWS, s1) - a)]) for a in range(s0, s1, CHUNK_ROWS)]
+    return [(s0, s1, ch)]
+
+
+class ExpertsFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w, idx, A_gu, B_gu, A_d, B_d, layer: int, provider: ExpertProvider, c: Config,
+                skip: bool = False, lora: ExpertLoRA | None = None, plans: dict | None = None, key=None,
+                bwd_keep=None, scales=None):
+        N, H = x.shape
+        k = idx.shape[1]
+        ctx.save_for_backward(x, w, idx)
+        ctx.layer, ctx.provider, ctx.c, ctx.lora = layer, provider, c, lora
+        ctx.bwd_keep = None if bwd_keep is None else (bwd_keep if isinstance(bwd_keep, (set, frozenset)) else set(bwd_keep))
+        ctx.scales = scales
+        ctx.plan = None
+        if skip:
+            if plans is not None:
+                plan = plans.pop(key, None)
+                if plan is not None:
+                    order, segs, idx16 = plan
+                    if idx16.shape == idx.shape:
+                        guards.flag(f"layer {layer}: backward-phase routing differs from forward", idx16 != idx.to(torch.int16))
+                        ctx.plan = (order, segs)
+                    else:
+                        guards.flag(f"layer {layer}: backward-phase MoE chunk shape differs from forward",
+                                    torch.ones((), dtype=torch.bool, device=x.device))
+            return x.new_zeros(N, H)
+        group = _group if (HOST_SEQ and not _fused_ok(provider, layer, scales)) else _group_by_count
+        order, segs = group(idx, c.n_experts)
+        if plans is not None:
+            plans[key] = (order, segs, idx.to(torch.int16))
+        f16 = f16_mod.ENABLED and x.is_cuda and x.dtype != torch.float32
+        xdtype = torch.float16 if f16 else x.dtype
+        lw = _lora_cast(lora, xdtype)
+        tok = order // k
+        if STREAM_MOE:
+            w_ord = w.reshape(-1)[order].float()
+            y = torch.zeros(N, H, dtype=torch.float32, device=x.device)
+        else:
+            if f16:
+                xs, xinv = rowscale16(x[tok])
+                oscale = xinv.new_empty(xinv.shape)
+            else:
+                xs = x[tok]
+            out = xs.new_empty(xs.shape[0], H)
+        provider.prepare(layer, [e for e, _, _ in segs])
+        fused = _fused_ok(provider, layer, scales) and not f16
+        pool = POOL_CHUNK and _pool_ok(provider, layer)
+        for ch, s0, s1, offs in _chunks(segs, c):
+            es = [e for e, _, _ in ch]
+            W = _chunk_kind(fused, ch, pool)(provider, layer, es, xdtype, ch, s0, offs, scales=scales)
+            sub = _subchunks(ch, s0, s1, fused)
+            for si, (ss0, ss1, sch) in enumerate(sub):
+                if STREAM_MOE:
+                    tok_c = tok[ss0:ss1]
+                    xc, xinv_c = rowscale16(x[tok_c]) if f16 else (x[tok_c], None)
+                else:
+                    xc, xinv_c = xs[ss0:ss1], (xinv[ss0:ss1] if f16 else None)
+                gu = W.gu(xc)
+                if si == len(sub) - 1:
+                    W.release_gu()
+                if lw:
+                    for e, s, n in sch:
+                        if e in lora.slot:
+                            i, a = lora.slot[e], s - ss0
+                            gu[a:a + n].addmm_(xc[a:a + n] @ lw[0][i].t(), lw[1][i].t(), alpha=lora.scale)
+                if f16:
+                    h, oscale_c = rowscale16(_act_fwd(gu, c, xinv_c))
+                else:
+                    h, oscale_c = _act_fwd(gu, c), None
+                del gu
+                o = W.d(h)
+                if lw:
+                    for e, s, n in sch:
+                        if e in lora.slot:
+                            i, a = lora.slot[e], s - ss0
+                            o[a:a + n].addmm_(h[a:a + n] @ lw[2][i].t(), lw[3][i].t(), alpha=lora.scale)
+                if STREAM_MOE:
+                    scale_c = w_ord[ss0:ss1] * oscale_c if f16 else w_ord[ss0:ss1]
+                    o_f = unscale(o, scale_c, torch.float32) if o.is_cuda else o.float() * scale_c[:, None]
+                    del o
+                    y.index_add_(0, tok_c, o_f)
+                    del h, o_f
+                else:
+                    if f16:
+                        oscale[ss0:ss1] = oscale_c
+                    out[ss0:ss1] = o
+                    del h, o
+            W.close()
+        if STREAM_MOE:
+            return y.to(x.dtype)
+        del xs
+        return _combine_rows(out, order, w, k, x.dtype, oscale if f16 else None)
+
+    @staticmethod
+    def backward(ctx, gy):
+        x, w, idx = ctx.saved_tensors
+        N, H = x.shape
+        k = idx.shape[1]
+        layer, provider, lora, scales = ctx.layer, ctx.provider, ctx.lora, ctx.scales
+        group = _group if (HOST_SEQ and not _fused_ok(provider, layer, scales)) else _group_by_count
+        order, segs = ctx.plan if ctx.plan is not None else group(idx, ctx.c.n_experts)
+        ctx.plan = None
+        if ctx.bwd_keep is not None:
+            kept_segs, chunks, pos = [], [], 0
+            for e, s, n in segs:
+                if e in ctx.bwd_keep:
+                    chunks.append(order[s:s + n])
+                    kept_segs.append((e, pos, n))
+                    pos += n
+            order = torch.cat(chunks) if chunks else order[:0]
+            segs = kept_segs
+        tok = order // k
+        f16 = f16_mod.ENABLED and x.is_cuda and x.dtype != torch.float32
+        xdtype = torch.float16 if f16 else x.dtype
+        ws = w.reshape(-1)[order].float()
+        R = order.numel()
+        lw = _lora_cast(lora, xdtype)
+        g = [torch.zeros_like(t) for t in (lora.A_gu, lora.B_gu, lora.A_d, lora.B_d)] if lw else None
+        if not segs:
+            ga = g if g else [None] * 4
+            return (torch.zeros_like(x), torch.zeros_like(w), None, *ga, None, None, None, None, None, None, None, None, None)
+        dws = ws.new_empty(R)
+        if STREAM_MOE:
+            dx_tok = torch.zeros(N, H, dtype=torch.float32, device=x.device)
+        else:
+            if f16:
+                xs, xinv = rowscale16(x[tok])
+                gys, ginv = rowscale16(gy[tok])
+                dscale = ginv.new_empty(ginv.shape)
+            else:
+                xs, gys = x[tok], gy[tok].to(x.dtype)
+            dxs = xs.new_empty(R, H)
+        provider.prepare(layer, [e for e, _, _ in segs])
+        fused = _fused_ok(provider, layer, scales) and not f16
+        pool = POOL_CHUNK and _pool_ok(provider, layer)
+        for ch, s0, s1, offs in _chunks(segs, ctx.c):
+            es = [e for e, _, _ in ch]
+            W = _chunk_kind(fused, ch, pool)(provider, layer, es, xdtype, ch, s0, offs, scales=scales)
+            sub = _subchunks(ch, s0, s1, fused)
+            for si, (ss0, ss1, sch) in enumerate(sub):
+                wc = ws[ss0:ss1]
+                if STREAM_MOE:
+                    tok_c = tok[ss0:ss1]
+                    if f16:
+                        xc, xinv_c = rowscale16(x[tok_c])
+                        gc, ginv_c = rowscale16(gy[tok_c])
+                    else:
+                        xc, gc = x[tok_c], gy[tok_c].to(x.dtype)
+                        xinv_c = ginv_c = None
+                else:
+                    xc, gc = xs[ss0:ss1], gys[ss0:ss1]
+                    xinv_c = xinv[ss0:ss1] if f16 else None
+                    ginv_c = ginv[ss0:ss1] if f16 else None
+                gu = W.gu(xc)
+                p = W.d_t(gc)
+                if si == len(sub) - 1:
+                    W.release_d()
+                a1 = {}
+                if lw:
+                    for e, s, n in sch:
+                        if e not in lora.slot:
+                            continue
+                        i, a, sc = lora.slot[e], s - ss0, lora.scale
+                        a1[e] = xc[a:a + n] @ lw[0][i].t()
+                        gu[a:a + n].addmm_(a1[e], lw[1][i].t(), alpha=sc)
+                        gB = gc[a:a + n] @ lw[3][i]
+                        p[a:a + n].addmm_(gB, lw[2][i], alpha=sc)
+                        if f16:
+                            hs = _act_fwd(gu[a:a + n], ctx.c, xinv_c[a:a + n])
+                            wr_g = (wc[a:a + n] * ginv_c[a:a + n])[:, None]
+                            g[3][i] += sc * (gc[a:a + n].float().t() @ ((hs @ lw[2][i].float().t()) * wr_g))
+                            g[2][i] += sc * ((gB.float() * wr_g).t() @ hs)
+                        else:
+                            hs = _act_fwd(gu[a:a + n], ctx.c)
+                            wr = wc[a:a + n, None].to(x.dtype)
+                            g[3][i] += (sc * gc[a:a + n].t() @ ((hs @ lw[2][i].t()) * wr)).float()
+                            g[2][i] += (sc * (gB * wr).t() @ hs).float()
+                if f16:
+                    dgu, dws_c = _act_bwd(gu, p, wc, ctx.c, xinv_c, torch.float32)
+                    dgu, dscale_c = rowscale16(dgu)
+                    dscale_c = dscale_c * ginv_c
+                    dws[ss0:ss1] = dws_c * ginv_c
+                else:
+                    dgu, dws[ss0:ss1] = _act_bwd(gu, p, wc, ctx.c)
+                    dscale_c = None
+                del gu, p
+                dx = W.gu_t(dgu)
+                if lw:
+                    for e, s, n in sch:
+                        if e not in lora.slot:
+                            continue
+                        i, a, sc = lora.slot[e], s - ss0, lora.scale
+                        t = dgu[a:a + n] @ lw[1][i]
+                        dx[a:a + n].addmm_(t, lw[0][i], alpha=sc)
+                        a1_e = a1.pop(e)
+                        if f16:
+                            sx = (dscale_c[a:a + n] * xinv_c[a:a + n])[:, None]
+                            g[1][i] += sc * (dgu[a:a + n].float().t() @ (a1_e.float() * sx))
+                            g[0][i] += sc * ((t.float() * sx).t() @ xc[a:a + n].float())
+                        else:
+                            g[1][i] += (sc * dgu[a:a + n].t() @ a1_e).float()
+                            g[0][i] += (sc * t.t() @ xc[a:a + n]).float()
+                if STREAM_MOE:
+                    dx_f = unscale(dx, dscale_c, torch.float32) if f16 else dx.float()
+                    del dgu, dx
+                    dx_tok.index_add_(0, tok_c, dx_f)
+                    del dx_f
+                else:
+                    if f16:
+                        dscale[ss0:ss1] = dscale_c
+                    dxs[ss0:ss1] = dx
+                    del dgu, dx
+            W.close()
+            del W
+        dw = torch.zeros(N * k, dtype=dws.dtype, device=dws.device)
+        dw[order] = dws
+        ga = g if g else [None] * 4
+        if STREAM_MOE:
+            dx_out = dx_tok.to(x.dtype)
+        else:
+            del xs, gys
+            if ctx.bwd_keep is not None and order.numel() < N * k:
+                dx_tok = torch.zeros(N, H, dtype=torch.float32, device=x.device)
+                dx_f = unscale(dxs, dscale, torch.float32) if f16 else dxs.float()
+                dx_tok.index_add_(0, tok, dx_f)
+                dx_out = dx_tok.to(x.dtype)
+            else:
+                dx_out = _combine_rows(dxs, order, None, k, x.dtype, dscale if f16 else None)
+        return (dx_out, dw.view(N, k).to(w.dtype), None, *ga, None, None, None, None, None, None, None, None, None)
+
+
+class ExpertsFnLoop(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w, idx, A_gu, B_gu, A_d, B_d, layer: int, provider: ExpertProvider, c: Config,
+                skip: bool = False, lora: ExpertLoRA | None = None, scales=None):
+        N, H = x.shape
+        k = idx.shape[1]
+        ctx.save_for_backward(x, w, idx)
+        ctx.layer, ctx.provider, ctx.c, ctx.lora, ctx.scales = layer, provider, c, lora, scales
+        if skip:
+            return x.new_zeros(N, H)
+        order, segs = _group(idx, c.n_experts)
+        xs = x[order // k]
+        R = xs.shape[0]
+        lw = _lora_cast(lora, x.dtype)
+        gu = x.new_empty(R, 2 * c.expert_dim)
+        s_gu, s_d = scales if scales is not None else (None, None)
+
+        def gu_pass(e, W, s, n):
+            torch.mm(xs[s:s + n], W.t(), out=gu[s:s + n])
+            if lw and e in lora.slot:
+                i = lora.slot[e]
+                gu[s:s + n].addmm_(xs[s:s + n] @ lw[0][i].t(), lw[1][i].t(), alpha=lora.scale)
+
+        _per_expert(provider, layer, segs, x.dtype, "gu", gu_pass, s_gu)
+        del xs
+        h = _act_fwd(gu, c)
+        del gu
+        out = x.new_empty(R, H)
+
+        def d_pass(e, W, s, n):
+            torch.mm(h[s:s + n], W.t(), out=out[s:s + n])
+            if lw and e in lora.slot:
+                i = lora.slot[e]
+                out[s:s + n].addmm_(h[s:s + n] @ lw[2][i].t(), lw[3][i].t(), alpha=lora.scale)
+
+        _per_expert(provider, layer, segs, x.dtype, "d", d_pass, s_d)
+        out *= w.reshape(-1)[order, None]
+        y = torch.empty_like(out)
+        y[order] = out
+        return y.view(N, k, H).sum(1)
+
+    @staticmethod
+    def backward(ctx, gy):
+        x, w, idx = ctx.saved_tensors
+        N, H = x.shape
+        k = idx.shape[1]
+        layer, provider, lora, scales = ctx.layer, ctx.provider, ctx.lora, ctx.scales
+        s_gu, s_d = scales if scales is not None else (None, None)
+        order, segs = _group(idx, ctx.c.n_experts)
+        tok = order // k
+        xs, gys = x[tok], gy[tok].to(x.dtype)
+        ws = w.reshape(-1)[order]
+        R = xs.shape[0]
+        I = ctx.c.expert_dim
+        gu = x.new_empty(R, 2 * I)
+        p = x.new_empty(R, I)
+        lw = _lora_cast(lora, x.dtype)
+        g = [torch.zeros_like(t) for t in (lora.A_gu, lora.B_gu, lora.A_d, lora.B_d)] if lw else None
+        a1 = {}
+
+        def pass_a_gu(e, W, s, n):
+            torch.mm(xs[s:s + n], W.t(), out=gu[s:s + n])
+            if lw and e in lora.slot:
+                i = lora.slot[e]
+                a1[e] = xs[s:s + n] @ lw[0][i].t()
+                gu[s:s + n].addmm_(a1[e], lw[1][i].t(), alpha=lora.scale)
+
+        def pass_a_d(e, W, s, n):
+            torch.mm(gys[s:s + n], W, out=p[s:s + n])
+            if lw and e in lora.slot:
+                i, sc = lora.slot[e], lora.scale
+                gB = gys[s:s + n] @ lw[3][i]
+                p[s:s + n].addmm_(gB, lw[2][i], alpha=sc)
+                hs = _act_fwd(gu[s:s + n], ctx.c)
+                wr = ws[s:s + n, None]
+                g[3][i] += (sc * gys[s:s + n].t() @ ((hs @ lw[2][i].t()) * wr)).float()
+                g[2][i] += (sc * (gB * wr).t() @ hs).float()
+
+        _per_expert(provider, layer, segs, x.dtype, "gu", pass_a_gu, s_gu)
+        _per_expert(provider, layer, segs, x.dtype, "d", pass_a_d, s_d)
+        del gys
+        dgu, dws = _act_bwd(gu, p, ws.float(), ctx.c)
+        del gu, p
+        dxs = x.new_empty(R, H)
+
+        def pass_b(e, W, s, n):
+            torch.mm(dgu[s:s + n], W, out=dxs[s:s + n])
+            if lw and e in lora.slot:
+                i, sc = lora.slot[e], lora.scale
+                t = dgu[s:s + n] @ lw[1][i]
+                dxs[s:s + n].addmm_(t, lw[0][i], alpha=sc)
+                g[1][i] += (sc * dgu[s:s + n].t() @ a1.pop(e)).float()
+                g[0][i] += (sc * t.t() @ xs[s:s + n]).float()
+
+        _per_expert(provider, layer, segs, x.dtype, "gu", pass_b, s_gu)
+        del dgu, xs
+        dx = torch.empty_like(dxs)
+        dx[order] = dxs
+        dw = torch.empty_like(dws)
+        dw[order] = dws
+        ga = g if g else [None] * 4
+        return (dx.view(N, k, H).sum(1), dw.view(N, k).to(w.dtype), None, *ga, None, None, None, None, None, None)
+
+
+def _lora_cast(lora, dtype):
+    return None if lora is None else [t.detach().to(dtype) for t in (lora.A_gu, lora.B_gu, lora.A_d, lora.B_d)]
+
+
+class MoE(nn.Module):
+    def __init__(self, g: GGUFModel, layer: int, rank: int, dtype, device="cuda"):
+        super().__init__()
+        c, p = g.config, f"blk.{layer}."
+        self.c, self.layer = c, layer
+        self.sigmoid_router = c.arch == "inkling2_loop"
+        router_dt = torch.float32 if self.sigmoid_router else dtype
+        self.register_buffer("router", g.dequant(p + "ffn_gate_inp", router_dt, device), persistent=False)
+        if self.sigmoid_router:
+            bname = p + "exp_probs_b.bias"
+            rb = g.dequant(bname, torch.float32, device).reshape(-1) if g.has(bname) else torch.zeros(c.n_experts, dtype=torch.float32, device=device)
+            self.register_buffer("router_bias", rb, persistent=False)
+        else:
+            self.router_bias = None
+        s_gu, s_d = g.expert_scales(layer, device)
+        self.register_buffer("scale_gu", s_gu, persistent=False)
+        self.register_buffer("scale_d", s_d, persistent=False)
+
+        self.has_shared = g.has(p + "ffn_gate_shexp")
+        if self.has_shared:
+            self.register_buffer("shared_gate", g.dequant(p + "ffn_gate_inp_shexp", dtype, device).reshape(1, -1), persistent=False)
+            self.sg = LoRALinear(QWeight.load(g, p + "ffn_gate_shexp", device), rank)
+            self.su = LoRALinear(QWeight.load(g, p + "ffn_up_shexp", device), rank)
+            self.sd = LoRALinear(QWeight.load(g, p + "ffn_down_shexp", device), rank)
+        self.experts: ExpertProvider | None = None
+        self.record_used: set | None = None
+        self.skip_expert_forward = False
+        self.token_chunk = env_int("MOE_CHUNK", 8192)
+        self.route_counts: torch.Tensor | None = None
+        self.route_gates: torch.Tensor | None = None
+        self.expert_lora: ExpertLoRA | None = None
+        self.plans: dict | None = None
+        self.bwd_topk_mass: int = 0
+        self.record_bwd_used: set | None = None
+        self.expert_mask: torch.Tensor | None = None
+        self.eval_exact: bool = False
+        self.train_topk: int = 0
+
+    def add_expert_lora(self, experts, rank: int, alpha: float):
+        if self.has_shared and self.sg.rank:
+            dev = self.sg.A.device
+        elif self.router.is_cuda or torch.cuda.is_available():
+            dev = torch.device("cuda")
+        else:
+            dev = self.router.device
+        self.expert_lora = ExpertLoRA(sorted(experts), self.c.hidden, self.c.expert_dim, rank, alpha, dev) if experts else None
+
+    def _compute_bwd_keep(self, w: torch.Tensor, idx: torch.Tensor) -> list[int] | None:
+        if self.bwd_topk_mass <= 0 or self.bwd_topk_mass >= self.c.n_experts:
+            return None
+        mass = torch.zeros(self.c.n_experts, device=w.device, dtype=torch.float32)
+        mass.index_add_(0, idx.reshape(-1), w.reshape(-1).float())
+        keep_set = set(torch.topk(mass, self.bwd_topk_mass).indices.tolist())
+        if self.expert_lora is not None:
+            keep_set.update(self.expert_lora.experts)
+        return sorted(keep_set)
+
+    def _scores(self, x):
+        if self.sigmoid_router:
+            return torch.sigmoid(F.linear(x.float(), self.router.float()))
+        logits = F.linear(x, self.router)
+        if self.expert_mask is not None and not self.eval_exact:
+            logits = logits.masked_fill(~self.expert_mask.to(logits.device), float("-inf"))
+        return F.softmax(logits, dim=-1, dtype=torch.float)
+
+    def route(self, x):
+        k = self.train_topk if (0 < self.train_topk < self.c.top_k and not self.eval_exact) else self.c.top_k
+        if self.sigmoid_router:
+            scores = self._scores(x)
+            sel = scores + self.router_bias
+            if self.expert_mask is not None and not self.eval_exact:
+                sel = sel.masked_fill(~self.expert_mask.to(sel.device), float("-inf"))
+            idx = torch.topk(sel, k, dim=-1).indices
+            top = scores.gather(-1, idx)
+            top = (top / (top.sum(-1, keepdim=True) + 1e-20)) * self.c.route_scale
+            return top.to(x.dtype), idx
+        probs = self._scores(x)
+        top, idx = torch.topk(probs, k, dim=-1)
+        top = top / top.sum(-1, keepdim=True)
+        return top.to(x.dtype), idx
+
+    def forward(self, x):
+        if self.has_shared:
+            def _run_shared(inp):
+                with shared_input():
+                    sg, su = self.sg(inp), self.su(inp)
+                return torch.sigmoid(F.linear(inp, self.shared_gate)) * self.sd(F.silu(sg) * su)
+
+            if self.skip_expert_forward and x.shape[0] > 16384:
+                shared_out = torch.utils.checkpoint.checkpoint(_run_shared, x, use_reentrant=False)
+            else:
+                shared_out = _run_shared(x)
+        else:
+            shared_out = None
+        if self.skip_expert_forward and self.plans is not None and "_idx" in self.plans:
+            idx = self.plans.pop("_idx").long()
+            scores = self._scores(x)
+            top = scores.gather(-1, idx)
+            if self.sigmoid_router:
+                w = ((top / (top.sum(-1, keepdim=True) + 1e-20)) * self.c.route_scale).to(x.dtype)
+            else:
+                w = (top / top.sum(-1, keepdim=True)).to(x.dtype)
+        else:
+            w, idx = self.route(x)
+            if not self.skip_expert_forward and self.plans is not None:
+                self.plans["_idx"] = idx.to(torch.int16)
+        if self.skip_expert_forward:
+            bwd_keep = self.plans.pop("_bwd_keep", None) if (self.plans is not None and "_bwd_keep" in self.plans) else self._compute_bwd_keep(w, idx)
+        else:
+            bwd_keep = self._compute_bwd_keep(w, idx)
+            if self.plans is not None and bwd_keep is not None:
+                self.plans["_bwd_keep"] = bwd_keep
+            if self.record_bwd_used is not None and bwd_keep is not None:
+                self.record_bwd_used.update(bwd_keep)
+        plans = self.plans if EXPERTS_MODE != "loop" and not self.skip_expert_forward and self.plans is not None else None
+        if self.record_used is not None and plans is None:
+            self.record_used.update(torch.unique(idx).tolist())
+        if not self.skip_expert_forward:
+            if self.route_counts is not None:
+                self.route_counts += torch.bincount(idx.reshape(-1), minlength=self.c.n_experts)
+            if self.route_gates is not None:
+                self.route_gates.index_add_(0, idx.reshape(-1), w.reshape(-1).float())
+        C = self.token_chunk
+        if BALANCE_CHUNKS and x.shape[0] > C:
+            C = -(-x.shape[0] // max(1, round(x.shape[0] / C)))
+        el = self.expert_lora
+        lp = (el.A_gu, el.B_gu, el.A_d, el.B_d) if el is not None else (None,) * 4
+        scales = (self.scale_gu, self.scale_d) if (self.scale_gu is not None or self.scale_d is not None) else None
+        fn = ExpertsFnLoop if ((EXPERTS_MODE == "loop" or not x.is_cuda) and bwd_keep is None) else ExpertsFn
+        if x.shape[0] <= C:
+            args = (self.layer, self.experts, self.c, self.skip_expert_forward, el)
+            if fn is ExpertsFn:
+                args = (*args, self.plans, 0, bwd_keep, scales)
+            else:
+                args = (*args, scales)
+            y = fn.apply(x, w, idx, *lp, *args)
+        elif fn is ExpertsFnLoop:
+            y = torch.cat([ExpertsFnLoop.apply(x[i:i + C], w[i:i + C], idx[i:i + C], *lp, self.layer, self.experts,
+                                               self.c, self.skip_expert_forward, el, scales) for i in range(0, x.shape[0], C)])
+        else:
+            y = torch.cat([ExpertsFn.apply(x[i:i + C], w[i:i + C], idx[i:i + C], *lp, self.layer, self.experts, self.c,
+                                           self.skip_expert_forward, el, self.plans, i, bwd_keep, scales) for i in range(0, x.shape[0], C)])
+        if fn is ExpertsFn and plans is not None and self.record_used is not None:
+            for i in range(0, x.shape[0], C):
+                self.record_used.update(e for e, _, _ in plans[i][1])
+        return y + shared_out if shared_out is not None else y
+
+
+class DecoderLayer(nn.Module):
+    def __init__(self, g: GGUFModel, layer: int, rank: int = 16, dtype=torch.bfloat16, device="cuda"):
+        super().__init__()
+        c, p = g.config, f"blk.{layer}."
+        self.c, self.layer, self.kind = c, layer, c.layer_types[layer]
+        self.mixer = GatedDeltaNet(g, layer, rank, dtype, device=device) if self.kind == "linear" else Attention(g, layer, rank, dtype, device=device)
+        self.mlp = MoE(g, layer, rank, dtype, device=device)
+        self.register_buffer("in_norm", g.dequant(p + "attn_norm", torch.float32, device).reshape(-1), persistent=False)
+        post = p + ("post_attention_norm" if g.has(p + "post_attention_norm") else "ffn_norm")
+        self.register_buffer("post_norm", g.dequant(post, torch.float32, device).reshape(-1), persistent=False)
+
+    def mix(self, x, ids=None):
+        return x + self.mixer(rms_norm(x, self.in_norm, self.c.eps))
+
+    def ffn(self, h):
+        return h + self.mlp(rms_norm(h, self.post_norm, self.c.eps))
+
+    def forward(self, x, ids=None):
+        h = self.mix(x, ids=ids)
+        B, T, H = h.shape
+        return self.ffn(h.reshape(-1, H)).view(B, T, H)
+
+    def lora_parameters(self):
+        return [p for p in self.parameters() if p.requires_grad]
