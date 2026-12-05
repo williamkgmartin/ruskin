@@ -1,10 +1,11 @@
 """Hardware auto-planner and analytical performance estimator for ruskin.
 
-Inspects any local GGUF (or remote ``hf:<repo>:<quant>`` header via HTTP Range requests) together with live GPU
-VRAM, system RAM, and GPU architecture to choose safe, high-throughput settings across 8 GB -> 48+ GB GPUs.
+Inspects any local GGUF together with live GPU VRAM, system/cgroup RAM, cached ``ruskin bench``
+measurements, and GPU architecture to choose safe, high-throughput settings across 8 GB -> 80+ GB GPUs.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import asdict, dataclass
@@ -12,13 +13,84 @@ from dataclasses import asdict, dataclass
 import psutil
 import torch
 
+from ._env import cache_dir
 from .gguf_file import GGUFModel
 
 GB = 1e9
 GiB = 1 << 30
 
-# Datacenter GPUs where bf16 with fp32 accumulate already runs at full tensor-core throughput (no need for RUSKIN_F16).
-_DATACENTER_PAT = re.compile(r"\b(A100|A800|H100|H200|H800|B100|B200|GB200|GH200|L40S?|RTX PRO 6000)\b", re.IGNORECASE)
+# Datacenter & workstation GPUs where bf16 with fp32 accumulate already runs at full tensor-core throughput.
+_DATACENTER_PAT = re.compile(
+    r"\b(A100|A800|H100|H200|H800|B100|B200|GB200|GH200|L4|L40S?|A10G?|A16|A30|A40|"
+    r"RTX\s+A[456]000|RTX\s+[456]000\s+Ada|RTX\s+PRO\s+6000)\b",
+    re.IGNORECASE,
+)
+
+
+def read_cgroup_memory_bytes() -> tuple[int | None, int | None]:
+    """Return ``(limit_bytes, current_bytes)`` from cgroup v2 or v1, or ``(None, None)`` if unlimited/unavailable."""
+    # cgroup v2
+    try:
+        raw = open("/sys/fs/cgroup/memory.max").read().strip()
+        if raw.isdigit():
+            limit = int(raw)
+            if 0 < limit < (1 << 50):
+                cur = None
+                try:
+                    c_raw = open("/sys/fs/cgroup/memory.current").read().strip()
+                    if c_raw.isdigit():
+                        cur = int(c_raw)
+                except OSError:
+                    pass
+                return limit, cur
+    except OSError:
+        pass
+    # cgroup v1
+    try:
+        raw = open("/sys/fs/cgroup/memory/memory.limit_in_bytes").read().strip()
+        if raw.isdigit():
+            limit = int(raw)
+            if 0 < limit < (1 << 50):
+                cur = None
+                try:
+                    c_raw = open("/sys/fs/cgroup/memory/memory.usage_in_bytes").read().strip()
+                    if c_raw.isdigit():
+                        cur = int(c_raw)
+                except OSError:
+                    pass
+                return limit, cur
+    except OSError:
+        pass
+    return None, None
+
+
+def bench_cache_path():
+    return cache_dir() / "bench.json"
+
+
+def save_bench_cache(gpu_name: str, data: dict) -> None:
+    p = bench_cache_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        existing = json.loads(p.read_text()) if p.exists() else {}
+        existing[gpu_name] = data
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(existing, indent=2))
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def load_bench_cache(gpu_name: str) -> dict | None:
+    p = bench_cache_path()
+    try:
+        if p.exists():
+            data = json.loads(p.read_text())
+            if isinstance(data, dict) and gpu_name in data:
+                return data[gpu_name]
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 @dataclass(frozen=True)
@@ -42,19 +114,40 @@ def detect_hardware(device: int = 0) -> HardwareProfile:
     vm = psutil.virtual_memory()
     ram_tot = vm.total / GiB
     ram_avail = vm.available / GiB
+    cg_limit, cg_used = read_cgroup_memory_bytes()
+    if cg_limit is not None:
+        cg_tot = cg_limit / GiB
+        ram_tot = min(ram_tot, cg_tot)
+        if cg_used is not None:
+            ram_avail = min(ram_avail, max(0.0, (cg_limit - cg_used) / GiB))
+        else:
+            ram_avail = min(ram_avail, ram_tot)
     if not torch.cuda.is_available():
         return HardwareProfile("CPU", 0.0, 0.0, ram_tot, ram_avail, 0, 0, False)
     props = torch.cuda.get_device_properties(device)
     free_b, total_b = torch.cuda.mem_get_info(device)
     name = props.name
     is_consumer = (props.major >= 8) and not bool(_DATACENTER_PAT.search(name))
-    # Rough bandwidth/compute scaling from GPU properties for analytical ETA
+    # Rough bandwidth/compute scaling from GPU properties, overridden by cached `ruskin bench` when present
     sm = props.multi_processor_count
     vram_gb = total_b / GiB
     tflops = max(20.0, 1.25 * sm)
     dram = 1008.0 if vram_gb >= 22 and props.major >= 9 else 936.0 if vram_gb >= 22 else 504.0 if vram_gb >= 11 else 256.0
     pcie = 24.0 if vram_gb >= 12 else 13.3
     disk = 3.5 if vram_gb >= 12 else 1.6
+
+    cached = load_bench_cache(name)
+    if cached:
+        if cached.get("tflops_bf16", 0) > 0:
+            tflops = float(cached["tflops_bf16"])
+        if cached.get("pcie_gbs", 0) > 0:
+            pcie = float(cached["pcie_gbs"])
+        if cached.get("disk_gbs", 0) > 0:
+            disk = float(cached["disk_gbs"])
+        if "f16_ratio" in cached and props.major >= 8:
+            # Prefer fp16-accumulate only when measured speedup is meaningful (>= 1.25x)
+            is_consumer = float(cached["f16_ratio"]) >= 1.25
+
     return HardwareProfile(
         gpu_name=name,
         vram_total_gb=total_b / GiB,
@@ -292,12 +385,16 @@ def auto_plan(
         if rem_for_experts_if_bf16 >= (active_expert_bytes / GiB) + 4.0:
             act_quant, recompute_mids = "bf16", False
             act_ram_gb = act_bf16_gb
-        elif fp.stream_dim % 64 == 0 and (fp.stream_dim >= 4096 or ram_budget <= 28.0):
+        elif fp.stream_dim % 64 == 0 and (fp.stream_dim >= 4096 or ram_budget <= 28.0 or (hw.cc_major, hw.cc_minor) < (8, 9)):
             act_quant, recompute_mids = "int4", True
             act_ram_gb = act_int4_gb
-        else:
+        elif (hw.cc_major, hw.cc_minor) >= (8, 9):
             act_quant, recompute_mids = "fp8", True
             act_ram_gb = act_fp8_gb
+        else:
+            # Ampere (sm_80/86) lacks native fp8e4nv conversion in Triton; keep bf16 when int4 alignment doesn't match
+            act_quant, recompute_mids = "bf16", True
+            act_ram_gb = act_bf16_gb * 0.5
 
     # 6. Expert memory tier (GPU resident vs pinned RAM vs page cache vs NVMe HostTier)
     base_ram_gb = 2.5 + act_ram_gb + (dense_gb if dense_offload else 0.0) + (lora_state_gb * 0.5 if opt_cpu else 0.0)
@@ -408,6 +505,33 @@ def _estimate_tok_s(fp: ModelFootprint, hw: HardwareProfile, active_layers: int,
 
     step_s = max(gpu_fwd, pcie_fwd, disk_fwd) + max(gpu_bwd, pcie_bwd, disk_bwd) + 0.35
     return round(T / max(0.05, step_s), 1)
+
+
+def estimate_run(fp: ModelFootprint, plan: TrainingPlan, total_steps: int, tokens_per_step: float) -> tuple[float, float]:
+    """Return ``(est_seconds, est_disk_read_gb)`` for a training run."""
+    total_tokens = max(1.0, total_steps * tokens_per_step)
+    est_s = total_tokens / max(1.0, plan.est_tok_s)
+    if plan.expert_tier != "nvme":
+        return est_s, 0.0
+    active_layers = fp.n_layers - plan.prefix_cache_layer
+    exp_bytes_active = fp.expert_bytes * (active_layers / max(1, fp.n_layers)) * (fp.n_accesses / max(1, fp.n_layers))
+    fwd_frac = (plan.fwd_topm / fp.n_experts) if plan.fwd_topm > 0 else 1.0
+    bwd_frac = (plan.bwd_topk_mass / fp.n_experts) if plan.bwd_topk_mass > 0 else 1.0
+    miss_fwd = max(0.0, exp_bytes_active * fwd_frac - plan.host_cache_gb * GB - plan.slots * fp.slot_bytes)
+    miss_bwd = max(0.0, exp_bytes_active * bwd_frac - plan.host_cache_gb * GB - plan.slots * fp.slot_bytes)
+    disk_gb = total_steps * (miss_fwd + miss_bwd) / GB
+    return est_s, disk_gb
+
+
+def format_duration(seconds: float) -> str:
+    s = int(round(max(0.0, seconds)))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h {m:02d}m"
+    if m > 0:
+        return f"{m}m {sec:02d}s"
+    return f"{sec}s"
 
 
 def format_plan(fp: ModelFootprint, hw: HardwareProfile, plan: TrainingPlan) -> str:

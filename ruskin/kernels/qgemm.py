@@ -144,12 +144,16 @@ def qgemm(x: torch.Tensor, buf: torch.Tensor, woff: torch.Tensor, xoff: torch.Te
         BR, BK = 64, 64
         assert R % BR == 0
         y = out if out is not None else x.new_empty(x.shape[0], R)
+        if m == 0 or max_n == 0:
+            return y
         _qgemm_nt[(m, nt, R // BR)](x, y, buf, woff, xoff, R, K, x.stride(0), y.stride(0), RB=RB, QT=qtype,
                                     BN=BN, BR=BR, BK=BK, PREC=_prec(x), num_warps=4 if BN <= 64 else 8, num_stages=2)
     else:
         BR, BK = 64, 128 if K % 128 == 0 else 64
         assert R % BR == 0
         y = out if out is not None else x.new_empty(x.shape[0], K)
+        if m == 0 or max_n == 0:
+            return y
         _qgemm_nn[(m, nt, K // BK)](x, y, buf, woff, xoff, R, K, x.stride(0), y.stride(0), RB=RB, QT=qtype,
                                     BN=BN, BR=BR, BK=BK, PREC=_prec(x), num_warps=8, num_stages=3 if BN <= 64 else 2)
     return y

@@ -289,6 +289,9 @@ class ExpertProvider:
     def prepare(self, layer: int, experts: list[int]) -> None:
         pass
 
+    def prefetch(self, layer: int, experts, reserve: int = 0) -> None:
+        pass
+
     def get(self, layer: int, e: int, dtype, part: str) -> torch.Tensor:
         raise NotImplementedError
 
@@ -454,13 +457,14 @@ CHUNK_ROWS = env_int("CHUNK_ROWS", 4096)
 STREAM_MOE = env_bool("STREAM_MOE", True)
 
 
-def _chunks(segs, c: Config):
+def _chunks(segs, c: Config, device: torch.device | str = "cuda"):
     C = max(1, GROUP_BYTES // (2 * c.expert_dim * c.hidden * 2))
     out, ch, rows = [], [], 0
+    dev = torch.device(device)
 
     def flush():
         s0, s1 = ch[0][1], ch[-1][1] + ch[-1][2]
-        offs = torch.tensor([s + n - s0 for _, s, n in ch], dtype=torch.int32).to("cuda", non_blocking=True)
+        offs = torch.tensor([s + n - s0 for _, s, n in ch], dtype=torch.int32).to(dev, non_blocking=dev.type == "cuda")
         out.append((ch, s0, s1, offs))
 
     for seg in segs:
@@ -715,7 +719,7 @@ class ExpertsFn(torch.autograd.Function):
         provider.prepare(layer, [e for e, _, _ in segs])
         fused = _fused_ok(provider, layer, scales) and not f16
         pool = POOL_CHUNK and _pool_ok(provider, layer)
-        for ch, s0, s1, offs in _chunks(segs, c):
+        for ch, s0, s1, offs in _chunks(segs, c, x.device):
             es = [e for e, _, _ in ch]
             W = _chunk_kind(fused, ch, pool)(provider, layer, es, xdtype, ch, s0, offs, scales=scales)
             sub = _subchunks(ch, s0, s1, fused)
@@ -803,7 +807,7 @@ class ExpertsFn(torch.autograd.Function):
         provider.prepare(layer, [e for e, _, _ in segs])
         fused = _fused_ok(provider, layer, scales) and not f16
         pool = POOL_CHUNK and _pool_ok(provider, layer)
-        for ch, s0, s1, offs in _chunks(segs, ctx.c):
+        for ch, s0, s1, offs in _chunks(segs, ctx.c, x.device):
             es = [e for e, _, _ in ch]
             W = _chunk_kind(fused, ch, pool)(provider, layer, es, xdtype, ch, s0, offs, scales=scales)
             sub = _subchunks(ch, s0, s1, fused)

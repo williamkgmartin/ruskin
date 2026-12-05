@@ -11,18 +11,19 @@ import numpy as np
 import torch
 
 from ..arch.model import Model, Timer, _forward_phase, _masks
-from ..data import Micro, _pack, _pack_greedy
+from ..data import Micro, _pack, _pack_greedy, normalize_spans
 from ..gguf_file import GGUFModel
 from ..kernels.act_quant import pack_act
 from .host_tier import HostTier
 from .streaming import StreamingExperts
 
 
-def make_indexed_step(examples: list[tuple[list[int], int]], indices: list[int], tokens_per_micro: int, pad_id: int,
-                      token_mean: bool = False, micro_cost: int = 256) -> tuple[list[Micro], list[list[int]]]:
-    normed = [(i, max(1, p)) for i, p in examples]
-    n_ex = sum(1 for i, p in normed if len(i) > p)
-    n_scored = sum(max(0, len(i) - p) for i, p in normed)
+def make_indexed_step(examples: list[tuple[list[int], int | list[tuple[int, int]]]], indices: list[int],
+                      tokens_per_micro: int, pad_id: int, token_mean: bool = False,
+                      micro_cost: int = 256) -> tuple[list[Micro], list[list[int]]]:
+    normed = [(i, normalize_spans(i, p)) for i, p in examples]
+    n_ex = sum(1 for _, spans in normed if spans)
+    n_scored = sum(sum(e - s for s, e in spans) for _, spans in normed)
     paired = sorted(zip(indices, normed), key=lambda t: len(t[1][0]))
     ex_only = [ex for _, ex in paired]
     packed_ex = _pack(ex_only, tokens_per_micro, micro_cost) if micro_cost else _pack_greedy(ex_only, tokens_per_micro)
@@ -37,11 +38,14 @@ def make_indexed_step(examples: list[tuple[list[int], int]], indices: list[int],
         ids = torch.full((len(mb), T), pad_id, dtype=torch.long)
         w = torch.zeros(len(mb), T)
         ex_idxs = []
-        for b, (ex_idx, (i, n_prompt)) in enumerate(mb):
+        for b, (ex_idx, (i, spans)) in enumerate(mb):
             ex_idxs.append(ex_idx)
             ids[b, : len(i)] = torch.tensor(i)
-            if len(i) > n_prompt:
-                w[b, n_prompt: len(i)] = 1.0 / n_scored if token_mean else 1.0 / (n_ex * (len(i) - n_prompt))
+            ex_toks = sum(e - s for s, e in spans)
+            if ex_toks > 0:
+                val = 1.0 / n_scored if token_mean else 1.0 / (n_ex * ex_toks)
+                for s, e in spans:
+                    w[b, s:e] = val
         lengths = torch.tensor([len(ex[0]) for _, ex in mb], dtype=torch.long)
         out_micros.append(Micro(ids, w, sum(len(ex[0]) for _, ex in mb), lengths))
         out_ids.append(ex_idxs)
@@ -157,7 +161,7 @@ def build_prefix_cache(g: GGUFModel, prefix_layer: int, cache_dir: Path, meta_ke
         h0 = HostTier(g, layers, n_slots=1, threads=disk_threads)
         sb = h0.slot_bytes
         h0.close()
-        host = HostTier(g, layers, n_slots=int(host_cache_gb * 1e9 // sb), threads=disk_threads)
+        host = HostTier(g, layers, n_slots=max(g.config.top_k * 2, int(host_cache_gb * 1e9 // sb)), threads=disk_threads)
     provider = StreamingExperts(g, layers, n_slots=use_slots, host=host)
     model.set_experts(provider)
     if routing_counts is not None:

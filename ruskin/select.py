@@ -14,7 +14,10 @@ import torch
 
 
 def _esft_layer(score: torch.Tensor, p: float) -> list[int]:
-    share, order = (score / score.sum()).sort(descending=True)
+    total = score.sum()
+    if total <= 0:
+        return [0]
+    share, order = (score / total).sort(descending=True)
     n = int((share.cumsum(0) < p).sum().item()) + 1
     return order[: min(n, score.numel())].tolist()
 
@@ -24,6 +27,7 @@ def select(counts: dict, gates: dict, rule: str, k: int, rank: int, seed: int = 
     Returns (layer -> experts, rank per expert)."""
     layers = sorted(counts)
     n_exp = counts[layers[0]].numel()
+    k = min(k, n_exp)
     if rule == "top":
         return {l: counts[l].topk(k).indices.tolist() for l in layers}, rank
     if rule == "random":
@@ -48,4 +52,4 @@ def select(counts: dict, gates: dict, rule: str, k: int, rank: int, seed: int = 
 
 def share(counts: dict, chosen: dict) -> float:
     """Mean over layers of the routed-pair share the chosen experts carry."""
-    return sum(counts[l][chosen[l]].sum().item() / counts[l].sum().item() for l in counts) / len(counts)
+    return sum(counts[l][chosen[l]].sum().item() / max(1.0, counts[l].sum().item()) for l in counts) / max(1, len(counts))

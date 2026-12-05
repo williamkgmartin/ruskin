@@ -26,10 +26,10 @@ GGUF = os.environ.get(
     os.path.expanduser("~/models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"),
 )
 LLAMA_TOKENIZE = os.path.expanduser("~/models/engine/llama.cpp-qwen4/build/bin/llama-tokenize")
-KLD_BASE = os.environ.get(
-    "RUSKIN_QWEN4_KLD_BASE",
-    os.path.expanduser("~/dev/expert-cache-lora-finetuning/runs/qwen4/kld_base_512.bin"),
-)
+KLD_BASE = os.environ.get("RUSKIN_QWEN4_KLD_BASE", "")
+
+
+pytestmark = pytest.mark.gpu
 
 
 @pytest.fixture(scope="module")

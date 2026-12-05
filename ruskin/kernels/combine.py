@@ -18,7 +18,7 @@ def _combine(SRC, POS, W, S, Y, H, K: tl.constexpr, WEIGHTED: tl.constexpr, SCAL
         if WEIGHTED:
             v = v * tl.load(W + t * K + j).to(tl.float32)
         if SCALED:
-            v = v * tl.load(S + p)
+            v = v * tl.load(S + p).to(tl.float32)
         acc += v
     tl.store(Y + t * H + cols, acc.to(Y.dtype.element_ty), mask=m)
 
@@ -32,6 +32,6 @@ def combine(rows: torch.Tensor, pos: torch.Tensor, w: torch.Tensor | None, k: in
         return y
     BLOCK = 1024
     _combine[(N, triton.cdiv(H, BLOCK))](rows.contiguous(), pos.contiguous(), w.contiguous() if w is not None else rows,
-                                         scale if scale is not None else rows, y, H, K=k, WEIGHTED=w is not None,
+                                         scale.contiguous() if scale is not None else rows, y, H, K=k, WEIGHTED=w is not None,
                                          SCALED=scale is not None, BLOCK=BLOCK, num_warps=4)
     return y

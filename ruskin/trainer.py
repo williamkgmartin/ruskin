@@ -6,12 +6,14 @@ with automatic hardware planning, dynamic NVMe telemetry, checkpoint/resume, and
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import math
 import os
 import random
 import signal
 import time
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,10 +31,13 @@ from .arch.model import (
     row_losses,
     save_lora_state,
 )
-from .data import encode_chat, load_hf_dataset, load_jsonl, load_tokenizer
+from .data import encode_chat, load_hf_dataset, load_jsonl, load_tokenizer, scored_token_count
+from .doctor import check_cuda_support, parse_device
+from .export import export_gguf_lora, load_adapter_weights, save_adapter_weights
 from .gguf_file import GGUFModel
+from .hf_hub import resolve_model_path
 from .kernels import f16 as f16_mod
-from .planner import auto_plan, detect_hardware, format_plan, inspect_gguf
+from .planner import auto_plan, detect_hardware, estimate_run, format_duration, format_plan, inspect_gguf
 from .runtime.host_tier import HostTier
 from .runtime.offload_adam import OffloadAdamW
 from .runtime.prefix_cache import PrefixCacheReader, build_prefix_cache, make_indexed_step
@@ -170,12 +175,15 @@ class TrainConfig:
     tokens_per_micro: int = 0
     max_examples: int = 0
     max_len: int = 1024
+    loss_on: str = "all_assistant"
+    truncate: bool = False
     lr: float = 2e-4
     warmup: int = 10
     rank: int = 16
     alpha: float = 32.0
     token_mean: bool = False
     micro_cost: int = 256
+    device: str = "cuda"
     # Optional explicit hardware overrides (None / 0 = auto from planner)
     max_ram_gb: float = 0.0
     max_vram_gb: float = 0.0
@@ -210,55 +218,150 @@ class TrainConfig:
     eval_every: int = 50
     eval_n: int = 64
     save_every: int = 50
-    ckpt_every: int = 0
+    ckpt_every: int = 25
     resume: bool = False
+    force: bool = False
+    auto_export: bool = True
     init_lora: str = ""
     seed: int = 0
     wandb_project: str = ""
 
 
+def _data_fingerprint(spec: str) -> str:
+    if spec.startswith("hf:"):
+        return spec
+    p = Path(spec).expanduser()
+    if not p.exists():
+        return spec
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return f"sha256:{h.hexdigest()[:16]}"
+
+
+def _run_fingerprint(cfg: TrainConfig, g: GGUFModel) -> dict:
+    return {
+        "model_shards": [(os.path.basename(p), os.path.getsize(p)) for p in g.shards],
+        "data": _data_fingerprint(cfg.data),
+        "eval_data": _data_fingerprint(cfg.eval_data) if cfg.eval_data else "",
+        "max_len": cfg.max_len,
+        "loss_on": cfg.loss_on,
+        "truncate": cfg.truncate,
+        "max_examples": cfg.max_examples,
+        "rank": cfg.rank,
+        "alpha": cfg.alpha,
+        "expert_lora_k": cfg.expert_lora_k,
+        "preset": cfg.preset,
+        "layers": cfg.layers,
+        "seed": cfg.seed,
+    }
+
+
+def _filter_or_truncate(encoded: list[tuple[list[int], list[tuple[int, int]]]],
+                        max_len: int, truncate: bool) -> tuple[list[tuple[list[int], list[tuple[int, int]]]], int, int]:
+    kept = []
+    dropped = 0
+    truncated = 0
+    for ids, spans in encoded:
+        if len(ids) > max_len:
+            if truncate:
+                ids = ids[:max_len]
+                spans = [(s, min(e, max_len)) for s, e in spans if s < max_len and min(e, max_len) > s]
+                truncated += 1
+            else:
+                dropped += 1
+                continue
+        if scored_token_count(ids, spans) <= 0:
+            dropped += 1
+            continue
+        kept.append((ids, spans))
+    return kept, dropped, truncated
+
+
 def _load_examples(cfg: TrainConfig, tok):
     if cfg.data.startswith("hf:"):
-        rows = load_hf_dataset(cfg.data, max_examples=cfg.max_examples)
+        # Request enough rows to cover train + held-out eval split consistently after deterministic shuffle
+        fetch_n = 0
+        if cfg.max_examples > 0:
+            fetch_n = cfg.max_examples if cfg.eval_data else int(math.ceil(cfg.max_examples * 1.15)) + cfg.eval_n
+        rows = load_hf_dataset(cfg.data, max_examples=fetch_n, seed=cfg.seed)
     else:
         rows = load_jsonl(cfg.data)
-    rng = random.Random(cfg.seed)
-    rng.shuffle(rows)
+        rng = random.Random(cfg.seed)
+        rng.shuffle(rows)
     if cfg.eval_data:
-        held_rows = load_hf_dataset(cfg.eval_data, max_examples=cfg.eval_n) if cfg.eval_data.startswith("hf:") else load_jsonl(cfg.eval_data)[: cfg.eval_n]
+        held_rows = (
+            load_hf_dataset(cfg.eval_data, max_examples=cfg.eval_n, seed=cfg.seed)
+            if cfg.eval_data.startswith("hf:")
+            else load_jsonl(cfg.eval_data)[: cfg.eval_n]
+        )
     else:
         n_eval = min(cfg.eval_n, max(0, len(rows) // 10))
         held_rows, rows = rows[:n_eval], rows[n_eval:]
     if cfg.max_examples > 0:
         rows = rows[: cfg.max_examples]
-    enc = lambda r: encode_chat(tok, r, enable_thinking=cfg.thinking)
-    train = [t for t in map(enc, rows) if len(t[0]) <= cfg.max_len and len(t[0]) > t[1]]
-    test = [t for t in map(enc, held_rows) if len(t[0]) <= cfg.max_len and len(t[0]) > t[1]]
-    if len(train) < len(rows):
-        print(f"filtered {len(rows) - len(train)} training examples (> --max-len {cfg.max_len} or empty completion)", flush=True)
+    enc = lambda r: encode_chat(tok, r, enable_thinking=cfg.thinking, loss_on=cfg.loss_on)
+    train_raw = list(map(enc, rows))
+    test_raw = list(map(enc, held_rows))
+    train, n_drop, n_trunc = _filter_or_truncate(train_raw, cfg.max_len, cfg.truncate)
+    test, _, _ = _filter_or_truncate(test_raw, cfg.max_len, cfg.truncate)
+    if n_trunc > 0:
+        pct = 100.0 * n_trunc / max(1, len(rows))
+        print(f"truncated {n_trunc}/{len(rows)} ({pct:.1f}%) training examples to --max-len {cfg.max_len}", flush=True)
+    if n_drop > 0:
+        pct = 100.0 * n_drop / max(1, len(rows))
+        msg = f"dropped {n_drop}/{len(rows)} ({pct:.1f}%) training examples (> --max-len {cfg.max_len} or empty assistant turn)"
+        if pct > 5.0:
+            warnings.warn(f"{msg} — consider raising --max-len or passing --truncate", RuntimeWarning)
+        print(f"WARNING: {msg}" if pct > 5.0 else msg, flush=True)
     assert train, "no training examples left after filtering"
     return train, test
 
 
 def run_train(cfg: TrainConfig) -> dict:
+    dev_idx = parse_device(cfg.device)
+    check_cuda_support(dev_idx)
+    torch.cuda.set_device(dev_idx)
+    dev = torch.device("cuda", dev_idx)
+
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     out = Path(cfg.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
     ckpt_path = out / "ckpt.pt"
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False) if cfg.resume and ckpt_path.exists() else None
-    if ckpt is not None and (cfg.expert_lora_k or cfg.expert_lora_from):
-        cfg.expert_lora_from = str(out / "expert_lora.json")
+    ckpt = None
+    if cfg.resume:
+        if not ckpt_path.exists():
+            raise FileNotFoundError(
+                f"--resume was specified, but no checkpoint exists at {ckpt_path}. "
+                "Remove --resume to start a fresh run."
+            )
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if cfg.expert_lora_k or cfg.expert_lora_from:
+            cfg.expert_lora_from = str(out / "expert_lora.json")
 
     torch.manual_seed(cfg.seed)
     random.seed(cfg.seed)
 
-    g = GGUFModel(cfg.model)
+    resolved_model = resolve_model_path(cfg.model)
+    g = GGUFModel(resolved_model)
+    fingerprint = _run_fingerprint(cfg, g)
+    if ckpt is not None and "fingerprint" in ckpt and not cfg.force:
+        prev_fp = ckpt["fingerprint"]
+        diffs = [k for k in fingerprint if prev_fp.get(k) != fingerprint[k]]
+        if diffs:
+            detail = "; ".join(f"{k}: checkpoint={prev_fp.get(k)!r} vs current={fingerprint[k]!r}" for k in diffs)
+            raise ValueError(
+                f"Checkpoint {ckpt_path} does not match current run settings ({detail}). "
+                "Pass --force to resume anyway."
+            )
+
     tok = load_tokenizer(g.path)
     pad = tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0)
     train, test = _load_examples(cfg, tok)
 
     total_layers = cfg.layers or g.config.n_layers
-    hw = detect_hardware()
+    hw = detect_hardware(dev_idx)
     fp = inspect_gguf(g, list(range(total_layers)))
     plan = auto_plan(
         fp, hw, preset=cfg.preset, max_ram_gb=cfg.max_ram_gb, max_vram_gb=cfg.max_vram_gb,
@@ -285,6 +388,11 @@ def run_train(cfg: TrainConfig) -> dict:
     prefix_K = plan.prefix_cache_layer if cfg.prefix_cache_layer is None else cfg.prefix_cache_layer
     if g.config.arch == "inkling2_loop" and prefix_K > 0:
         raise ValueError("--prefix-cache-layer is not supported for looped architecture inkling2_loop")
+    if prefix_K > 0 and g.config.ple_layers and prefix_K <= max(g.config.ple_layers):
+        raise ValueError(
+            f"--prefix-cache-layer {prefix_K} must be > max PLE layer {max(g.config.ple_layers)} "
+            f"(PLE layers {g.config.ple_layers} require token ids)"
+        )
 
     f16_mod.set_enabled(use_f16)
     mean_len = sum(len(t[0]) for t in train) / len(train)
@@ -297,12 +405,24 @@ def run_train(cfg: TrainConfig) -> dict:
     else:
         total_steps = max(1, math.ceil(len(train) / examples_per_step))
 
+    est_s, est_disk_gb = estimate_run(fp, plan, total_steps, examples_per_step * mean_len)
     print(format_plan(fp, hw, plan), flush=True)
-    print(f"Dataset  : {len(train)} train (mean {mean_len:.0f} tok), {len(test)} eval | "
+    print(f"Dataset  : {len(train)} train (mean {mean_len:.0f} tok, loss_on={cfg.loss_on}), {len(test)} eval | "
           f"{examples_per_step} ex/step (~{examples_per_step * mean_len:.0f} tok/step) x {total_steps} steps", flush=True)
+    if est_disk_gb >= 1000.0:
+        disk_msg = f" | est SSD reads ~{est_disk_gb / 1000.0:.2f} TB (NVMe streaming; reads do not consume flash write endurance)"
+    elif est_disk_gb >= 1.0:
+        disk_msg = f" | est SSD reads ~{est_disk_gb:.0f} GB"
+    else:
+        disk_msg = ""
+    print(f"Estimate : ~{format_duration(est_s)} wall time{disk_msg}", flush=True)
 
+    run_t0 = time.perf_counter()
     saved_args = {
         **cfg.__dict__,
+        "model": resolved_model,
+        "resolved_arch": g.config.arch,
+        "gpu_name": hw.gpu_name,
         "resolved_plan": plan.to_dict(),
         "examples_per_step": examples_per_step,
         "total_steps": total_steps,
@@ -347,7 +467,7 @@ def run_train(cfg: TrainConfig) -> dict:
     layers = list(range(prefix_K, total_layers))
     t0 = time.perf_counter()
     model = Model(
-        g, layers, rank=cfg.rank, dtype=torch.bfloat16, dense_offload=dense_offload,
+        g, layers, rank=cfg.rank, dtype=torch.bfloat16, dense_offload=dense_offload, device=dev,
         ple_cache_mb=plan.ple_cache_mb, ple_ram_resident=plan.ple_ram_resident,
     )
     for mod in model.modules():
@@ -378,7 +498,7 @@ def run_train(cfg: TrainConfig) -> dict:
         print(f"host tier: {host.n_slots} slots ({host.nbytes / 1e9:.1f} GB pinned, "
               f"{host.n_slots / c.n_experts:.1f} layers)", flush=True)
 
-    provider = StreamingExperts(g, layers, n_slots=n_slots, host=host, pin_gguf=pin_gguf)
+    provider = StreamingExperts(g, layers, n_slots=n_slots, device=dev, host=host, pin_gguf=pin_gguf)
     model.set_experts(provider)
     print(f"expert pool: {n_slots}/{max_slots} slots ({n_slots * provider.slot_bytes / (1 << 30):.2f} GiB)", flush=True)
 
@@ -394,12 +514,12 @@ def run_train(cfg: TrainConfig) -> dict:
         prof, prof_ids = make_indexed_step([train[i] for i in range(n_prof)], list(range(n_prof)),
                                            tokens_per_micro, pad, cfg.token_mean, cfg.micro_cost)
         for L in model.layers:
-            L.mlp.route_counts = torch.zeros(c.n_experts, dtype=torch.long, device="cuda")
-            L.mlp.route_gates = torch.zeros(c.n_experts, dtype=torch.float32, device="cuda")
+            L.mlp.route_counts = torch.zeros(c.n_experts, dtype=torch.long, device=dev)
+            L.mlp.route_gates = torch.zeros(c.n_experts, dtype=torch.float32, device=dev)
         for i in range(0, len(prof), 4):
             p_inputs = ([train_cache.load_microbatch(ex_ids) for ex_ids in prof_ids[i:i + 4]]
                         if train_cache is not None else [mb.ids for mb in prof[i:i + 4]])
-            layer_major_eval(model, p_inputs, lambda m, h, *_: torch.zeros((), device="cuda"), provider,
+            layer_major_eval(model, p_inputs, lambda m, h, *_: torch.zeros((), device=dev), provider,
                              batched_ffn=True, pad_id=pad, lengths=[mb.lengths for mb in prof[i:i + 4]])
         counts = {L.layer: L.mlp.route_counts.cpu() for L in model.layers}
         gates = {L.layer: L.mlp.route_gates.cpu() for L in model.layers}
@@ -436,7 +556,7 @@ def run_train(cfg: TrainConfig) -> dict:
         model.act_arena.reserve(est)
 
     if cfg.init_lora:
-        load_lora_state(model, torch.load(cfg.init_lora, map_location="cpu", weights_only=False))
+        load_lora_state(model, load_adapter_weights(cfg.init_lora))
 
     params = model.lora_parameters()
     opt = OffloadAdamW(params, lr=cfg.lr, weight_decay=0.0) if opt_cpu else torch.optim.AdamW(params, lr=cfg.lr, weight_decay=0.0)
@@ -471,6 +591,7 @@ def run_train(cfg: TrainConfig) -> dict:
     def save_ckpt(step):
         tmp = ckpt_path.with_suffix(".tmp")
         torch.save({
+            "fingerprint": fingerprint,
             "lora": save_lora_state(model),
             "opt": opt.state_dict(), "sched": sched.state_dict(),
             "order": order, "pos": pos, "step": step,
@@ -546,15 +667,21 @@ def run_train(cfg: TrainConfig) -> dict:
                     keep[allr.topk(k).indices] = True
                     f = torch.where(keep, allw.sum() / allw[keep].sum(), 0.0)
                 else:
-                    l = allr.clamp_min(1e-6)
-                    capped = torch.zeros(n, dtype=torch.bool, device=l.device)
-                    for _ in range(n):
-                        c_val = (k - capped.sum()) / l[~capped].sum()
-                        new = ~capped & (c_val * l >= 1)
-                        if not new.any():
-                            break
-                        capped |= new
-                    p_val = torch.where(capped, torch.ones_like(l), c_val * l).clamp_max(1.0)
+                    if k >= n:
+                        p_val = torch.ones(n, dtype=allr.dtype, device=allr.device)
+                    else:
+                        l = allr.clamp_min(1e-6)
+                        capped = torch.zeros(n, dtype=torch.bool, device=l.device)
+                        c_val = torch.ones((), dtype=l.dtype, device=l.device)
+                        for _ in range(n):
+                            if capped.all():
+                                break
+                            c_val = (k - capped.sum()) / l[~capped].sum()
+                            new = ~capped & (c_val * l >= 1)
+                            if not new.any():
+                                break
+                            capped |= new
+                        p_val = torch.where(capped, torch.ones_like(l), c_val * l).clamp_max(1.0)
                     keep = torch.rand(n, device=allr.device) < p_val
                     if not keep.any():
                         keep[allr.argmax()] = True
@@ -580,7 +707,7 @@ def run_train(cfg: TrainConfig) -> dict:
 
             if need_step1_topm:
                 for L in model.layers:
-                    L.mlp.route_gates = torch.zeros(c.n_experts, dtype=torch.float32, device="cuda")
+                    L.mlp.route_gates = torch.zeros(c.n_experts, dtype=torch.float32, device=dev)
 
             use_select = select_fn if (sel_bp < 1.0 and g.config.arch != "inkling2_loop") else None
             loss = layer_major_step(
@@ -637,13 +764,20 @@ def run_train(cfg: TrainConfig) -> dict:
             stop_file = out / "STOP"
             stopping = stop_file.exists() or stop_sig[0] is not None
             if (cfg.save_every and (step % cfg.save_every == 0 or step == total_steps)) or stopping:
-                torch.save(save_lora_state(model), out / "lora.pt")
+                save_adapter_weights(save_lora_state(model), out / "adapter.safetensors")
             if (cfg.ckpt_every and step % cfg.ckpt_every == 0) or stopping:
                 save_ckpt(step)
             if stopping:
                 if stop_file.exists():
                     stop_file.unlink()
                 break
+        if last_rec:
+            saved_args["elapsed_str"] = format_duration(time.perf_counter() - run_t0)
+            (out / "args.json").write_text(json.dumps(saved_args, indent=2))
+            if not (out / "adapter.safetensors").exists():
+                save_adapter_weights(save_lora_state(model), out / "adapter.safetensors")
+            if cfg.auto_export:
+                export_gguf_lora(out, gguf_path=resolved_model)
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
         signal.signal(signal.SIGTERM, prev_sigterm)

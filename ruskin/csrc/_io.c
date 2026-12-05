@@ -168,13 +168,14 @@ int ruskin_io_run_batch(
     if ((__u32)qd > r->sq_entries) qd = (int)r->sq_entries;
 
     int next_op = 0;
-    int inflight = 0;
+    int inflight = 0;       // total SQEs pushed to ring (submitted + unsubmitted)
+    unsigned unsubmitted = 0;
     int completed = 0;
     uint64_t total_bytes = 0;
     int rc = 0;
 
     while (completed < n_ops) {
-        unsigned to_submit = 0;
+        unsigned added = 0;
         __u32 tail = __atomic_load_n(r->sq_tail, __ATOMIC_RELAXED);
         __u32 head = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
 
@@ -192,18 +193,24 @@ int ruskin_io_run_batch(
             tail++;
             next_op++;
             inflight++;
-            to_submit++;
+            added++;
         }
-        if (to_submit > 0) {
+        if (added > 0) {
             __atomic_store_n(r->sq_tail, tail, __ATOMIC_RELEASE);
+            unsubmitted += added;
         }
 
         unsigned min_comp = (inflight >= qd || next_op == n_ops) ? 1 : 0;
-        int ret = sys_io_uring_enter(r->ring_fd, to_submit, min_comp, min_comp ? IORING_ENTER_GETEVENTS : 0);
+        int ret = sys_io_uring_enter(r->ring_fd, unsubmitted, min_comp, min_comp ? IORING_ENTER_GETEVENTS : 0);
         if (ret < 0) {
             if (errno == EINTR) continue;
             rc = -errno;
             break;
+        }
+        if ((unsigned)ret <= unsubmitted) {
+            unsubmitted -= (unsigned)ret;
+        } else {
+            unsubmitted = 0;
         }
 
         __u32 ch = __atomic_load_n(r->cq_head, __ATOMIC_RELAXED);
@@ -226,7 +233,8 @@ int ruskin_io_run_batch(
         if (rc != 0) break;
     }
 
-    while (rc != 0 && inflight > 0) {
+    int submitted_inflight = inflight - (int)unsubmitted;
+    while (rc != 0 && submitted_inflight > 0) {
         int ret = sys_io_uring_enter(r->ring_fd, 0, 1, IORING_ENTER_GETEVENTS);
         if (ret < 0) {
             if (errno == EINTR) continue;
@@ -235,7 +243,7 @@ int ruskin_io_run_batch(
         __u32 ch = __atomic_load_n(r->cq_head, __ATOMIC_RELAXED);
         __u32 ct = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
         while (ch != ct) {
-            inflight--;
+            submitted_inflight--;
             ch++;
         }
         __atomic_store_n(r->cq_head, ch, __ATOMIC_RELEASE);

@@ -1,8 +1,8 @@
-# ruskin
+# ruskin — MoE LoRA from GGUF on 8 GB VRAM
 
 **Fast, low-VRAM LoRA fine-tuning of Mixture-of-Experts (MoE) models straight from GGUF — scaling seamlessly from an 8 GB laptop GPU to 24–80 GB workstations.**
 
-`ruskin` fine-tunes quantized GGUF MoE checkpoints directly without converting to FP16/BF16 safetensors, without external inference-engine kernel wheels, and without hand-tuning offload flags. It inspects your GGUF and hardware (VRAM, system RAM, GPU architecture), automatically places experts across **GPU VRAM → pinned RAM → page cache → NVMe (`io_uring` `O_DIRECT`)**, and exports standard GGUF LoRA adapters ready for **`ruskin-infer`** and **`llama.cpp`**.
+`ruskin` fine-tunes quantized GGUF MoE checkpoints directly without converting to FP16/BF16 safetensors and without hand-tuning offload flags. It inspects your GGUF and hardware (VRAM, system/cgroup RAM, GPU architecture, cached disk/PCIe benchmarks), automatically places experts across **GPU VRAM → pinned RAM → page cache → NVMe (`io_uring` `O_DIRECT`)**, saves safe `adapter.safetensors` weights, and auto-exports GGUF LoRA adapters (`adapter.gguf`) ready to serve immediately in **`ruskin-infer`** (and **`llama.cpp` / Ollama** for mainline architectures).
 
 ---
 
@@ -13,8 +13,8 @@
   - **Inkling 2 Mini (`inkling2_loop`)** — full 3-pass looped architecture training (block attention residuals, sliding + global attention with relative bias & sinks, SiTU softcap, NVFP4 / Q4_K_XL merged `ffn_gate_up_exps` + per-expert `.scale`).
 - **Flagship extreme-scale support**:
   - **Qwen3.5-397B-A17B (`qwen35moe`)** — stream 138 GB of routed experts straight from NVMe on an **8 GB VRAM** laptop, plus Qwen3.5/3.6 (35B / 122B), Qwen3-Next (80B), and Qwen3-MoE (30B).
-- **Zero-dependency standalone Triton dequantization**: Bit-exact (`max_abs_err == 0.0` vs `gguf.quants`) GPU dequantization for all 14 GGML quant formats (`Q8_0`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ4_NL`, `IQ3_S`, `IQ2_S`, `IQ4_XS`, `MXFP4`, `NVFP4`) — works on any PyTorch 2.5+ / Triton 3.0+ CUDA setup.
-- **Hardware-aware auto-planner (`ruskin plan`)**: Automatically sizes GPU expert cache slots, picks the fastest safe memory tier, switches on row-scaled FP16-accumulate GEMMs on consumer GeForce GPUs (RTX 30/40/50) while keeping native BF16 on datacenter GPUs (A100/H100/B200), and tunes activation compression (`bf16` / `fp8` / `int4`).
+- **Zero-dependency standalone Triton dequantization**: Bit-exact (`max_abs_err == 0.0` vs `gguf.quants`) GPU dequantization for all 14 GGML quant formats (`Q8_0`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ4_NL`, `IQ3_S`, `IQ2_S`, `IQ4_XS`, `MXFP4`, `NVFP4`).
+- **Hardware-aware auto-planner (`ruskin plan` + `ruskin bench`)**: Measures your actual GPU TFLOPS (BF16 vs FP16-acc), PCIe H2D bandwidth, and disk read speed, respects Linux cgroup container memory limits, and picks safe, high-throughput tiers automatically.
 - **Three quality/speed presets**:
   - `--preset exact` — mathematically lossless full-depth training.
   - `--preset fast` — full-depth near-lossless training (cuts PCIe/NVMe traffic 60–70% with `< +0.01` eval loss delta).
@@ -22,25 +22,46 @@
 
 ---
 
+## Serving Compatibility Matrix
+
+| Architecture | Models | `ruskin-infer` (`ruskin serve`) | Mainline `llama.cpp` / Ollama | `ruskin sample --compare` |
+|---|---|---|---|---|
+| `qwen4exp` (`qwen4`) | Qwen4-35B-A3B | **Yes** (dense + `--sparse-experts`) | Fork only (`llama.cpp` PR #33626) | **Yes** |
+| `inkling2_loop` | Inkling 2 Mini | **Yes** (dense + `--sparse-experts`) | No | **Yes** |
+| `qwen35moe` | Qwen3.5 / 3.6 (35B, 122B, 397B) | **Yes** | **Yes** (dense `adapter.gguf`) | **Yes** |
+| `qwen3next` / `qwen3moe` | Qwen3-Next-80B, Qwen3-30B-A3B | **Yes** | **Yes** (dense `adapter.gguf`) | **Yes** |
+
+> **Routed-expert LoRA trade-off (`--expert-lora-k`)**: Adapting routed experts gives extra task capacity, and `--sparse-experts` keeps the exported adapter tiny (using `.lora_map`, supported by `ruskin-infer`). Note that in `ruskin-infer`, routed-expert LoRA forces the offload serving path rather than hybrid GPU/CPU serving, which reduces serving throughput compared to attention/shared-only LoRA.
+
+---
+
 ## Verified Performance (Single RTX 4060 Laptop — 8 GB VRAM, 32 GB RAM, 1.6 GB/s NVMe)
 
-Even on one of the most constrained modern NVIDIA GPUs (8 GB VRAM, PCIe 4.0 x8), `ruskin` delivers practical SFT throughput:
+| Model (GGUF) | Expert Tier | `exact` | `fast` (full-depth) | `turbo` (suffix) | Peak VRAM | Status |
+|---|---|---:|---:|---:|---:|---|
+| **Qwen4-35B-A3B** (`UD-IQ4_XS`, 30 GiB incl. PLE) | RAM page cache + disk PLE | **450 tok/s** | **680–720 tok/s** | **1,770–2,118 tok/s** | 4.2–6.1 GiB | **Measured** |
+| **Qwen3.5-397B-A17B** (`UD-IQ3_S`, 138 GB experts) | NVMe `io_uring` `O_DIRECT` | **156 tok/s** | **161–220 tok/s** | **256–339 tok/s** | 5.9–6.5 GiB | **Measured** |
 
-| Model (GGUF) | Expert Tier | `exact` | `fast` (full-depth) | `turbo` (suffix) | Peak VRAM |
-|---|---|---:|---:|---:|---:|
-| **Qwen4-35B-A3B** (`UD-IQ4_XS`, 30 GiB incl. PLE) | RAM page cache + disk PLE | **450 tok/s** | **680–720 tok/s** | **1,770–2,118 tok/s** | 4.2–6.1 GiB |
-| **Qwen3.5-397B-A17B** (`UD-IQ3_S`, 138 GB experts) | NVMe `io_uring` `O_DIRECT` | **156 tok/s** | **161–220 tok/s** | **256–339 tok/s** | 5.9–6.5 GiB |
-
-*Desktop GPUs with 16–32+ GB VRAM and 64+ GB RAM run significantly faster because `ruskin` automatically upgrades to GPU-resident experts or pinned-RAM zero-copy streaming and RAM-resident Qwen4 PLE.*
+Reproducing the **Qwen3.5-397B-A17B (156 tok/s on 8 GB VRAM)** run:
+```bash
+ruskin train \
+  --model unsloth/Qwen3.5-397B-A17B-GGUF:UD-IQ3_S \
+  --data my_sft_data.jsonl \
+  --preset exact \
+  --max-len 1024 \
+  --steps 50 \
+  --out runs/qwen397b_exact
+```
+*(NVMe streaming reads ~130–200 GB per step; note that SSD **reads** do not consume flash write endurance / TBW, though sustained reads will warm the drive — `ruskin` prints live NVMe temperature and read GB per step.)*
 
 ### Hardware Scaling Matrix (Automatic)
 
-| Hardware Class | Qwen4-35B (`UD-IQ4_XS`) | Inkling 2 Mini (`Q4_K_XL`) | Qwen3.5-397B (`UD-IQ3_S`) |
-|---|---|---|---|
-| **8 GB VRAM + 32 GB RAM** | Page-cache experts + disk PLE + `int4` acts | Page-cache experts + `int4`/`fp8` acts | NVMe `io_uring` `O_DIRECT` + `dense_offload` |
-| **16 GB VRAM + 64 GB RAM** | Pinned-RAM experts + RAM-resident PLE | Pinned-RAM experts (zero-copy H2D) | NVMe + large GPU/host cache |
-| **24–32 GB VRAM + 64+ GB RAM** | **100% GPU-resident experts** + RAM PLE | **100% GPU-resident experts** | NVMe / large pinned host pool |
-| **80 GB H100/A100 + 256 GB RAM** | 100% GPU-resident, native BF16 | 100% GPU-resident, native BF16 | Pinned-RAM full 138 GB GGUF, native BF16 |
+| Hardware Class | Qwen4-35B (`UD-IQ4_XS`) | Inkling 2 Mini (`Q4_K_XL`) | Qwen3.5-397B (`UD-IQ3_S`) | Status |
+|---|---|---|---|---|
+| **8 GB VRAM + 32 GB RAM** (RTX 4060 Laptop) | Page-cache experts + disk PLE + `int4` acts | Page-cache experts + `int4`/`fp8` acts | NVMe `io_uring` `O_DIRECT` + `dense_offload` | **Measured** |
+| **16 GB VRAM + 64 GB RAM** | Pinned-RAM experts + RAM-resident PLE | Pinned-RAM experts (zero-copy H2D) | NVMe + large GPU/host cache | *Planned / extrapolated* |
+| **24–32 GB VRAM + 64+ GB RAM** | **100% GPU-resident experts** + RAM PLE | **100% GPU-resident experts** | NVMe / large pinned host pool | *Planned / extrapolated* |
+| **80 GB H100/A100 + 256 GB RAM** | 100% GPU-resident, native BF16 | 100% GPU-resident, native BF16 | Pinned-RAM full 138 GB GGUF, native BF16 | *Planned / extrapolated* |
 
 ---
 
@@ -48,9 +69,11 @@ Even on one of the most constrained modern NVIDIA GPUs (8 GB VRAM, PCIe 4.0 x8),
 
 ### 1. Install
 
-Requires **Linux**, **Python 3.11+**, **NVIDIA GPU (Ampere / Ada / Hopper / Blackwell, 8 GB+ VRAM)**, and `gcc` (for the tiny `io_uring` / `pread` C helpers compiled on first use into `~/.cache/ruskin`).
+Requires **Linux**, **Python 3.11+**, **NVIDIA GPU (Ampere / Ada / Hopper / Blackwell, compute capability ≥ 8.0, 8 GB+ VRAM)**, PyTorch 2.14+, Triton 3.8+, Transformers 5.19+. (`gcc` + Linux kernel headers are recommended for native `io_uring` / `pread` helpers, with automatic Python fallbacks if absent.)
 
 ```bash
+pip install ruskin
+# or from source:
 git clone https://github.com/williamkgmartin/ruskin.git
 cd ruskin
 uv venv && source .venv/bin/activate
@@ -59,19 +82,22 @@ uv pip install -e .
 
 Optional extras:
 ```bash
-uv pip install -e ".[datasets]"   # Hugging Face hf:<dataset> loader & Parquet support
-uv pip install -e ".[wandb]"      # Weights & Biases logging
-uv pip install -e ".[dev]"        # pytest test suite
+pip install "ruskin[datasets]"   # Hugging Face hf:<dataset> loader
+pip install "ruskin[wandb]"      # Weights & Biases logging
+pip install "ruskin[dev]"        # pytest test suite
 ```
 
-### 2. Inspect your machine & model
+### 2. Check & benchmark your machine
 
 ```bash
-# Measure your GPU's BF16 / FP16-acc TFLOPS and PCIe H2D bandwidth
+# Verify GPU, driver, gcc, io_uring, O_DIRECT, cgroup RAM, and disk space
+ruskin doctor
+
+# Measure BF16 vs FP16-acc TFLOPS, PCIe H2D, and disk read speed (cached for auto-planner)
 ruskin bench
 
-# See auto-tuned exact / fast / turbo training plans for any GGUF
-ruskin plan /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+# Inspect auto-tuned exact / fast / turbo plans (supports local path or hf:<repo>:<quant>)
+ruskin plan unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS
 ```
 
 ### 3. Prepare training data
@@ -85,14 +111,14 @@ ruskin plan /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
 {"instruction": "...", "input": "...", "output": "..."}
 ```
 
-The tokenizer and chat template are loaded directly from the GGUF header (no separate `tokenizer.json` required). Loss is masked to the final assistant turn only.
+The tokenizer and chat template are loaded directly from the GGUF header. By default, loss is computed over **all assistant turns** (`--loss-on all_assistant`; pass `--loss-on last_assistant` for final-turn-only masking).
 
 ### 4. Fine-tune
 
 ```bash
-# Qwen4-35B-A3B (full 40 layers, near-lossless fast preset)
+# Qwen4-35B-A3B (downloads only UD-IQ4_XS shards, auto-exports adapter.gguf on finish)
 ruskin train \
-  --model /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --model unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS \
   --data my_data.jsonl \
   --preset fast \
   --epochs 1 \
@@ -105,29 +131,27 @@ ruskin train \
   --preset exact \
   --expert-lora-k 8 \
   --out runs/inkling2_sft
-
-# Qwen3.5-397B-A17B streaming from NVMe
-ruskin train \
-  --model /path/to/Qwen3.5-397B-A17B-UD-IQ3_S-00001-of-00004.gguf \
-  --data my_data.jsonl \
-  --preset fast \
-  --steps 50 \
-  --out runs/qwen397b_sft
 ```
 
-> **Tip for tight-RAM laptops**: Wrapping long jobs with `systemd-run --user --scope -p MemoryMax=24G -p MemorySwapMax=0 ruskin train ...` guarantees any unexpected RAM spike stops the training job cleanly without touching your desktop session.
+### 5. Sanity-check, Export & Serve
 
-### 5. Export to GGUF LoRA & Serve
+`ruskin train` automatically saves `adapter.safetensors` and exports `adapter.gguf` when training completes.
 
 ```bash
-# Exports runs/qwen4_sft/adapter.gguf (shape-checked against the base GGUF)
-ruskin export runs/qwen4_sft
+# Instant before/after sanity check (works on every architecture with zero extra installs)
+ruskin sample runs/qwen4_sft "Explain Mixture-of-Experts routing in two sentences." --compare
 
-# Compact sparse export when using --expert-lora-k
+# Serve immediately with ruskin-infer (OpenAI-compatible API, routes by model name)
+ruskin serve --model /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --lora qwen4-sft=runs/qwen4_sft/adapter.gguf
+
+# Optional: re-export compact sparse expert LoRA (for --expert-lora-k with ruskin-infer)
 ruskin export runs/inkling2_sft --sparse-experts
+
+# Optional: publish adapter + auto-generated model card to Hugging Face Hub
+ruskin push runs/qwen4_sft hf://your-user/qwen4-my-adapter
 ```
 
-Load the exported `adapter.gguf` directly in **`ruskin-infer`** (low-VRAM MoE serving with LoRA adapters for Qwen4-35B & Inkling 2 Mini) or **`llama.cpp`** (`llama-server -m model.gguf --lora runs/qwen4_sft/adapter.gguf`).
+For mainline architectures (`qwen35moe`, `qwen3moe`, `qwen3next`), `adapter.gguf` also loads directly in `llama-server -m model.gguf --lora runs/.../adapter.gguf` or Ollama (`ADAPTER ./adapter.gguf`).
 
 ---
 
@@ -135,31 +159,61 @@ Load the exported `adapter.gguf` directly in **`ruskin-infer`** (low-VRAM MoE se
 
 | Command | Purpose |
 |---|---|
-| `ruskin bench` | Measure GPU VRAM, system RAM, PCIe H2D GB/s, and BF16 vs FP16-acc TFLOPS |
-| `ruskin plan <model.gguf>` | Inspect GGUF footprint and display auto-tuned `exact` / `fast` / `turbo` plans (`--json` supported) |
-| `ruskin train --model ... --data ... --out ...` | Run LoRA fine-tuning (all auto-planned settings can be explicitly overridden) |
-| `ruskin export <run_dir>` | Convert `lora.pt` (or `--ckpt`) to a verified GGUF LoRA adapter (`--sparse-experts` optional) |
+| `ruskin doctor [--model ...]` | Check GPU, driver, `gcc`, `io_uring`, `O_DIRECT`, cgroup RAM, and disk space |
+| `ruskin bench [--disk-dir ...]` | Benchmark GPU TFLOPS, PCIe H2D, and disk read speed (cached for planner) |
+| `ruskin plan <model>` | Inspect GGUF footprint and display auto-tuned `exact` / `fast` / `turbo` plans |
+| `ruskin train --model ... --data ... --out ...` | Run LoRA fine-tuning (auto-checkpoints every 25 steps, auto-exports `adapter.gguf`) |
+| `ruskin sample <run_dir> "<prompt>" [--compare]` | Generate greedy completions from a trained adapter (optionally vs. base model) |
+| `ruskin export <run_dir>` | Re-export `adapter.safetensors` (or `--ckpt`) to GGUF LoRA (`--sparse-experts` optional) |
+| `ruskin push <run_dir> <hf-repo>` | Upload adapter + auto-generated model card to Hugging Face Hub |
 
-Common `ruskin train` overrides:
+Key `ruskin train` flags:
 - `--preset {exact,fast,turbo}` — quality/speed trade-off (default `exact`)
-- `--rank 16 --alpha 32 --lr 2e-4` — LoRA rank, alpha, peak cosine LR
-- `--expert-lora-k 8` — also adapt the top-`K` most-routed experts per layer (`--expert-lora-select {top,esft-token,esft-gate,uniform,random}`)
-- `--max-vram-gb` / `--max-ram-gb` — cap memory budgets for the auto-planner
-- `--ckpt-every 25 --resume` — full optimizer/RNG checkpointing & graceful `SIGINT`/`SIGTERM` stop (or `touch runs/.../STOP`)
-- `--wandb-project <name>` — optional Weights & Biases telemetry
+- `--device cuda:0` — select GPU on multi-GPU machines (or use `CUDA_VISIBLE_DEVICES`)
+- `--loss-on {all_assistant,last_assistant}` — multi-turn assistant loss masking (default `all_assistant`)
+- `--max-len 1024 [--truncate]` — sequence length limit (warns if >5% dropped)
+- `--ckpt-every 25 --resume [--force]` — resumable checkpointing with dataset/settings fingerprint validation & graceful `SIGINT`/`SIGTERM` stop (or `touch runs/.../STOP`)
+- `--expert-lora-k 8` — adapt the top-`K` most-routed experts per layer (`--expert-lora-select {top,esft-token,esft-gate,uniform,random}`)
 
 ---
 
-## Documentation
+## What Doesn't Work (Yet)
 
-- [Architecture & Kernels](docs/ARCHITECTURE.md) — layer-major execution, standalone Triton GGML dequantizers, 3-tier streaming (`io_uring` / `pread` `O_DIRECT`), activation quantization, and Inkling 2 looped backprop.
-- [Supported Models & Recipes](docs/MODELS.md) — details for Qwen4-35B-A3B, Inkling 2 Mini, Qwen3.5-397B-A17B, and Qwen3.5/3.6/3-Next/3-MoE.
+- **Windows native** (use Linux or WSL2; see WSL2 notes below)
+- **macOS / Apple Silicon** and **AMD ROCm** (CUDA + Triton required)
+- **GPUs older than Ampere (`sm < 80`)**, including Colab's free Tesla T4 (`sm_75`) and RTX 20xx Turing cards
+- **Dense (non-MoE) models** and **full fine-tuning** (LoRA on MoE GGUF architectures only)
 
-## Testing
+---
+
+## Troubleshooting & Tight-RAM Recipes
+
+- **8 GB laptop / desktop VRAM contention**: The expert pool is sized from free VRAM at startup. Close browser tabs / Electron apps before launching, or raise `--reserve-gb 2.8` (or cap `--max-vram-gb 6.5`) if your desktop compositor grows mid-run.
+- **Hard RAM ceiling on Linux**: Wrap long jobs in a cgroup scope so an unexpected spike never freezes your desktop:
+  ```bash
+  systemd-run --user --scope -p MemoryMax=24G -p MemorySwapMax=0 ruskin train ...
+  ```
+- **WSL2**: WSL2 caps VM RAM at 50% of host RAM by default (raise via `%UserProfile%\.wslconfig`). If `cudaHostRegister` fails on file-backed mmaps, `ruskin` automatically falls back to unpinned page-cache streaming.
+- **Environment variables**: `RUSKIN_CACHE_DIR` (overrides `XDG_CACHE_HOME/ruskin`), `RUSKIN_GUARDS=0`, `RUSKIN_POISON=1`, `RUSKIN_F16=1`, `RUSKIN_HOST_QD`, `RUSKIN_COPY_THREADS`, `RUSKIN_STREAM_SYNC=1`.
+
+---
+
+## Prior Work & Acknowledgements
+
+`ruskin` builds on ideas and tooling from the open-source MoE and GGUF ecosystem:
+- **[experts4bit-qlora](https://github.com/jacek-marcin/experts4bit-qlora)** — pioneering 4-bit MoE expert offloading for QLoRA.
+- **[FreeToken](https://github.com/FlashML/freetoken)** — foundation for `ruskin-infer`'s high-throughput low-VRAM MoE serving engine.
+- **[llama.cpp / ggml](https://github.com/ggml-org/llama.cpp)** — GGUF container format, quantization layouts, and LoRA adapter specification.
+
+## Documentation & Testing
+
+- [Architecture & Kernels](docs/ARCHITECTURE.md)
+- [Supported Models & Recipes](docs/MODELS.md)
 
 ```bash
-pytest -q                                  # Runs all standalone kernel, planner, runtime, and Inkling 2 tests
-RUSKIN_QWEN4_GGUF=/path/to/qwen4.gguf pytest # Also runs real Qwen4-35B parity & 40-layer KLD checks
+pytest -q -m "not gpu"                     # Fast CPU-only test suite (runs in CI)
+pytest -q                                  # Full GPU + kernel + Inkling 2 + synthetic Qwen3.5-MoE suite
+RUSKIN_QWEN4_GGUF=/path/to/qwen4.gguf pytest tests/test_qwen4.py
 ```
 
 ## License

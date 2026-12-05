@@ -14,6 +14,10 @@ from pathlib import Path
 import numpy as np
 import torch
 from gguf import GGUFReader, GGUFWriter, Keys
+from safetensors.torch import load_file as load_safetensors, save_file as save_safetensors
+
+from .gguf_file import ARCH_ALIASES
+from .hf_hub import resolve_model_path
 
 MIXER = {
     "qkvz": "ssm_in",
@@ -45,7 +49,8 @@ def adapter_tensors(sd: dict, layers_used: dict | None = None, sparse: bool = Fa
             or (parts[2] == "ple" and parts[3] in PLE)
         ):
             if parts[2] == "mixer":
-                base = "attn_qkv_gate" if (arch == "qwen4exp" and parts[3] == "qkvz") else MIXER[parts[3]]
+                canon_arch = ARCH_ALIASES.get(arch, arch)
+                base = "attn_qkv_gate" if (canon_arch == "qwen4exp" and parts[3] == "qkvz") else MIXER[parts[3]]
             elif parts[2] == "mlp":
                 base = SHARED[parts[3]]
             else:
@@ -89,6 +94,34 @@ def adapter_tensors(sd: dict, layers_used: dict | None = None, sparse: bool = Fa
         yield f"blk.{i}.ffn_down_exps.weight", scatter(A_d, (r, I)), scatter(B_d, (H, r)), emap
 
 
+def save_adapter_weights(sd: dict[str, torch.Tensor], path: str | Path) -> Path:
+    """Save LoRA state dict safely as ``adapter.safetensors`` (no pickle)."""
+    p = Path(path)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    save_safetensors({k: v.detach().contiguous().cpu() for k, v in sd.items()}, str(tmp))
+    tmp.replace(p)
+    return p
+
+
+def load_adapter_weights(path_or_dir: str | Path, *, from_ckpt: bool = False) -> dict[str, torch.Tensor]:
+    """Load LoRA weights safely from ``adapter.safetensors`` (preferred), ``lora.pt`` (weights_only=True), or ``ckpt.pt``."""
+    p = Path(path_or_dir).expanduser()
+    if p.is_dir():
+        if from_ckpt:
+            ck = torch.load(p / "ckpt.pt", map_location="cpu", weights_only=False)
+            return ck["lora"]
+        sf = p / "adapter.safetensors"
+        if sf.exists():
+            return load_safetensors(str(sf), device="cpu")
+        pt = p / "lora.pt"
+        if pt.exists():
+            return torch.load(pt, map_location="cpu", weights_only=True)
+        raise FileNotFoundError(f"No adapter.safetensors or lora.pt found in {p}")
+    if p.suffix == ".safetensors":
+        return load_safetensors(str(p), device="cpu")
+    return torch.load(p, map_location="cpu", weights_only=True)
+
+
 def export_gguf_lora(
     run_dir: str | Path,
     gguf_path: str | Path = "",
@@ -99,28 +132,26 @@ def export_gguf_lora(
 ) -> Path:
     run = Path(run_dir).expanduser()
     args = json.loads((run / "args.json").read_text())
-    base_path = Path(gguf_path or args.get("model") or args.get("gguf")).expanduser()
-    if from_ckpt:
-        ck = torch.load(run / "ckpt.pt", map_location="cpu", weights_only=False)
-        sd = ck["lora"]
-        del ck
-    else:
-        sd = torch.load(run / "lora.pt", map_location="cpu", weights_only=False)
+    base_spec = str(gguf_path or args.get("model") or args.get("gguf") or "")
+    base_path = Path(resolve_model_path(base_spec)).expanduser()
+    sd = load_adapter_weights(run, from_ckpt=from_ckpt)
 
     base = GGUFReader(str(base_path))
     arch = bytes(base.fields[Keys.General.ARCHITECTURE].parts[-1]).decode()
-    m = re.fullmatch(r"(.*)-00001-of-(\d{5})\.gguf", base_path.name)
-    readers = [base] + (
-        [GGUFReader(str(base_path.with_name(f"{m[1]}-{k:05d}-of-{m[2]}.gguf"))) for k in range(2, int(m[2]) + 1)]
-        if m else []
-    )
+    m = re.fullmatch(r"(.*)-(\d{5})-of-(\d{5})\.gguf", base_path.name)
+    if m:
+        shard_paths = [base_path.with_name(f"{m[1]}-{k:05d}-of-{m[3]}.gguf") for k in range(1, int(m[3]) + 1)]
+        readers = [GGUFReader(str(p)) for p in shard_paths if p.exists()]
+    else:
+        readers = [base]
     shapes = {t.name: [int(x) for x in t.shape] for r in readers for t in r.tensors}
 
     used = None
     if (run / "expert_lora.json").exists():
         sel = json.loads((run / "expert_lora.json").read_text())["layers"]
         used = {int(l): sorted(v["experts"]) for l, v in sel.items()}
-        used["n_experts"] = shapes["blk.0.ffn_gate_inp.weight"][1]
+        exp_field = base.fields.get(f"{arch}.expert_count")
+        used["n_experts"] = int(exp_field.parts[-1][0]) if exp_field is not None else shapes["blk.0.ffn_gate_inp.weight"][1]
         used["n_used"] = int(base.fields[f"{arch}.expert_used_count"].parts[-1][0])
 
     out = Path(out_path) if out_path else (run / ("adapter_sparse.gguf" if sparse_experts else "adapter.gguf"))
@@ -146,5 +177,6 @@ def export_gguf_lora(
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
     w.close()
-    print(f"exported {out}: {n} adapted tensors, arch={arch}, alpha={args['alpha']}, {out.stat().st_size / 1e6:.1f} MB")
+    extra = " (sparse .lora_map — requires ruskin-infer)" if sparse_experts else ""
+    print(f"exported {out}: {n} adapted tensors, arch={arch}, alpha={args['alpha']}, {out.stat().st_size / 1e6:.1f} MB{extra}")
     return out

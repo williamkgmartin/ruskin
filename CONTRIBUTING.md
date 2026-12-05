@@ -1,0 +1,31 @@
+# Contributing to Ruskin
+
+Thank you for your interest in contributing to **ruskin**!
+
+## Development Setup
+
+```bash
+git clone https://github.com/williamkgmartin/ruskin.git
+cd ruskin
+uv venv && source .venv/bin/activate
+uv pip install -e ".[dev]"
+```
+
+## Running Tests
+
+- **CPU-only tests** (fast, run in CI):
+  ```bash
+  pytest -q -m "not gpu"
+  ```
+- **GPU tests** (requires NVIDIA Ampere / Ada / Hopper / Blackwell GPU, compute capability ≥ 8.0):
+  ```bash
+  pytest -q
+  ```
+- **Real Qwen4-35B-A3B parity tests** (optional, requires local GGUF):
+  ```bash
+  RUSKIN_QWEN4_GGUF=/path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf pytest tests/test_qwen4.py
+  ```
+
+## Bug Reports
+
+Please run `ruskin doctor --model /path/to/your.gguf` and include the output in your issue.

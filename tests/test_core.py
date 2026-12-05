@@ -20,6 +20,7 @@ from ruskin.runtime.streaming import StreamingExperts
 from ruskin.select import select, share
 
 
+@pytest.mark.gpu
 def test_rmsnorm_parity():
     torch.manual_seed(0)
     x = torch.randn(4, 17, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -36,6 +37,7 @@ def test_rmsnorm_parity():
     assert (x.grad - x_ref.grad.to(torch.bfloat16)).abs().max().item() <= 2e-2
 
 
+@pytest.mark.gpu
 def test_combine_parity():
     torch.manual_seed(1)
     N, k, H = 32, 4, 256
@@ -48,6 +50,7 @@ def test_combine_parity():
     assert (out.float() - ref).abs().max().item() < 3e-2
 
 
+@pytest.mark.gpu
 def test_act_quant_roundtrip():
     torch.manual_seed(2)
     x = torch.randn(3, 64, 512, device="cuda", dtype=torch.bfloat16)
@@ -59,6 +62,7 @@ def test_act_quant_roundtrip():
         assert rel.item() <= tol, f"mode={mode} rel={rel.item()}"
 
 
+@pytest.mark.gpu
 def test_f16_scaled_matmul_and_toggle():
     torch.manual_seed(3)
     prev = f16.ENABLED
@@ -93,6 +97,7 @@ def _make_random_kblock(qtype: GGMLQuantizationType, n_blocks: int, rng: np.rand
     return raw
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("qtype", [GGMLQuantizationType.Q4_K, GGMLQuantizationType.Q6_K, GGMLQuantizationType.IQ4_XS])
 def test_qgemm_parity(qtype):
     torch.manual_seed(4)
@@ -118,6 +123,7 @@ def test_qgemm_parity(qtype):
     assert ((dx.float() - dx_ref.float()).norm() / dx_ref.float().norm()).item() < 1e-2
 
 
+@pytest.mark.gpu
 def test_offload_adamw_matches_torch():
     torch.manual_seed(5)
     p1 = torch.nn.Parameter(torch.randn(128, 64, device="cuda", dtype=torch.float32))
@@ -167,6 +173,7 @@ def test_select_experts_rules():
         assert 0.0 <= share(counts, chosen) <= 1.0
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("pin_gguf", [False, True])
 def test_host_tier_and_streaming_merged_gate_up(tmp_path: Path, pin_gguf: bool):
     """Verify HostTier (O_DIRECT) and StreamingExperts (pinned & unpinned) handle merged ffn_gate_up_exps."""
@@ -216,3 +223,64 @@ def test_host_tier_and_streaming_merged_gate_up(tmp_path: Path, pin_gguf: bool):
                 se.release_many(l, [e], slots)
     finally:
         se.close()
+
+
+@pytest.mark.gpu
+def test_streaming_acquire_many_cold_hit_no_self_eviction(tmp_path: Path):
+    """Regression test: acquiring a cold-cached expert alongside misses in acquire_many must not self-evict."""
+    path = tmp_path / "cold_hit.gguf"
+    w = GGUFWriter(str(path), "qwen3moe")
+    H, I, E = 128, 64, 8
+    w.add_uint32("qwen3moe.block_count", 1)
+    w.add_uint32("qwen3moe.embedding_length", H)
+    w.add_uint32("qwen3moe.attention.head_count", 2)
+    w.add_uint32("qwen3moe.attention.head_count_kv", 2)
+    w.add_uint32("qwen3moe.attention.key_length", 64)
+    w.add_uint32("qwen3moe.rope.dimension_count", 64)
+    w.add_float32("qwen3moe.rope.freq_base", 10000.0)
+    w.add_uint32("qwen3moe.expert_count", E)
+    w.add_uint32("qwen3moe.expert_used_count", 2)
+    w.add_uint32("qwen3moe.expert_feed_forward_length", I)
+    w.add_float32("qwen3moe.attention.layer_norm_rms_epsilon", 1e-6)
+    w.add_string(Keys.Tokenizer.MODEL, "gpt2")
+    w.add_token_list([f"t{i}" for i in range(64)])
+    rng = np.random.default_rng(11)
+    w.add_tensor("token_embd.weight", rng.standard_normal((64, H)).astype(np.float32) * 0.1)
+    gu = rng.standard_normal((E, 2 * I, H)).astype(np.float32) * 0.1
+    dn = rng.standard_normal((E, H, I)).astype(np.float32) * 0.1
+    w.add_tensor("blk.0.ffn_gate_up_exps.weight", quantize(gu, GGMLQuantizationType.Q8_0), raw_dtype=GGMLQuantizationType.Q8_0)
+    w.add_tensor("blk.0.ffn_down_exps.weight", quantize(dn, GGMLQuantizationType.Q8_0), raw_dtype=GGMLQuantizationType.Q8_0)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+    g = GGUFModel(path)
+    se = StreamingExperts(g, [0], n_slots=4)
+    try:
+        # Fill all 4 slots into cold LRU order: 0 (oldest), 1, 2, 3 (newest)
+        se.prefetch(0, [0, 1, 2, 3])
+        # Acquire 0 (hit, oldest in cold!) together with 3 misses (4, 5, 6) so all other slots must be evicted
+        slots = se.acquire_many(0, [0, 4, 5, 6])
+        assert len(set(slots)) == 4
+        (og, ng, *_), _, _ = se.layout[0]
+        for e, sl in zip((0, 4, 5, 6), slots):
+            ref = torch.from_numpy(np.array(g.expert_slices(0, "gate")[0][e], copy=True)).cuda()
+            assert torch.equal(se.pool[sl, og:og + ng], ref)
+        se.release_many(0, [0, 4, 5, 6], slots)
+    finally:
+        se.close()
+
+
+def test_guards_check_cpu_and_select_edge_cases():
+    from ruskin import guards
+
+    guards.reset()
+    guards.flag("ok_cpu", torch.tensor(False))
+    guards.check()
+
+    zeros = {0: torch.zeros(4)}
+    for rule in ("top", "esft-token", "esft-gate", "uniform", "random"):
+        chosen, _ = select(zeros, zeros, rule, k=10, rank=4, seed=0)
+        assert len(chosen[0]) >= 1
+        assert share(zeros, chosen) == 0.0

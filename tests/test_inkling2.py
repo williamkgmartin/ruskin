@@ -33,6 +33,8 @@ from ruskin.export import export_gguf_lora
 from ruskin.gguf_file import GGUFModel
 from ruskin.runtime.streaming import StreamingExperts
 
+pytestmark = pytest.mark.gpu
+
 
 def _make_synthetic_inkling_gguf(path: Path, seed: int = 42) -> dict:
     """Create a tiny valid ``inkling2_loop`` GGUF with 6 physical layers (2 prelude, 2 looped x3, 2 coda = 10 accesses),

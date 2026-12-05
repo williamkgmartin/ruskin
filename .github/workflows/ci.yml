@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cpu-tests:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+      - name: Install CPU test dependencies
+        run: |
+          uv venv --python ${{ matrix.python-version }}
+          uv pip install --python .venv/bin/python \
+            torch --index-url https://download.pytorch.org/whl/cpu
+          uv pip install --python .venv/bin/python \
+            numpy psutil gguf safetensors tokenizers pyarrow huggingface-hub pytest
+      - name: Run CPU-only test suite
+        run: .venv/bin/pytest -q -m "not gpu"

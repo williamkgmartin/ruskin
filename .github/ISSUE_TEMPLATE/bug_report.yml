@@ -1,0 +1,24 @@
+name: Bug Report
+description: Report a bug or compatibility issue in ruskin
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue, command you ran, and full traceback.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `ruskin doctor`
+      description: Run `ruskin doctor --model /path/to/model.gguf` and paste the output below.
+      render: markdown
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model & Quant
+      placeholder: e.g. Qwen4-35B-A3B-UD-IQ4_XS

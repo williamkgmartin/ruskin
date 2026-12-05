@@ -8,6 +8,8 @@ import torch
 
 from ruskin import ggml
 
+pytestmark = pytest.mark.gpu
+
 ALL_QUANT_TYPES = [
     ("Q8_0", ggml.Q8_0),
     ("Q3_K", ggml.Q3_K),

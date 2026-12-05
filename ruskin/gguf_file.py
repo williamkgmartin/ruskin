@@ -21,6 +21,13 @@ import torch
 from . import ggml
 
 SUPPORTED_ARCHS = ("qwen4exp", "inkling2_loop", "qwen35moe", "qwen3next", "qwen3moe")
+# Upstream llama.cpp PRs may rename experimental architectures on merge; map aliases to canonical names.
+ARCH_ALIASES = {
+    "qwen4": "qwen4exp",
+    "qwen4moe": "qwen4exp",
+    "qwen4_moe": "qwen4exp",
+    "inkling2": "inkling2_loop",
+}
 
 
 @dataclass(frozen=True)
@@ -108,14 +115,19 @@ class Config:
 def _shard_paths(path: str) -> list[str]:
     m = re.match(r"(.*)-(\d{5})-of-(\d{5})\.gguf$", path)
     if not m:
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"GGUF file not found: {path}")
         return [path]
     n = int(m.group(3))
     paths = [f"{m.group(1)}-{i:05d}-of-{n:05d}.gguf" for i in range(1, n + 1)]
-    have = [p for p in paths if os.path.exists(p)]
-    if len(have) < n:
-        warnings.warn(f"split GGUF: {n - len(have)} of {n} shards missing ({', '.join(os.path.basename(p) for p in paths if p not in have)}); "
-                      "only tensors in present shards are usable")
-    return have
+    missing = [p for p in paths if not os.path.exists(p)]
+    if missing:
+        names = ", ".join(os.path.basename(p) for p in missing)
+        raise FileNotFoundError(
+            f"Incomplete split GGUF: {len(missing)} of {n} shard(s) missing ({names}). "
+            f"Ensure all {n} shards are downloaded into {os.path.dirname(os.path.abspath(path)) or '.'}."
+        )
+    return paths
 
 
 @dataclass
@@ -164,9 +176,11 @@ class GGUFModel:
 
     def _config(self) -> Config:
         m = self.meta
-        a = m["general.architecture"]
-        assert a in SUPPORTED_ARCHS, f"unsupported architecture {a!r}; supported: {', '.join(SUPPORTED_ARCHS)}"
-        kv = lambda key, default=None: m[f"{a}.{key}"] if default is None else m.get(f"{a}.{key}", default)
+        raw_a = m["general.architecture"]
+        a = ARCH_ALIASES.get(raw_a, raw_a)
+        if a not in SUPPORTED_ARCHS:
+            raise ValueError(f"unsupported architecture {raw_a!r}; supported: {', '.join(SUPPORTED_ARCHS)}")
+        kv = lambda key, default=None: m[f"{raw_a}.{key}"] if default is None else m.get(f"{raw_a}.{key}", default)
         special = {k.split(".")[-1]: v for k, v in m.items() if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
 
         if a == "inkling2_loop":

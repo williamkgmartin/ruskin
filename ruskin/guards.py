@@ -42,7 +42,8 @@ def check() -> None:
     if not _flags:
         return
     names = list(_flags)
-    vals = torch.stack([_flags[n].to("cuda") for n in names]).cpu().tolist()
+    dev = next((_flags[n].device for n in names if _flags[n].is_cuda), torch.device("cpu"))
+    vals = torch.stack([_flags[n].to(dev) for n in names]).cpu().tolist()
     _flags.clear()
     bad = [n for n, v in zip(names, vals) if v]
     if bad:

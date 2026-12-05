@@ -16,13 +16,14 @@ import queue
 import subprocess
 import threading
 import time
+import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
 import torch
 
 from .. import ggml, guards
-from .._env import env_bool, env_int
+from .._env import cache_dir, env_bool, env_int
 from ..arch.layers import ExpertProvider
 from ..gguf_file import GGUFModel
 
@@ -35,20 +36,43 @@ STALL_FRACTION = 0.05
 PINNED_INFLIGHT = env_int("PINNED_INFLIGHT", 2)
 
 
+class _PyCopyLib:
+    """Pure-Python fallback when gcc or a writable cache dir is unavailable."""
+
+    def ruskin_copy_batch(self, n, dst_ptr, src_ptr, size_ptr, stream):
+        cudart = torch.cuda.cudart()
+        dst = (ctypes.c_uint64 * n).from_address(dst_ptr)
+        src = (ctypes.c_uint64 * n).from_address(src_ptr)
+        sz = (ctypes.c_uint64 * n).from_address(size_ptr)
+        s = stream.value if isinstance(stream, ctypes.c_void_p) else int(stream)
+        for i in range(n):
+            r = int(cudart.cudaMemcpyAsync(dst[i], src[i], sz[i], 1, s))
+            if r != 0:
+                return r
+        return 0
+
+
 def _copy_lib():
-    """ruskin/csrc/_copy.c built once into ~/.cache/ruskin (gcc), loaded with ctypes."""
+    """ruskin/csrc/_copy.c built once into cache_dir() (gcc), loaded with ctypes (with Python fallback)."""
     src = os.path.join(os.path.dirname(os.path.dirname(__file__)), "csrc", "_copy.c")
     tag = hashlib.sha1(open(src, "rb").read()).hexdigest()[:12]
-    out = os.path.join(os.path.expanduser("~/.cache/ruskin"), f"_copy_{tag}.so")
-    if not os.path.exists(out):
-        os.makedirs(os.path.dirname(out), exist_ok=True)
-        tmp = f"{out}.{os.getpid()}.tmp"
-        subprocess.run(["gcc", "-O2", "-shared", "-fPIC", "-o", tmp, src, "-ldl"], check=True)
-        os.replace(tmp, out)
-    lib = ctypes.CDLL(out)
-    lib.ruskin_copy_batch.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-    lib.ruskin_copy_batch.restype = ctypes.c_int
-    return lib
+    out = str(cache_dir() / f"_copy_{tag}.so")
+    try:
+        if not os.path.exists(out):
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            tmp = f"{out}.{os.getpid()}.tmp"
+            subprocess.run(["gcc", "-O2", "-shared", "-fPIC", "-o", tmp, src, "-ldl"], check=True)
+            os.replace(tmp, out)
+        lib = ctypes.CDLL(out)
+        lib.ruskin_copy_batch.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        lib.ruskin_copy_batch.restype = ctypes.c_int
+        return lib
+    except (OSError, subprocess.SubprocessError) as exc:
+        warnings.warn(
+            f"Could not build/load native copy helper ({exc}); falling back to Python cudaMemcpyAsync loop.",
+            RuntimeWarning,
+        )
+        return _PyCopyLib()
 
 
 _libc = ctypes.CDLL("libc.so.6", use_errno=True)
@@ -109,7 +133,12 @@ class StreamingExperts(ExpertProvider):
                 err = torch.cuda.cudart().cudaHostRegister(d.ctypes.data, d.nbytes, 1 | 8)  # portable | read-only
                 if int(err) != 0:
                     self._unpin_all()
-                    raise RuntimeError(f"cudaHostRegister of {os.path.basename(p)} ({d.nbytes / 1e9:.1f} GB) failed: {err}")
+                    warnings.warn(
+                        f"cudaHostRegister of {os.path.basename(p)} ({d.nbytes / 1e9:.1f} GB) failed (err={err}); "
+                        "falling back to unpinned page-cache streaming (common on WSL2 or tight memlock limits).",
+                        RuntimeWarning,
+                    )
+                    break
                 self.pinned_ptrs.append(d.ctypes.data)
         self.host = host
         if self.device.index is None:
@@ -500,6 +529,9 @@ class StreamingExperts(ExpertProvider):
                 heapq.heappush(self.want, (-1, key))
                 self._pump()
                 assert key in self.lru, "no slot could be freed (pool smaller than in-flight loads?)"
+            else:
+                self.pending[key] = -1
+                self.cold.pop(key, None)
             self.hinted.discard(key)
             ld = self.loads.get(key)
         if ld is not None:
@@ -542,6 +574,7 @@ class StreamingExperts(ExpertProvider):
                     assert key in self.lru, "no slot could be freed (pool smaller than in-flight loads?)"
                 else:
                     self.pending[key] = -1
+                    self.cold.pop(key, None)
                 self.hinted.discard(key)
             lds = [self.loads.get(key) for key in keys]
             slots = [self.lru[key] for key in keys]
@@ -577,6 +610,9 @@ class StreamingExperts(ExpertProvider):
                 heapq.heappush(self.want, (-1, key))
                 self._pump()
                 assert key in self.lru, "no slot could be freed (pool smaller than in-flight loads?)"
+            else:
+                self.pending[key] = -1
+                self.cold.pop(key, None)
             self.hinted.discard(key)
             ld = self.loads.get(key)
         if ld is not None:

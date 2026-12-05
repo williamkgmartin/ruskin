@@ -15,13 +15,14 @@ import os
 import subprocess
 import threading
 import time
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
 import torch
 
-from .._env import env_bool, env_int
+from .._env import cache_dir, env_bool, env_int
 from ..gguf_file import GGUFModel
 from .pinned import pinned_bytes
 
@@ -32,10 +33,10 @@ HOST_WINDOW = env_int("HOST_WINDOW", 64)
 
 
 def _io_lib():
-    """ruskin/csrc/_io.c built once into ~/.cache/ruskin (gcc), loaded with ctypes."""
+    """ruskin/csrc/_io.c built once into cache_dir() (gcc), loaded with ctypes."""
     src = os.path.join(os.path.dirname(os.path.dirname(__file__)), "csrc", "_io.c")
     tag = hashlib.sha1(open(src, "rb").read()).hexdigest()[:12]
-    out = os.path.join(os.path.expanduser("~/.cache/ruskin"), f"_io_{tag}.so")
+    out = str(cache_dir() / f"_io_{tag}.so")
     if not os.path.exists(out):
         os.makedirs(os.path.dirname(out), exist_ok=True)
         tmp = f"{out}.{os.getpid()}.tmp"
@@ -153,7 +154,16 @@ class HostTier:
         self._fd_uring = {}
         self._io_thread = None
         if self.seq:
-            self._io = _io_lib()
+            try:
+                self._io = _io_lib()
+            except (OSError, subprocess.SubprocessError) as exc:
+                warnings.warn(
+                    f"Could not build/load native io_uring/pread helper ({exc}); "
+                    "falling back to Python ThreadPoolExecutor pread (install gcc & linux kernel headers for faster NVMe streaming).",
+                    RuntimeWarning,
+                )
+                self.seq = False
+        if self.seq:
             self.qd = max(1, min(HOST_QD, 256))
             self.window = max(1, HOST_WINDOW)
             self._fd_uring = {fd: bool(self._io.ruskin_io_fd_prefer_uring(fd)) for fd in self.fds.values()}
@@ -374,12 +384,12 @@ class HostTier:
             base = ent.slot * self.slot_bytes
             n = 0
             for j in range(3):
-                a0, ln, _, _ = self._span(key, j)
+                a0, ln, skip, per = self._span(key, j)
                 o = base + self.region_off[j]
                 got = os.preadv(self.src[key[0], ("gate", "up", "down")[j]][0], [self.mv[o:o + ln]], a0)
-                if got != ln:
-                    raise OSError(f"short read {got} != {ln} at {a0}")
-                n += ln
+                if got < skip + per:
+                    raise OSError(f"short read {got} < {skip + per} (want {ln}) at {a0}")
+                n += got
             with self.lock:
                 self.stats.disk_bytes += n
                 self.stats.read_s += time.perf_counter() - t
