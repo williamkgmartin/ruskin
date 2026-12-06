@@ -208,3 +208,16 @@ def test_qwen35moe_forward_backward_smoke_gpu(tmp_path: Path):
     finally:
         se.close()
         model.close()
+
+
+def test_doctor_cuda_mismatch_hint_cpu(monkeypatch):
+    from ruskin import doctor
+
+    monkeypatch.setattr(doctor, "_nvidia_smi_info", lambda: ("566.26", "12.7", "NVIDIA GeForce RTX 4060 Laptop GPU"))
+    monkeypatch.setattr(doctor.torch.version, "cuda", "13.2", raising=False)
+    hint = doctor._cuda_mismatch_hint()
+    assert "566.26" in hint and "cu126" in hint
+
+    # Matching major/minor should not emit a mismatch hint
+    monkeypatch.setattr(doctor.torch.version, "cuda", "12.6", raising=False)
+    assert doctor._cuda_mismatch_hint() == ""

@@ -54,7 +54,8 @@ def load_tokenizer(gguf_path: str):
     else:
         fast.normalizer = normalizers.NFC()
 
-    return PreTrainedTokenizerFast(tokenizer_object=fast, **special, add_bos_token=False, add_eos_token=False)
+    kw = {**special, "add_bos_token": False, "add_eos_token": False}
+    return PreTrainedTokenizerFast(tokenizer_object=fast, **kw)
 
 
 def _normalize_row(r: dict, loc: str) -> dict:

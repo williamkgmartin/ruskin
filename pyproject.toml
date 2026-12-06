@@ -14,7 +14,7 @@ keywords = ["moe", "lora", "qlora", "gguf", "fine-tuning", "triton", "qwen4", "i
 dependencies = [
     "torch>=2.14",
     "triton>=3.8",
-    "transformers>=5.19",
+    "transformers>=5.18",
     "flash-linear-attention",
     "numpy>=1.26",
     "psutil>=5.9",

@@ -69,7 +69,7 @@ ruskin train \
 
 ### 1. Install
 
-Requires **Linux**, **Python 3.11+**, **NVIDIA GPU (Ampere / Ada / Hopper / Blackwell, compute capability ≥ 8.0, 8 GB+ VRAM)**, PyTorch 2.14+, Triton 3.8+, Transformers 5.19+. (`gcc` + Linux kernel headers are recommended for native `io_uring` / `pread` helpers, with automatic Python fallbacks if absent.)
+Requires **Linux** (or **WSL2**), **Python 3.11+**, **NVIDIA GPU (Ampere / Ada / Hopper / Blackwell, compute capability ≥ 8.0, 8 GB+ VRAM)**, PyTorch 2.14+, Triton 3.8+, Transformers 5.18+. (`gcc` + Linux kernel headers are recommended for native `io_uring` / `pread` helpers, with automatic Python fallbacks if absent.)
 
 ```bash
 pip install ruskin
@@ -78,6 +78,25 @@ git clone https://github.com/williamkgmartin/ruskin.git
 cd ruskin
 uv venv && source .venv/bin/activate
 uv pip install -e .
+```
+
+**CUDA 12.x drivers (`r550–r575`, common on Windows/WSL2 and Google Colab)**: PyPI's default PyTorch wheel targets CUDA 13 (`r580+`). If `nvidia-smi` reports CUDA `< 13.0`, install PyTorch's `cu126` wheel first:
+```bash
+uv pip install --index-url https://download.pytorch.org/whl/cu126 "torch==2.14.1+cu126"
+uv pip install -e .
+```
+
+**WSL2 tips**:
+- Raise WSL2's default 50% host RAM cap in `%USERPROFILE%\.wslconfig` on Windows (e.g., `[wsl2]` → `memory=24GB`, `swap=16GB`), then run `wsl --shutdown`.
+- Keep GGUF files on WSL's Linux filesystem (`~/models`) rather than `/mnt/c` or `/mnt/d` for full NVMe speed.
+
+**Google Colab (L4 — 22.5 GB VRAM, 53 GB RAM)**:
+```bash
+# Fits Qwen4-35B and Inkling 2 Mini 100% in L4 VRAM (tier=gpu)
+pip install -q --index-url https://download.pytorch.org/whl/cu126 "torch==2.14.1+cu126"
+pip install -q "git+https://github.com/williamkgmartin/ruskin.git"
+ruskin doctor
+ruskin bench --disk-mb 64
 ```
 
 Optional extras:

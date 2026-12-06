@@ -161,3 +161,22 @@ def test_format_plan_smoke(preset):
     assert f"Plan [{preset}]" in txt
     assert "PLE=" in txt
     assert "Est" in txt
+
+
+def test_colab_l4_scaling():
+    hw_l4 = HardwareProfile("NVIDIA L4", 22.5, 22.0, 53.0, 48.0, 8, 9, True, 121.0, 300.0, 24.0, 2.0)
+
+    p_q4 = auto_plan(_qwen4_35b_fp(), hw_l4, preset="exact")
+    assert p_q4.expert_tier == "gpu"
+    assert p_q4.ple_ram_resident is True
+    assert p_q4.est_vram_gb <= hw_l4.vram_total_gb
+
+    p_ink = auto_plan(_inkling2_mini_fp(), hw_l4, preset="exact")
+    assert p_ink.expert_tier == "gpu"
+    assert p_ink.est_vram_gb <= hw_l4.vram_total_gb
+
+    p_397 = auto_plan(_qwen35_397b_fp(), hw_l4, preset="exact")
+    assert p_397.expert_tier == "nvme"
+    assert p_397.dense_offload is False
+    assert p_397.host_cache_gb >= 20.0
+    assert p_397.est_vram_gb <= hw_l4.vram_total_gb

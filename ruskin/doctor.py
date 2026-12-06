@@ -5,6 +5,7 @@ import ctypes
 import importlib.metadata
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -35,11 +36,34 @@ def parse_device(device: str | int = "cuda") -> int:
     raise ValueError(f"Unsupported --device {device!r}; expected 'cuda', 'cuda:N', or integer index N")
 
 
+def _cuda_mismatch_hint() -> str:
+    """Return an actionable fix if nvidia-smi sees a GPU whose driver CUDA is older than torch.version.cuda."""
+    drv, max_cuda, gpu_name = _nvidia_smi_info()
+    t_cuda = torch.version.cuda or ""
+    if not gpu_name or not max_cuda or not t_cuda:
+        return ""
+    try:
+        d_ver = tuple(int(x) for x in max_cuda.split(".")[:2])
+        t_ver = tuple(int(x) for x in t_cuda.split(".")[:2])
+    except ValueError:
+        return ""
+    if d_ver < t_ver:
+        return (
+            f" Detected {gpu_name} with NVIDIA driver {drv} (max CUDA {max_cuda}), "
+            f"but installed PyTorch ({torch.__version__}) was built for CUDA {t_cuda}. "
+            "Either update your NVIDIA driver (r580+ for CUDA 13) or install PyTorch for CUDA 12.6: "
+            "`uv pip install --index-url https://download.pytorch.org/whl/cu126 'torch==2.14.1+cu126'`."
+        )
+    return ""
+
+
 def check_cuda_support(device: int = 0) -> None:
     """Verify CUDA availability and compute capability >= 8.0 with an actionable error message."""
     if not torch.cuda.is_available():
+        hint = _cuda_mismatch_hint()
         raise RuntimeError(
-            "CUDA GPU not detected (torch.cuda.is_available() is False). "
+            "CUDA GPU not detected (torch.cuda.is_available() is False)."
+            f"{hint} "
             "ruskin requires an NVIDIA Linux GPU with compute capability >= 8.0 (Ampere / Ada / Hopper / Blackwell). "
             "Run `ruskin doctor` to inspect your environment."
         )
@@ -71,18 +95,38 @@ def _is_wsl() -> bool:
         return False
 
 
-def _nvidia_driver_version() -> str:
+def _nvidia_smi_info() -> tuple[str, str, str]:
+    """Return ``(driver_version, max_cuda_version, first_gpu_name)`` from ``nvidia-smi``, or empty strings."""
     smi = shutil.which("nvidia-smi")
     if not smi:
-        return "nvidia-smi not found"
+        return "", "", ""
+    drv = max_cuda = gpu_name = ""
     try:
         res = subprocess.run(
-            [smi, "--query-gpu=driver_version", "--format=csv,noheader"],
+            [smi, "--query-gpu=driver_version,name", "--format=csv,noheader"],
             capture_output=True, text=True, timeout=5, check=True,
         )
-        return res.stdout.strip().splitlines()[0]
-    except Exception as exc:
-        return f"error ({exc})"
+        first = res.stdout.strip().splitlines()[0]
+        parts = [p.strip() for p in first.split(",", 1)]
+        drv = parts[0]
+        gpu_name = parts[1] if len(parts) > 1 else ""
+    except Exception:
+        pass
+    try:
+        res = subprocess.run([smi], capture_output=True, text=True, timeout=5, check=True)
+        m = re.search(r"CUDA Version:\s*([0-9]+\.[0-9]+)", res.stdout)
+        if m:
+            max_cuda = m.group(1)
+    except Exception:
+        pass
+    return drv, max_cuda, gpu_name
+
+
+def _nvidia_driver_version() -> str:
+    drv, max_cuda, _ = _nvidia_smi_info()
+    if not drv:
+        return "nvidia-smi not found"
+    return f"{drv} (max CUDA {max_cuda})" if max_cuda else drv
 
 
 def _check_gcc() -> tuple[bool, str]:
@@ -178,6 +222,10 @@ def run_doctor(model_path: str = "", device: int = 0) -> str:
         lines.append(f"- **CUDA / Driver**: torch CUDA {torch.version.cuda or 'none'}, driver {_nvidia_driver_version()}")
     else:
         lines.append("- **GPU**: FAIL — no CUDA device detected (`torch.cuda.is_available() == False`)")
+        lines.append(f"- **CUDA / Driver**: torch CUDA {torch.version.cuda or 'none'}, driver {_nvidia_driver_version()}")
+        hint = _cuda_mismatch_hint()
+        if hint:
+            lines.append(f"- **CUDA Fix**:{hint}")
 
     # RAM & cgroup
     vm = psutil.virtual_memory()
@@ -222,6 +270,10 @@ def run_doctor(model_path: str = "", device: int = 0) -> str:
 
     if wsl:
         lines.append("")
-        lines.append("> **WSL2 note**: WSL2 defaults to 50% host RAM (`~/.wslconfig` can raise this), `cudaHostRegister` on mmapped GGUFs may fall back to unpinned page-cache streaming, and NVMe `/sys` telemetry is unavailable.")
+        lines.append(
+            "> **WSL2 note**: WSL2 defaults to 50% host RAM (`%USERPROFILE%\\.wslconfig` on Windows can raise `memory=`), "
+            "keep GGUF models on the Linux ext4 filesystem (`~/models`) rather than `/mnt/c` or `/mnt/d` for full NVMe speed, "
+            "`cudaHostRegister` on mmapped GGUFs may fall back to unpinned page-cache streaming, and NVMe `/sys` telemetry is unavailable."
+        )
 
     return "\n".join(lines)

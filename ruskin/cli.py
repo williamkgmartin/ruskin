@@ -1,9 +1,11 @@
-"""Public CLI entry point for ``ruskin``: ``ruskin plan | train | export | sample | bench | doctor | push``."""
+"""Public CLI entry point for ``ruskin``: ``ruskin plan | train | export | sample | serve | bench | doctor | push``."""
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import shutil
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -144,6 +146,36 @@ def _cmd_push(args) -> None:
     push_adapter(args.run, args.repo, private=args.private, sparse_experts=args.sparse_experts)
 
 
+def _exec_serve(rest: list[str]) -> None:
+    sibling = Path(sys.executable).parent / "ruskin-serve"
+    exe = str(sibling) if sibling.is_file() else shutil.which("ruskin-serve")
+    if not exe:
+        raise SystemExit(
+            "ruskin-serve (from `ruskin-infer`) was not found on PATH.\n"
+            "Install `ruskin-infer` (co-installs cleanly in the same venv): "
+            "https://github.com/williamkgmartin/ruskin-infer"
+        )
+    forwarded: list[str] = []
+    model_val = ""
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok in ("--model", "--gguf") and i + 1 < len(rest):
+            model_val = rest[i + 1]
+            i += 2
+        elif tok.startswith("--model="):
+            model_val = tok.split("=", 1)[1]
+            i += 1
+        elif tok.startswith("--gguf="):
+            model_val = tok.split("=", 1)[1]
+            i += 1
+        else:
+            forwarded.append(tok)
+            i += 1
+    cmd = [exe, *([model_val] if model_val else []), *forwarded]
+    os.execvp(exe, cmd)
+
+
 def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 256) -> float:
     """Measure sequential disk read throughput (trying O_DIRECT when available) using a temporary file."""
     nbytes = size_mb * 1024 * 1024
@@ -249,6 +281,11 @@ def _cmd_bench(args) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw and raw[0] == "serve":
+        _exec_serve(raw[1:])
+        return
+
     ap = argparse.ArgumentParser(prog="ruskin", description="MoE LoRA fine-tuning straight from GGUF on 8 GB VRAM")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -378,7 +415,10 @@ def main(argv: list[str] | None = None) -> None:
     p_push.add_argument("--sparse-experts", action="store_true", help="Upload adapter_sparse.gguf instead of adapter.gguf")
     p_push.set_defaults(func=_cmd_push)
 
-    args = ap.parse_args(argv)
+    # serve (listed for --help; handled directly above so all ruskin-serve flags pass through verbatim)
+    sub.add_parser("serve", add_help=False, help="Serve a GGUF model + LoRA adapter via ruskin-infer (`ruskin-serve`)")
+
+    args = ap.parse_args(raw)
     args.func(args)
 
 
