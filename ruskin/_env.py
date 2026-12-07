@@ -11,15 +11,18 @@ def env_str(name: str, default: str = "") -> str:
 
 
 def env_int(name: str, default: int) -> int:
-    return int(env_str(name, str(default)))
+    raw = env_str(name, "").strip()
+    return int(raw) if raw else default
 
 
 def env_bool(name: str, default: bool) -> bool:
-    return bool(env_int(name, 1 if default else 0))
+    raw = env_str(name, "").strip()
+    return bool(int(raw)) if raw else default
 
 
 def env_float(name: str, default: float) -> float:
-    return float(env_str(name, str(default)))
+    raw = env_str(name, "").strip()
+    return float(raw) if raw else default
 
 
 def cache_dir() -> Path:

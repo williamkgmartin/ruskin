@@ -80,7 +80,7 @@ uv venv && source .venv/bin/activate
 uv pip install -e .
 ```
 
-**CUDA 12.x drivers (`r550–r575`, common on Windows/WSL2 and Google Colab)**: PyPI's default PyTorch wheel targets CUDA 13 (`r580+`). If `nvidia-smi` reports CUDA `< 13.0`, install PyTorch's `cu126` wheel first:
+**CUDA 12.x drivers (`r550–r575`, common on Windows/WSL2 and older Linux hosts)**: PyPI's default PyTorch wheel targets CUDA 13 (`r580+`). If `nvidia-smi` reports CUDA `< 13.0`, install PyTorch's `cu126` wheel first:
 ```bash
 uv pip install --index-url https://download.pytorch.org/whl/cu126 "torch==2.14.1+cu126"
 uv pip install -e .
@@ -90,14 +90,30 @@ uv pip install -e .
 - Raise WSL2's default 50% host RAM cap in `%USERPROFILE%\.wslconfig` on Windows (e.g., `[wsl2]` → `memory=24GB`, `swap=16GB`), then run `wsl --shutdown`.
 - Keep GGUF files on WSL's Linux filesystem (`~/models`) rather than `/mnt/c` or `/mnt/d` for full NVMe speed.
 
-**Google Colab (L4 — 22.5 GB VRAM, 53 GB RAM)**:
+**Google Colab (L4 — 22.5 GB VRAM, 53 GB RAM, CUDA 13.0 + `torch 2.14.1+cu130` + `uv` preinstalled)**:
 ```bash
-# Fits Qwen4-35B and Inkling 2 Mini 100% in L4 VRAM (tier=gpu)
-pip install -q --index-url https://download.pytorch.org/whl/cu126 "torch==2.14.1+cu126"
-pip install -q "git+https://github.com/williamkgmartin/ruskin.git"
+# Colab already ships Driver 580+ / nvcc 13.0 / torch 2.14.1+cu130 / uv + io_uring & O_DIRECT (~3.3 GB/s disk)
+uv pip install --system -q "git+https://github.com/williamkgmartin/ruskin.git"
 ruskin doctor
-ruskin bench --disk-mb 64
+ruskin bench --disk-mb 128
 ```
+*(See [`notebooks/colab_l4_benchmark.ipynb`](notebooks/colab_l4_benchmark.ipynb) for an end-to-end L4 training, serving, and cost-model benchmark notebook.)*
+
+**Docker / Cloud GPU (Linux + NVIDIA Container Toolkit)**:
+```bash
+# Build (defaults to cu126 for r550+ drivers; set CUDA_WHEEL=cu130 for r580+ / Blackwell)
+docker compose build
+
+# Verify GPU, cgroup RAM, gcc, io_uring, and O_DIRECT
+RUSKIN_RAM=24g docker compose run --rm ruskin doctor
+
+# Fine-tune (set RUSKIN_RAM to host RAM minus 6-8 GiB on desktops; planner reads cgroup RAM automatically)
+RUSKIN_RAM=24g RUSKIN_MODELS_DIR=/path/to/models RUSKIN_DATA_DIR=/path/to/data \
+  docker compose run --rm ruskin train \
+    --model /models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+    --data /data/my_data.jsonl --preset fast --out /runs/qwen4_sft
+```
+*(See [`Dockerfile`](Dockerfile) and [`compose.yaml`](compose.yaml) for raw `docker run` flags (`--gpus all --ipc=host --ulimit memlock=-1`), optional `RUSKIN_EXTRAS="[datasets,wandb]"`, and `--security-opt seccomp=unconfined` for `io_uring` on ext4/xfs/btrfs NVMe hosts.)*
 
 Optional extras:
 ```bash
@@ -208,12 +224,16 @@ Key `ruskin train` flags:
 ## Troubleshooting & Tight-RAM Recipes
 
 - **8 GB laptop / desktop VRAM contention**: The expert pool is sized from free VRAM at startup. Close browser tabs / Electron apps before launching, or raise `--reserve-gb 2.8` (or cap `--max-vram-gb 6.5`) if your desktop compositor grows mid-run.
-- **Hard RAM ceiling on Linux**: Wrap long jobs in a cgroup scope so an unexpected spike never freezes your desktop:
+- **System RAM cap (`--max-ram-gb` / `RUSKIN_MAX_RAM_GB`)**: Works identically for native and Docker runs across `ruskin plan`, `ruskin train`, and `ruskin sample` (e.g., `--max-ram-gb 16` or `RUSKIN_MAX_RAM_GB=16`) to force lower-RAM tiers (`page_cache` or smaller NVMe `host_cache`) without risking host OOMs.
+- **Hard RAM ceiling on Linux / Docker**: Combine `--max-ram-gb` with a cgroup ceiling so an unexpected spike can never freeze your desktop (`ruskin`'s planner also reads cgroup limits automatically):
   ```bash
+  # Native Linux (systemd)
   systemd-run --user --scope -p MemoryMax=24G -p MemorySwapMax=0 ruskin train ...
+  # Docker
+  RUSKIN_RAM=24g docker compose run --rm ruskin train ...
   ```
 - **WSL2**: WSL2 caps VM RAM at 50% of host RAM by default (raise via `%UserProfile%\.wslconfig`). If `cudaHostRegister` fails on file-backed mmaps, `ruskin` automatically falls back to unpinned page-cache streaming.
-- **Environment variables**: `RUSKIN_CACHE_DIR` (overrides `XDG_CACHE_HOME/ruskin`), `RUSKIN_GUARDS=0`, `RUSKIN_POISON=1`, `RUSKIN_F16=1`, `RUSKIN_HOST_QD`, `RUSKIN_COPY_THREADS`, `RUSKIN_STREAM_SYNC=1`.
+- **Environment variables**: `RUSKIN_CACHE_DIR` (overrides `XDG_CACHE_HOME/ruskin`), `RUSKIN_MAX_RAM_GB`, `RUSKIN_MAX_VRAM_GB`, `RUSKIN_GUARDS=0`, `RUSKIN_POISON=1`, `RUSKIN_F16=1`, `RUSKIN_HOST_QD`, `RUSKIN_COPY_THREADS`, `RUSKIN_STREAM_SYNC=1`.
 
 ---
 

@@ -1,0 +1,38 @@
+# Git & editor metadata
+.git/
+.github/
+.gitignore
+.vscode/
+.idea/
+
+# Local virtualenvs & Python build/test artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Large local data, checkpoints, and models (mount these at runtime instead)
+runs/
+models/
+*.gguf
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.jsonl
+*.parquet
+
+# Docs, tests, Docker files, and notebooks not needed in the runtime image
+Dockerfile
+compose.yaml
+.dockerignore
+tests/
+docs/
+notebooks/
+CHANGELOG.md
+CONTRIBUTING.md

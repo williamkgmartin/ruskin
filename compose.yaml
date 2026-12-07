@@ -1,0 +1,59 @@
+# Configurable Docker Compose wrapper for ruskin.
+#
+# Quick start:
+#   docker compose build
+#   docker compose run --rm ruskin doctor
+#   RUSKIN_RAM=24g RUSKIN_MODELS_DIR=/path/to/models RUSKIN_DATA_DIR=/path/to/data \
+#     RUSKIN_RUNS_DIR=/path/to/runs docker compose run --rm ruskin train \
+#       --model /models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+#       --data /data/my_sft.jsonl \
+#       --preset fast --out /runs/qwen4_sft
+#
+# Tip: put RUSKIN_RAM / RUSKIN_MODELS_DIR / RUSKIN_DATA_DIR / RUSKIN_RUNS_DIR (and RUSKIN_UID/RUSKIN_GID
+# if your host UID/GID isn't 1000:1000) in a `.env` file next to this compose.yaml.
+#
+# Build with CUDA 13 (r580+ / Blackwell) or optional extras:
+#   CUDA_WHEEL=cu130 RUSKIN_EXTRAS="[datasets,wandb]" docker compose build
+
+services:
+  ruskin:
+    build:
+      context: .
+      args:
+        CUDA_WHEEL: ${CUDA_WHEEL:-cu126}
+        EXTRAS: ${RUSKIN_EXTRAS:-}
+    image: ruskin:${CUDA_WHEEL:-cu126}
+    user: "${RUSKIN_UID:-1000}:${RUSKIN_GID:-1000}"
+    ipc: host
+    ulimits:
+      memlock: -1
+    # Hard cgroup RAM ceiling (auto-detected by ruskin's planner; set to host RAM minus 6-8 GiB on desktops).
+    # memswap_limit defaults equal to mem_limit to prevent silent swap thrashing.
+    mem_limit: ${RUSKIN_RAM:-24g}
+    memswap_limit: ${RUSKIN_MEMSWAP:-${RUSKIN_RAM:-24g}}
+    # Uncomment on Linux ext4/xfs/btrfs NVMe hosts to allow io_uring (otherwise ruskin falls back to pthread pread):
+    # security_opt:
+    #   - seccomp=unconfined
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      RUSKIN_MAX_RAM_GB: ${RUSKIN_MAX_RAM_GB:-}
+      RUSKIN_MAX_VRAM_GB: ${RUSKIN_MAX_VRAM_GB:-}
+      HF_TOKEN: ${HF_TOKEN:-}
+      WANDB_API_KEY: ${WANDB_API_KEY:-}
+    volumes:
+      - ${RUSKIN_MODELS_DIR:-ruskin_models}:/models
+      - ${RUSKIN_DATA_DIR:-ruskin_data}:/data:ro
+      - ${RUSKIN_RUNS_DIR:-ruskin_runs}:/runs
+      - ruskin_cache:/cache
+
+volumes:
+  ruskin_models:
+  ruskin_data:
+  ruskin_runs:
+  ruskin_cache:
