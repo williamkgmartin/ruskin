@@ -8,7 +8,7 @@ import torch
 
 from .arch.model import Model, layer_major_eval, load_lora_state
 from .data import load_tokenizer
-from .doctor import check_cuda_support, parse_device
+from .doctor import check_cuda_support, default_compute_dtype, parse_device
 from .export import load_adapter_weights
 from .gguf_file import GGUFModel
 from .hf_hub import resolve_model_path
@@ -64,6 +64,8 @@ def run_sample(
     compare: bool = False,
     device: str = "cuda",
     thinking: bool = False,
+    max_ram_gb: float = 0.0,
+    max_vram_gb: float = 0.0,
 ) -> dict[str, str]:
     """Generate a completion from a trained ruskin run directory (optionally comparing base vs adapted)."""
     dev_idx = parse_device(device)
@@ -88,10 +90,15 @@ def run_sample(
     layers = list(range(total_layers))
     hw = detect_hardware(dev_idx)
     fp = inspect_gguf(g, layers)
-    plan = auto_plan(fp, hw, preset="exact")
+    plan = auto_plan(fp, hw, preset="exact", max_ram_gb=max_ram_gb, max_vram_gb=max_vram_gb)
+
+    compute_dtype = default_compute_dtype(dev_idx)
+    if compute_dtype == torch.float16 or plan.use_f16:
+        from .kernels import f16 as f16_mod
+        f16_mod.set_enabled(True)
 
     model = Model(
-        g, layers, rank=int(args.get("rank", 16)), dtype=torch.bfloat16,
+        g, layers, rank=int(args.get("rank", 16)), dtype=compute_dtype,
         dense_offload=plan.dense_offload, device=dev,
         ple_cache_mb=plan.ple_cache_mb, ple_ram_resident=plan.ple_ram_resident,
     )

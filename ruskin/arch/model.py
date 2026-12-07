@@ -198,9 +198,9 @@ def load_lora_state(model: Model, sd: dict[str, torch.Tensor]) -> None:
 HEAD_BF16 = env_bool("HEAD_BF16", True)
 
 
-def _head_mm(a, W, bf16: bool):
-    if bf16:
-        return torch.mm(a.to(torch.bfloat16), W.t(), out_dtype=torch.float32)
+def _head_mm(a, W, lp: bool):
+    if lp:
+        return torch.mm(a.to(W.dtype), W.t(), out_dtype=torch.float32)
     return a @ W.t()
 
 
@@ -246,14 +246,14 @@ class HeadLossFn(torch.autograd.Function):
         f16 = f16_mod.ENABLED and h.is_cuda and h.dtype != torch.float32
         if f16:
             h16, inv = rowscale16(hf)
-        bf = HEAD_BF16 and h.dtype != torch.float32
-        wdt = torch.float16 if f16 else torch.bfloat16 if bf else torch.float32
+        lp = HEAD_BF16 and h.dtype in (torch.bfloat16, torch.float16)
+        wdt = torch.float16 if f16 else h.dtype if lp else torch.float32
         for v0 in range(0, V, chunk):
             v1 = min(V, v0 + chunk)
             W = ggml.dequantize(raw[v0:v1], head.qtype, head.k, wdt)
-            if wdt == torch.float16:
+            if wdt == torch.float16 and f16:
                 _check_head_chunk(head, v0, chunk, W)
-            z = unscale(h16 @ W.t(), inv, torch.float32) if wdt == torch.float16 else _head_mm(hf, W, bf)
+            z = unscale(h16 @ W.t(), inv, torch.float32) if f16 else _head_mm(hf, W, lp)
             if softcap > 0.0:
                 z = torch.tanh(z / softcap) * softcap
             m, s, tgt = _lse_step(z, m, s, tgt, targets, v0)
@@ -284,20 +284,20 @@ class HeadLossFn(torch.autograd.Function):
         f16 = f16_mod.ENABLED and h.is_cuda and h.dtype != torch.float32
         if f16:
             h16, inv = rowscale16(hf)
-        bf = HEAD_BF16 and h.dtype != torch.float32
-        wdt = torch.float16 if f16 else torch.bfloat16 if bf else torch.float32
+        lp = HEAD_BF16 and h.dtype in (torch.bfloat16, torch.float16)
+        wdt = torch.float16 if f16 else h.dtype if lp else torch.float32
         for v0 in range(0, V, chunk):
             v1 = min(V, v0 + chunk)
             W = ggml.dequantize(raw[v0:v1], head.qtype, head.k, wdt)
-            z_raw = unscale(h16 @ W.t(), inv, torch.float32) if f16 else _head_mm(hf, W, bf)
+            z_raw = unscale(h16 @ W.t(), inv, torch.float32) if f16 else _head_mm(hf, W, lp)
             if softcap > 0.0:
                 th = torch.tanh(z_raw / softcap)
                 z = th * softcap
                 g32 = _ce_grad(z, lse, targets, weights, v0, torch.float32) * (1.0 - th * th)
                 if f16:
                     dh += mm_scaled(g32, W, False, torch.float32)
-                elif bf:
-                    dh += torch.mm(g32.to(torch.bfloat16), W, out_dtype=torch.float32)
+                elif lp:
+                    dh += torch.mm(g32.to(wdt), W, out_dtype=torch.float32)
                 else:
                     dh += g32 @ W
             elif f16:
@@ -305,7 +305,7 @@ class HeadLossFn(torch.autograd.Function):
                 dh += mm_scaled(g, W, False, torch.float32)
             else:
                 g = _ce_grad(z_raw, lse, targets, weights, v0, wdt)
-                dh += torch.mm(g, W, out_dtype=torch.float32) if bf else g @ W
+                dh += torch.mm(g, W, out_dtype=torch.float32) if lp else g @ W
         return (dh * go).to(h.dtype), None, None, None, None, None, None, None
 
 
@@ -652,9 +652,64 @@ def _inkling2_layer_major_step(model: Model, inputs: list, loss_grad, provider, 
             closed_list = grad_block.pop(closed_bid, None) if closed_bid is not None else None
             closed_grads = [closed_list[m] if closed_list is not None else None for m in range(M)]
 
-            # Step 1: Load h_in, in_blocks, prev_blocks with requires_grad=True and run pre_moe
-            h_vars, in_blk_vars, prev_blk_vars = [], [], []
-            residuals, mlp_ins, closed_vars = [], [], []
+            # Step 1: Compute detached (res, mlp_in) across microbatches under no_grad so we never hold
+            # M simultaneous attention/depth-attention autograd graphs in VRAM during batched MoE.
+            res_dets, mi_dets = [], []
+            with torch.no_grad():
+                for m in range(M):
+                    hv = load_h(h_in_saved[a_idx][m])
+                    b_vars = [load_block(bid, m) for bid in in_block_ids[a_idx]]
+                    if prev_block_ids[a_idx] is not None and model.message_queries is not None:
+                        p_vars = [load_block(bid, m) for bid in prev_block_ids[a_idx]]
+                        msgs = depth_attention(p_vars, model.message_queries[l_id - c.loop_start])
+                    else:
+                        msgs = None
+                    res_d, mi_d, _ = layer.pre_moe(hv, b_vars, msgs)
+                    res_dets.append(res_d.detach())
+                    mi_dets.append(mi_d.detach())
+                    del hv, b_vars, msgs
+
+            # Step 2: Run batched MoE + post_moe on detached leaves and backprop to get (d_res, d_mi) + MoE LoRA grads
+            res_vars = [r.requires_grad_(True) for r in res_dets]
+            mi_vars = [mi.requires_grad_(True) for mi in mi_dets]
+            layer.mlp.plans = plans_per_access[a_idx]
+            layer.mlp.skip_expert_forward = (end_bid is None)  # exact whenever y's value isn't needed for depth_normalized(out)
+            if batched_ffn:
+                X = torch.cat([mi[mk] for mi, mk in zip(mi_vars, masks)])
+                Y = layer.mlp(X)
+                outs, o = [], 0
+                for m, (res, mi, mk) in enumerate(zip(res_vars, mi_vars, masks)):
+                    n = counts[m]
+                    y_full = mi.new_zeros(mi.shape)
+                    y_full[mk] = Y[o : o + n]
+                    o += n
+                    outs.append(layer.post_moe(res, y_full, model.dtype))
+                del X, Y
+            else:
+                outs = []
+                for m, (res, mi) in enumerate(zip(res_vars, mi_vars)):
+                    B, T, H = mi.shape
+                    y_full = layer.mlp(mi.reshape(-1, H)).view(B, T, H)
+                    outs.append(layer.post_moe(res, y_full, model.dtype))
+
+            moe_tensors, moe_grads = [], []
+            for m in range(M):
+                if cur_dh[m] is not None:
+                    moe_tensors.append(outs[m])
+                    moe_grads.append(cur_dh[m])
+                if extra_end_grad[m] is not None:
+                    moe_tensors.append(depth_normalized(outs[m]))
+                    moe_grads.append(extra_end_grad[m].to(dev))
+            if moe_tensors:
+                torch.autograd.backward(moe_tensors, moe_grads)
+
+            layer.mlp.skip_expert_forward = False
+            layer.mlp.plans = None
+            d_res_list = [r.grad.detach() if r.grad is not None else None for r in res_vars]
+            d_mi_list = [mi.grad.detach() if mi.grad is not None else None for mi in mi_vars]
+            del outs, moe_tensors, moe_grads, res_vars, mi_vars, res_dets, mi_dets
+
+            # Step 3: Recompute pre_moe and backprop ONE microbatch at a time (bounds peak VRAM to 1/M)
             for m in range(M):
                 hv = load_h(h_in_saved[a_idx][m]).detach().requires_grad_(True)
                 h_in_saved[a_idx][m] = None
@@ -665,60 +720,26 @@ def _inkling2_layer_major_step(model: Model, inputs: list, loss_grad, provider, 
                 else:
                     p_vars = []
                     msgs = None
-                res, mlp_in, nb = layer.pre_moe(hv, b_vars, msgs)
-                h_vars.append(hv)
-                in_blk_vars.append(b_vars)
-                prev_blk_vars.append(p_vars)
-                residuals.append(res)
-                mlp_ins.append(mlp_in)
-                closed_vars.append(nb[-1] if layer.is_block_boundary else None)
+                res_m, mi_m, nb_m = layer.pre_moe(hv, b_vars, msgs)
+                mb_tensors, mb_grads = [], []
+                if d_res_list[m] is not None:
+                    mb_tensors.append(res_m)
+                    mb_grads.append(d_res_list[m])
+                if d_mi_list[m] is not None:
+                    mb_tensors.append(mi_m)
+                    mb_grads.append(d_mi_list[m])
+                if closed_grads[m] is not None and layer.is_block_boundary:
+                    mb_tensors.append(nb_m[-1])
+                    mb_grads.append(closed_grads[m].to(dev))
+                if mb_tensors:
+                    torch.autograd.backward(mb_tensors, mb_grads)
 
-            # Step 2: Run MoE + post_moe with exact skip_expert_forward (post_moe is strictly linear in y!)
-            layer.mlp.plans = plans_per_access[a_idx]
-            layer.mlp.skip_expert_forward = (end_bid is None)  # exact whenever y's value isn't needed for depth_normalized(out)
-            if batched_ffn:
-                X = torch.cat([mi[mk] for mi, mk in zip(mlp_ins, masks)])
-                Y = layer.mlp(X)
-                outs, o = [], 0
-                for m, (res, mi, mk) in enumerate(zip(residuals, mlp_ins, masks)):
-                    n = counts[m]
-                    y_full = mi.new_zeros(mi.shape)
-                    y_full[mk] = Y[o : o + n]
-                    o += n
-                    outs.append(layer.post_moe(res, y_full, model.dtype))
-            else:
-                outs = []
-                for m, (res, mi) in enumerate(zip(residuals, mlp_ins)):
-                    B, T, H = mi.shape
-                    y_full = layer.mlp(mi.reshape(-1, H)).view(B, T, H)
-                    outs.append(layer.post_moe(res, y_full, model.dtype))
-
-            # Step 3: Backprop all outputs of this access together
-            bw_tensors, bw_grads = [], []
-            for m in range(M):
-                if cur_dh[m] is not None:
-                    bw_tensors.append(outs[m])
-                    bw_grads.append(cur_dh[m])
-                if extra_end_grad[m] is not None:
-                    bw_tensors.append(depth_normalized(outs[m]))
-                    bw_grads.append(extra_end_grad[m].to(dev))
-                if closed_grads[m] is not None and closed_vars[m] is not None:
-                    bw_tensors.append(closed_vars[m])
-                    bw_grads.append(closed_grads[m].to(dev))
-            if bw_tensors:
-                torch.autograd.backward(bw_tensors, bw_grads)
-
-            layer.mlp.skip_expert_forward = False
-            layer.mlp.plans = None
-
-            # Step 4: Propagate gradients to block states and running h
-            for m in range(M):
-                for bid, bv in zip(in_block_ids[a_idx], in_blk_vars[m]):
+                for bid, bv in zip(in_block_ids[a_idx], b_vars):
                     add_block_grad(bid, m, bv.grad)
                 if prev_block_ids[a_idx] is not None:
-                    for bid, pv in zip(prev_block_ids[a_idx], prev_blk_vars[m]):
+                    for bid, pv in zip(prev_block_ids[a_idx], p_vars):
                         add_block_grad(bid, m, pv.grad)
-                gh = h_vars[m].grad
+                gh = hv.grad
                 if c.is_looped and l_id == c.loop_start:
                     if p_idx > 0:
                         if gh is not None:
@@ -732,6 +753,8 @@ def _inkling2_layer_major_step(model: Model, inputs: list, loss_grad, provider, 
                 else:
                     cur_dh[m] = gh
                 guards.nonfinite(f"backward: layer {l_id} pass {p_idx} input gradient", cur_dh[m])
+                del res_m, mi_m, nb_m, mb_tensors, mb_grads, hv, b_vars, p_vars, msgs
+            del d_res_list, d_mi_list
 
             if model.dense is not None and a_idx > 0:
                 prev_li = model._layer_by_id[sched[a_idx - 1][0]]

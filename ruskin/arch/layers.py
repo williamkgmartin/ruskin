@@ -148,6 +148,75 @@ def _gdn_cpu(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, gdecay: torch.Te
     return torch.stack(outs, dim=1).to(v.dtype)
 
 
+def _gdn_chunk_torch(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, gdecay: torch.Tensor, beta: torch.Tensor, chunk_size: int = 64
+) -> torch.Tensor:
+    """Exact chunked WY Gated Delta Rule in pure PyTorch (for GPUs with <80 KiB shared memory such as Turing sm_75,
+    where fla's Triton backward kernel exceeds the 64 KiB hardware shared-memory limit)."""
+    B, T, H, K = q.shape
+    V = v.shape[-1]
+    out_dt = v.dtype
+    qf = F.normalize(q.float(), p=2, dim=-1, eps=1e-12) * (K ** -0.5)
+    kf = F.normalize(k.float(), p=2, dim=-1, eps=1e-12)
+    vf = v.float()
+    gf = gdecay.float()
+    bf = beta.float()
+
+    qf, kf, vf = qf.transpose(1, 2), kf.transpose(1, 2), vf.transpose(1, 2)
+    gf, bf = gf.transpose(1, 2), bf.transpose(1, 2)
+
+    pad = (chunk_size - T % chunk_size) % chunk_size
+    if pad:
+        qf = F.pad(qf, (0, 0, 0, pad))
+        kf = F.pad(kf, (0, 0, 0, pad))
+        vf = F.pad(vf, (0, 0, 0, pad))
+        gf = F.pad(gf, (0, pad))
+        bf = F.pad(bf, (0, pad))
+    N = (T + pad) // chunk_size
+    C = chunk_size
+    qc = qf.reshape(B, H, N, C, K)
+    kc = kf.reshape(B, H, N, C, K)
+    vc = vf.reshape(B, H, N, C, V)
+    gc = gf.reshape(B, H, N, C).cumsum(dim=-1)
+    bc = bf.reshape(B, H, N, C)
+
+    tril_strict = torch.ones(C, C, dtype=torch.bool, device=q.device).tril(-1)
+    tril_incl = torch.ones(C, C, dtype=torch.bool, device=q.device).tril(0)
+    g_diff = (gc.unsqueeze(-1) - gc.unsqueeze(-2)).clamp(max=0.0)
+    decay_mat = torch.where(tril_incl, g_diff.exp(), torch.zeros_like(g_diff))
+
+    kb = kc * bc.unsqueeze(-1)
+    L = (kb @ kc.transpose(-1, -2)) * torch.where(tril_strict, decay_mat, torch.zeros_like(decay_mat))
+    eye = torch.eye(C, dtype=torch.float32, device=q.device)
+    rhs_w = kc * (bc * gc.exp()).unsqueeze(-1)
+    rhs_u = vc * bc.unsqueeze(-1)
+    wu = torch.linalg.solve_triangular(eye + L, torch.cat([rhs_w, rhs_u], dim=-1), upper=False, unitriangular=True)
+    w, u = wu.split([K, V], dim=-1)
+
+    A_qk = (qc @ kc.transpose(-1, -2)) * decay_mat
+    q_dec = qc * gc.exp().unsqueeze(-1)
+    g_end = gc[..., -1:]
+    k_dec = kc * (g_end - gc).exp().unsqueeze(-1)
+    decay_end = g_end.exp().unsqueeze(-1)
+
+    S = qf.new_zeros(B, H, K, V)
+    outs = []
+    for n in range(N):
+        v_new = u[:, :, n] - w[:, :, n] @ S
+        o_n = q_dec[:, :, n] @ S + A_qk[:, :, n] @ v_new
+        outs.append(o_n)
+        S = S * decay_end[:, :, n] + k_dec[:, :, n].transpose(-1, -2) @ v_new
+
+    out = torch.cat(outs, dim=2)[:, :, :T].transpose(1, 2).contiguous()
+    return out.to(out_dt)
+
+
+def _gpu_supports_fla(device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    return torch.cuda.get_device_properties(device).shared_memory_per_block_optin >= 80000
+
+
 class GatedDeltaNet(nn.Module):
     def __init__(self, g: GGUFModel, layer: int, rank: int, dtype, device="cuda"):
         super().__init__()
@@ -197,7 +266,8 @@ class GatedDeltaNet(nn.Module):
             b, a = b.reshape(B, T, nv), a.reshape(B, T, nv)
         else:
             b, a = F.linear(x, self.w_beta), F.linear(x, self.w_alpha)
-        if FLA_FUSED and x.is_cuda:
+        use_fla = x.is_cuda and _gpu_supports_fla(x.device)
+        if FLA_FUSED and use_fla:
             from fla.modules.causal_conv1d import causal_conv1d
             qkv = causal_conv1d(qkv.contiguous(), weight=self.conv_w, activation="silu")[0]
         else:
@@ -214,13 +284,15 @@ class GatedDeltaNet(nn.Module):
         z = z.reshape(B, T, nv, dv)
         beta = b.sigmoid()
         gdecay = self.ssm_a * F.softplus(a.float() + self.dt_bias)
-        if x.is_cuda:
+        if use_fla:
             from fla.ops.gated_delta_rule import chunk_gated_delta_rule
             o, _ = chunk_gated_delta_rule(q, k, v, g=gdecay, beta=beta, use_qk_l2norm_in_kernel=True)
+        elif x.is_cuda:
+            o = _gdn_chunk_torch(q, k, v, gdecay, beta)
         else:
             o = _gdn_cpu(q, k, v, gdecay, beta)
         gate_act = "sigmoid" if c.arch == "qwen4exp" else "swish"
-        if FLA_FUSED and x.is_cuda:
+        if FLA_FUSED and use_fla:
             from fla.modules.norm.fused_norm_gate import rms_norm_gated
             o = rms_norm_gated(o, z, self.norm_w, None, activation=gate_act, eps=c.eps).to(x.dtype)
         else:
@@ -586,7 +658,7 @@ def _pool_ok(provider, layer) -> bool:
     if not hasattr(provider, "acquire_many"):
         return False
     (og, ng, qg, kg, _), (ou, nu, qu, ku, _), (od, nd, qd, kd, _) = provider.layout[layer]
-    return qg == qu and kg == ku and og + ng == ou and all(q not in (ggml.F32, ggml.F16, ggml.BF16) for q in (qg, qd))
+    return qg == qu and kg == ku and og + ng == ou
 
 
 class _FusedChunk:

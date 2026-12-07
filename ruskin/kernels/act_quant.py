@@ -95,6 +95,10 @@ def _int4_unpack_kernel(Q, S, Y):
     tl.store(Y + pid * 64 + tl.arange(0, 64), v.to(Y.dtype.element_ty))
 
 
+def _has_native_fp8(dev: torch.device) -> bool:
+    return dev.type == "cuda" and torch.cuda.get_device_capability(dev) >= (8, 9)
+
+
 def pack_act(x: torch.Tensor, fmt: str):
     """Pack GPU activation tensor ``x [..., H]`` for host offload. Returns ``x`` for ``bf16``, or ``(data, scale)``."""
     if fmt == "bf16":
@@ -106,6 +110,12 @@ def pack_act(x: torch.Tensor, fmt: str):
     if x2.stride(1) != 1:
         x2 = x2.contiguous()
     if fmt == "fp8":
+        if not _has_native_fp8(x.device):
+            xf = x2.float()
+            amax = xf.abs().amax(dim=-1)
+            s = torch.where(amax > 0.0, amax / _FP8_MAX, torch.ones_like(amax))
+            q = (xf / s.unsqueeze(-1)).clamp(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn)
+            return q.reshape(*lead, H), s.reshape(*lead)
         q = torch.empty(*lead, H, dtype=torch.float8_e4m3fn, device=x.device)
         s = torch.empty(*lead, dtype=torch.float32, device=x.device)
         if M:
@@ -131,6 +141,8 @@ def unpack_act(packed, fmt: str, dtype: torch.dtype = torch.bfloat16) -> torch.T
     q, s = packed
     lead = q.shape[:-1]
     if fmt == "fp8":
+        if not _has_native_fp8(q.device):
+            return (q.float() * s.unsqueeze(-1)).to(dtype)
         H = q.shape[-1]
         M = q.numel() // H
         if not q.is_contiguous():

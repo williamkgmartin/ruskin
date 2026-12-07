@@ -138,7 +138,8 @@ def qgemm(x: torch.Tensor, buf: torch.Tensor, woff: torch.Tensor, xoff: torch.Te
     assert qtype in SUPPORTED and K % 256 == 0 and x.is_contiguous()
     RB = K // 256 * BLOCK_BYTES[qtype]
     m = woff.numel()
-    BN = _bn(max_n)
+    low_smem = x.is_cuda and torch.cuda.get_device_properties(x.device).shared_memory_per_block_optin < 80000
+    BN = min(_bn(max_n), 64) if low_smem else _bn(max_n)
     nt = triton.cdiv(max_n, BN)
     if trans:
         BR, BK = 64, 64
@@ -147,13 +148,15 @@ def qgemm(x: torch.Tensor, buf: torch.Tensor, woff: torch.Tensor, xoff: torch.Te
         if m == 0 or max_n == 0:
             return y
         _qgemm_nt[(m, nt, R // BR)](x, y, buf, woff, xoff, R, K, x.stride(0), y.stride(0), RB=RB, QT=qtype,
-                                    BN=BN, BR=BR, BK=BK, PREC=_prec(x), num_warps=4 if BN <= 64 else 8, num_stages=2)
+                                    BN=BN, BR=BR, BK=BK, PREC=_prec(x),
+                                    num_warps=4 if (low_smem or BN <= 64) else 8, num_stages=1 if low_smem else 2)
     else:
-        BR, BK = 64, 128 if K % 128 == 0 else 64
+        BR, BK = 64, 64 if low_smem else (128 if K % 128 == 0 else 64)
         assert R % BR == 0
         y = out if out is not None else x.new_empty(x.shape[0], K)
         if m == 0 or max_n == 0:
             return y
         _qgemm_nn[(m, nt, K // BK)](x, y, buf, woff, xoff, R, K, x.stride(0), y.stride(0), RB=RB, QT=qtype,
-                                    BN=BN, BR=BR, BK=BK, PREC=_prec(x), num_warps=8, num_stages=3 if BN <= 64 else 2)
+                                    BN=BN, BR=BR, BK=BK, PREC=_prec(x),
+                                    num_warps=4 if low_smem else 8, num_stages=1 if low_smem else (3 if BN <= 64 else 2))
     return y

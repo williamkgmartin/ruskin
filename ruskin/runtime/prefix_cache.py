@@ -135,7 +135,7 @@ def build_prefix_cache(g: GGUFModel, prefix_layer: int, cache_dir: Path, meta_ke
                        host_cache_gb: float = 0.0, disk_threads: int = 8, moe_chunk: int = 8192,
                        tokens_per_micro: int = 4096, micro_cost: int = 256, batch_tokens: int = 32768,
                        routing_counts: dict | None = None, ple_cache_mb: int | None = None,
-                       ple_ram_resident: bool = False) -> dict:
+                       ple_ram_resident: bool = False, dtype: torch.dtype = torch.bfloat16) -> dict:
     cache_dir = Path(cache_dir)
     if is_cache_valid(cache_dir, meta_key, bool(eval_examples)):
         t_meta = json.loads((cache_dir / "train_meta.json").read_text())
@@ -147,7 +147,7 @@ def build_prefix_cache(g: GGUFModel, prefix_layer: int, cache_dir: Path, meta_ke
     cache_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
     layers = list(range(prefix_layer))
-    model = Model(g, layers, rank=0, dtype=torch.bfloat16, head=False, dense_offload=dense_offload,
+    model = Model(g, layers, rank=0, dtype=dtype, head=False, dense_offload=dense_offload,
                   ple_cache_mb=ple_cache_mb, ple_ram_resident=ple_ram_resident)
     for L in model.layers:
         L.mlp.token_chunk = moe_chunk
@@ -178,8 +178,8 @@ def build_prefix_cache(g: GGUFModel, prefix_layer: int, cache_dir: Path, meta_ke
         provider.close()
         model.close()
         del model, provider, host
-        torch.cuda.empty_cache()
         gc.collect()
+        torch.cuda.empty_cache()
     dt = time.perf_counter() - t0
     print(f"prefix cache built in {dt:.1f}s: train {tr['tokens']} tok ({tr['bytes'] / 1e9:.2f} GB), "
           f"eval {ev['tokens']} tok ({ev['bytes'] / 1e9:.2f} GB)", flush=True)

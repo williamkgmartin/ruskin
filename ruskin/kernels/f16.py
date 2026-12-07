@@ -19,12 +19,14 @@ ENABLED = env_bool("F16", False)
 def set_enabled(flag: bool) -> None:
     global ENABLED
     ENABLED = bool(flag)
-    if ENABLED and torch.cuda.is_available():
-        torch.backends.cuda.matmul.allow_fp16_accumulation = True
+    if torch.cuda.is_available():
+        cc = torch.cuda.get_device_capability()
+        # Turing (sm_75) uses rowscale16 + FP16-in/FP32-acc Tensor Cores (same speed on 70W T4, zero fp16-acc error).
+        torch.backends.cuda.matmul.allow_fp16_accumulation = bool(ENABLED and cc >= (8, 0))
 
 
 if ENABLED and torch.cuda.is_available():
-    torch.backends.cuda.matmul.allow_fp16_accumulation = True
+    torch.backends.cuda.matmul.allow_fp16_accumulation = torch.cuda.get_device_capability() >= (8, 0)
 
 
 @triton.jit

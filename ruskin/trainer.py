@@ -32,7 +32,7 @@ from .arch.model import (
     save_lora_state,
 )
 from .data import encode_chat, load_hf_dataset, load_jsonl, load_tokenizer, scored_token_count
-from .doctor import check_cuda_support, parse_device
+from .doctor import check_cuda_support, default_compute_dtype, parse_device
 from .export import export_gguf_lora, load_adapter_weights, save_adapter_weights
 from .gguf_file import GGUFModel
 from .hf_hub import resolve_model_path
@@ -394,6 +394,7 @@ def run_train(cfg: TrainConfig) -> dict:
             f"(PLE layers {g.config.ple_layers} require token ids)"
         )
 
+    compute_dtype = default_compute_dtype(dev_idx)
     f16_mod.set_enabled(use_f16)
     mean_len = sum(len(t[0]) for t in train) / len(train)
     target_tps = cfg.tokens_per_step or plan.tokens_per_step
@@ -460,6 +461,7 @@ def run_train(cfg: TrainConfig) -> dict:
             batch_tokens=max(16384, moe_chunk),
             routing_counts=routing_data.get("counts") if routing_data else None,
             ple_cache_mb=plan.ple_cache_mb, ple_ram_resident=plan.ple_ram_resident,
+            dtype=compute_dtype,
         )
         train_cache = PrefixCacheReader(cache_dir, "train")
         eval_cache = PrefixCacheReader(cache_dir, "eval") if test else None
@@ -467,7 +469,7 @@ def run_train(cfg: TrainConfig) -> dict:
     layers = list(range(prefix_K, total_layers))
     t0 = time.perf_counter()
     model = Model(
-        g, layers, rank=cfg.rank, dtype=torch.bfloat16, dense_offload=dense_offload, device=dev,
+        g, layers, rank=cfg.rank, dtype=compute_dtype, dense_offload=dense_offload, device=dev,
         ple_cache_mb=plan.ple_cache_mb, ple_ram_resident=plan.ple_ram_resident,
     )
     for mod in model.modules():
@@ -481,6 +483,7 @@ def run_train(cfg: TrainConfig) -> dict:
     print(f"model built in {time.perf_counter() - t0:.1f}s, VRAM {torch.cuda.memory_allocated() / (1 << 30):.2f} GiB, "
           f"LoRA params {sum(p.numel() for p in model.lora_parameters()) / 1e6:.1f}M", flush=True)
 
+    torch.cuda.empty_cache()
     free_vram, _ = torch.cuda.mem_get_info()
     slot_bytes = max(sum(g.expert_slices(l, p)[0].shape[1] for p in ("gate", "up", "down")) for l in layers)
     slot_bytes = (slot_bytes + 255) // 256 * 256
@@ -488,6 +491,13 @@ def run_train(cfg: TrainConfig) -> dict:
     expert_lora_bytes = 16 * cfg.expert_lora_k * len(layers) * cfg.expert_lora_rank * (2 * c.hidden + 3 * c.expert_dim)
     max_slots = len(layers) * c.n_experts
     n_slots = cfg.slots or min(max_slots, max(c.top_k * 2, int((free_vram - reserve_gb * (1 << 30) - expert_lora_bytes) // slot_bytes)))
+    # Guard against silent tier downgrade: if planner expected 100% GPU residency (pin_gguf=False)
+    # but live free VRAM after model build fell slightly short of max_slots, promote to pinned_ram if RAM permits.
+    if n_slots < max_slots and not pin_gguf and host_cache_gb <= 0 and cfg.pin_gguf is None:
+        avail_ram_gb = psutil.virtual_memory().available / (1 << 30)
+        if fp.expert_shard_bytes > 0 and (fp.expert_shard_bytes / (1 << 30)) <= avail_ram_gb - 4.0:
+            pin_gguf = True
+            print(f"note: live VRAM fits {n_slots}/{max_slots} expert slots; auto-enabling pin_gguf=True for fast DMA streaming", flush=True)
 
     host = None
     if host_cache_gb > 0:
@@ -759,6 +769,9 @@ def run_train(cfg: TrainConfig) -> dict:
                 + ("" if rec["ac"] is not False else " ON BATTERY"),
                 flush=True,
             )
+            if step == start + 1 and total_steps > step:
+                rem_s = (total_steps - step) * dt
+                print(f"Calibrated ETA (from steady-state step {step}): ~{format_duration(rem_s)} remaining ({rec['tok_s']:.0f} tok/s vs est {plan.est_tok_s:.0f} tok/s)", flush=True)
             if cfg.eval_every and step % cfg.eval_every == 0:
                 do_eval(step)
             stop_file = out / "STOP"

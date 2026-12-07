@@ -15,11 +15,21 @@ from pathlib import Path
 import psutil
 import torch
 
-from ._env import cache_dir
+from ._env import cache_dir, env_float
 from .planner import read_cgroup_memory_bytes
 
 GiB = 1 << 30
-MIN_CC = (8, 0)
+MIN_CC = (7, 5)
+
+
+def default_compute_dtype(device: int = 0) -> torch.dtype:
+    """Return ``torch.bfloat16`` across all supported CUDA GPUs (cc >= 7.5).
+
+    Turing (sm_75) keeps activations/residuals in ``bfloat16`` for full FP32-like exponent range
+    (preventing FP16 overflow on deep 397B-class models) while dispatching frozen GEMMs to FP16
+    Tensor Cores with FP32 accumulation via ``rowscale16`` (``use_f16=True``).
+    """
+    return torch.bfloat16
 
 
 def parse_device(device: str | int = "cuda") -> int:
@@ -58,13 +68,13 @@ def _cuda_mismatch_hint() -> str:
 
 
 def check_cuda_support(device: int = 0) -> None:
-    """Verify CUDA availability and compute capability >= 8.0 with an actionable error message."""
+    """Verify CUDA availability and compute capability >= 7.5 with an actionable error message."""
     if not torch.cuda.is_available():
         hint = _cuda_mismatch_hint()
         raise RuntimeError(
             "CUDA GPU not detected (torch.cuda.is_available() is False)."
             f"{hint} "
-            "ruskin requires an NVIDIA Linux GPU with compute capability >= 8.0 (Ampere / Ada / Hopper / Blackwell). "
+            "ruskin requires an NVIDIA Linux GPU with compute capability >= 7.5 (Turing / Ampere / Ada / Hopper / Blackwell). "
             "Run `ruskin doctor` to inspect your environment."
         )
     count = torch.cuda.device_count()
@@ -76,8 +86,7 @@ def check_cuda_support(device: int = 0) -> None:
         raise RuntimeError(
             f"Unsupported GPU: {props.name} (compute capability {props.major}.{props.minor}). "
             f"ruskin requires NVIDIA compute capability >= {MIN_CC[0]}.{MIN_CC[1]} "
-            "(Ampere RTX 30xx / A100, Ada RTX 40xx / L4 / L40, Hopper H100, or Blackwell RTX 50xx / B200) "
-            "for native BF16 and Triton kernels. Older GPUs such as Tesla T4 / RTX 20xx (sm_75) are not supported."
+            "(Turing T4 / RTX 20xx in FP16 mode, Ampere RTX 30xx / A100, Ada RTX 40xx / L4 / L40, Hopper H100, or Blackwell RTX 50xx / B200)."
         )
 
 
@@ -213,8 +222,13 @@ def run_doctor(model_path: str = "", device: int = 0) -> str:
         idx = device if 0 <= device < count else 0
         props = torch.cuda.get_device_properties(idx)
         free_b, total_b = torch.cuda.mem_get_info(idx)
-        cc_ok = (props.major, props.minor) >= MIN_CC
-        status = "PASS" if cc_ok else "FAIL (requires cc >= 8.0)"
+        cc = (props.major, props.minor)
+        if cc >= (8, 0):
+            status = "PASS"
+        elif cc >= MIN_CC:
+            status = "PASS (Turing FP16 mode; no native BF16/FP8)"
+        else:
+            status = f"FAIL (requires cc >= {MIN_CC[0]}.{MIN_CC[1]})"
         lines.append(
             f"- **GPU [{idx}/{count}]**: {props.name} — {free_b / GiB:.1f}/{total_b / GiB:.1f} GiB free/total, "
             f"cc {props.major}.{props.minor} [{status}]"
@@ -238,6 +252,15 @@ def run_doctor(model_path: str = "", device: int = 0) -> str:
         )
     else:
         lines.append(f"- **RAM**: {vm.available / GiB:.1f}/{vm.total / GiB:.1f} GiB available/total (no cgroup limit)")
+    env_ram = env_float("MAX_RAM_GB", 0.0)
+    env_vram = env_float("MAX_VRAM_GB", 0.0)
+    if env_ram > 0 or env_vram > 0:
+        caps = []
+        if env_ram > 0:
+            caps.append(f"RUSKIN_MAX_RAM_GB={env_ram:g} GiB")
+        if env_vram > 0:
+            caps.append(f"RUSKIN_MAX_VRAM_GB={env_vram:g} GiB")
+        lines.append(f"- **Env Caps**: {', '.join(caps)}")
 
     # Compiler & io_uring
     gcc_ok, gcc_msg = _check_gcc()
