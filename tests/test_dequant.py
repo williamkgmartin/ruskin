@@ -11,7 +11,12 @@ from ruskin import ggml
 pytestmark = pytest.mark.gpu
 
 ALL_QUANT_TYPES = [
+    ("Q4_0", ggml.Q4_0),
+    ("Q4_1", ggml.Q4_1),
+    ("Q5_0", ggml.Q5_0),
+    ("Q5_1", ggml.Q5_1),
     ("Q8_0", ggml.Q8_0),
+    ("Q2_K", ggml.Q2_K),
     ("Q3_K", ggml.Q3_K),
     ("Q4_K", ggml.Q4_K),
     ("Q5_K", ggml.Q5_K),
@@ -41,10 +46,12 @@ def _make_valid_blocks(qtype: int, n_blocks: int, seed: int) -> np.ndarray:
     if n_blocks > 2:
         scales[2] = np.float16(1e-6)  # subnormal fp16
     sbytes = scales.view(np.uint8)
-    if qtype in (ggml.Q8_0, ggml.IQ4_NL, ggml.IQ4_XS, ggml.IQ3_S, ggml.IQ2_S, ggml.IQ3_XXS, ggml.IQ2_XS, ggml.IQ2_XXS):
+    if qtype in (ggml.Q4_0, ggml.Q5_0, ggml.Q8_0, ggml.IQ4_NL, ggml.IQ4_XS, ggml.IQ3_S, ggml.IQ2_S, ggml.IQ3_XXS, ggml.IQ2_XS, ggml.IQ2_XXS):
         raw[:, 0:2] = sbytes[:, 0:2]
-    elif qtype in (ggml.Q4_K, ggml.Q5_K):
+    elif qtype in (ggml.Q4_1, ggml.Q5_1, ggml.Q4_K, ggml.Q5_K):
         raw[:, 0:4] = sbytes[:, 0:4]
+    elif qtype == ggml.Q2_K:
+        raw[:, 80:84] = sbytes[:, 0:4]
     elif qtype == ggml.Q6_K:
         raw[:, 208:210] = sbytes[:, 0:2]
     elif qtype == ggml.Q3_K:
@@ -99,3 +106,32 @@ def test_dequant_float_types_copy_not_alias(qtype: int, src_dtype: torch.dtype):
     y = ggml.dequantize(raw, qtype, 128, src_dtype)
     assert torch.equal(y, x)
     assert y.data_ptr() != x.data_ptr()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_pool_chunk_bf16_experts():
+    from types import SimpleNamespace
+    from ruskin.arch.layers import _PoolChunk, _pool_ok
+
+    E, H, I = 4, 64, 32
+    ng = I * H * 2
+    nu = I * H * 2
+    nd = H * I * 2
+    sb = ((ng + nu + nd + 255) // 256) * 256
+    pool = torch.zeros(E, sb, dtype=torch.uint8, device="cuda")
+    w_gu = torch.randn(E, 2 * I, H, dtype=torch.bfloat16, device="cuda")
+    w_d = torch.randn(E, H, I, dtype=torch.bfloat16, device="cuda")
+    for e in range(E):
+        pool[e, : ng + nu].copy_(w_gu[e].view(torch.uint8).reshape(-1))
+        pool[e, ng + nu : ng + nu + nd].copy_(w_d[e].view(torch.uint8).reshape(-1))
+    prov = SimpleNamespace(
+        pool=pool,
+        slot_bytes=sb,
+        layout={0: [(0, ng, ggml.BF16, H, I), (ng, nu, ggml.BF16, H, I), (ng + nu, nd, ggml.BF16, I, H)]},
+        acquire_many=lambda l, es: list(es),
+        release_many=lambda l, es, sl: None,
+    )
+    assert _pool_ok(prov, 0)
+    ch = _PoolChunk(prov, 0, [0, 2], torch.bfloat16, [(0, 0, 2), (2, 2, 2)], 0, torch.tensor([2, 4], device="cuda"))
+    assert torch.equal(ch.Wgu[0], w_gu[0]) and torch.equal(ch.Wgu[1], w_gu[2])
+    assert torch.equal(ch.Wd[0], w_d[0]) and torch.equal(ch.Wd[1], w_d[2])

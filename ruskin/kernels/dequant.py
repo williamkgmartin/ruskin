@@ -93,6 +93,100 @@ def _lut16_i8(nib, LO: tl.constexpr, HI: tl.constexpr):
 # ---------------------------------------------------------------------------- small-block formats (32 / 64 vals)
 
 @triton.jit
+def _deq_q4_0(RAW, OUT, n_blocks, BPB: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    b = pid * BPB + tl.arange(0, BPB)[:, None]
+    bm = b < n_blocks
+    l = tl.arange(0, 16)[None, :]
+    base = RAW + b * 18
+    d = _f16_le(base, bm)
+    qb = tl.load(base + 2 + l, mask=bm, other=0).to(tl.int32)
+    v0 = ((qb & 15) - 8).to(tl.float32) * d
+    v1 = ((qb >> 4) - 8).to(tl.float32) * d
+    tl.store(OUT + b * 32 + l, v0.to(OUT.dtype.element_ty), mask=bm)
+    tl.store(OUT + b * 32 + 16 + l, v1.to(OUT.dtype.element_ty), mask=bm)
+
+
+@triton.jit
+def _deq_q4_1(RAW, OUT, n_blocks, BPB: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    b = pid * BPB + tl.arange(0, BPB)[:, None]
+    bm = b < n_blocks
+    l = tl.arange(0, 16)[None, :]
+    base = RAW + b * 20
+    d = _f16_le(base, bm)
+    m = _f16_le(base + 2, bm)
+    qb = tl.load(base + 4 + l, mask=bm, other=0).to(tl.int32)
+    v0 = (qb & 15).to(tl.float32) * d + m
+    v1 = (qb >> 4).to(tl.float32) * d + m
+    tl.store(OUT + b * 32 + l, v0.to(OUT.dtype.element_ty), mask=bm)
+    tl.store(OUT + b * 32 + 16 + l, v1.to(OUT.dtype.element_ty), mask=bm)
+
+
+@triton.jit
+def _deq_q5_0(RAW, OUT, n_blocks, BPB: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    b = pid * BPB + tl.arange(0, BPB)[:, None]
+    bm = b < n_blocks
+    l = tl.arange(0, 16)[None, :]
+    base = RAW + b * 22
+    d = _f16_le(base, bm)
+    qh = _u32_le(base + 2, bm)
+    qb = tl.load(base + 6 + l, mask=bm, other=0).to(tl.int32)
+    h0 = ((qh >> l.to(tl.uint32)) & 1).to(tl.int32) << 4
+    h1 = ((qh >> (l + 16).to(tl.uint32)) & 1).to(tl.int32) << 4
+    v0 = (((qb & 15) | h0) - 16).to(tl.float32) * d
+    v1 = (((qb >> 4) | h1) - 16).to(tl.float32) * d
+    tl.store(OUT + b * 32 + l, v0.to(OUT.dtype.element_ty), mask=bm)
+    tl.store(OUT + b * 32 + 16 + l, v1.to(OUT.dtype.element_ty), mask=bm)
+
+
+@triton.jit
+def _deq_q5_1(RAW, OUT, n_blocks, BPB: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    b = pid * BPB + tl.arange(0, BPB)[:, None]
+    bm = b < n_blocks
+    l = tl.arange(0, 16)[None, :]
+    base = RAW + b * 24
+    d = _f16_le(base, bm)
+    m = _f16_le(base + 2, bm)
+    qh = _u32_le(base + 4, bm)
+    qb = tl.load(base + 8 + l, mask=bm, other=0).to(tl.int32)
+    h0 = ((qh >> l.to(tl.uint32)) & 1).to(tl.int32) << 4
+    h1 = ((qh >> (l + 16).to(tl.uint32)) & 1).to(tl.int32) << 4
+    v0 = ((qb & 15) | h0).to(tl.float32) * d + m
+    v1 = ((qb >> 4) | h1).to(tl.float32) * d + m
+    tl.store(OUT + b * 32 + l, v0.to(OUT.dtype.element_ty), mask=bm)
+    tl.store(OUT + b * 32 + 16 + l, v1.to(OUT.dtype.element_ty), mask=bm)
+
+
+@triton.jit
+def _deq_q2_k(RAW, OUT, n_blocks, BPB: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    b = pid * BPB + tl.arange(0, BPB)[:, None]
+    bm = b < n_blocks
+    i = tl.arange(0, 256)[None, :]
+    base = RAW + b * 84
+    d = _f16_le(base + 80, bm)
+    dmin = _f16_le(base + 82, bm)
+    # 16 sub-blocks of 16 values: scales[0..15] has 4-bit scale (lo) and 4-bit min (hi)
+    sb = i // 16
+    sc_b = tl.load(base + sb, mask=bm, other=0).to(tl.int32)
+    sc = (sc_b & 15).to(tl.float32)
+    mn = (sc_b >> 4).to(tl.float32)
+    # Two 128-val halves, each using 32 bytes of qs:
+    # shift = 0,2,4,6 for 32-val quarters within each 128-val half
+    half = i // 128
+    in_half = i % 128
+    q_quarter = in_half // 32
+    q_idx = in_half % 32
+    qbyte = tl.load(base + 16 + half * 32 + q_idx, mask=bm, other=0).to(tl.int32)
+    q = ((qbyte >> (2 * q_quarter)) & 3).to(tl.float32)
+    val = (d * sc) * q - (dmin * mn)
+    tl.store(OUT + b * 256 + i, val.to(OUT.dtype.element_ty), mask=bm)
+
+
+@triton.jit
 def _deq_q8_0(RAW, OUT, n_blocks, BPB: tl.constexpr):
     pid = tl.program_id(0).to(tl.int64)
     b = pid * BPB + tl.arange(0, BPB)[:, None]
@@ -430,7 +524,8 @@ def _deq_iq2_xxs(RAW, OUT, GRID, KSIGNS, n_blocks, BPB: tl.constexpr):
 
 # ggml type ids
 F32, F16, BF16 = 0, 1, 30
-Q8_0, Q3_K, Q4_K, Q5_K, Q6_K = 8, 11, 12, 13, 14
+Q4_0, Q4_1, Q5_0, Q5_1 = 2, 3, 6, 7
+Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K = 8, 10, 11, 12, 13, 14
 IQ2_XXS, IQ2_XS, IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS = 16, 17, 18, 20, 21, 22, 23
 MXFP4, NVFP4 = 39, 40
 
@@ -438,7 +533,12 @@ BLOCK: dict[int, tuple[int, int]] = {
     F32: (1, 4),
     F16: (1, 2),
     BF16: (1, 2),
+    Q4_0: (32, 18),
+    Q4_1: (32, 20),
+    Q5_0: (32, 22),
+    Q5_1: (32, 24),
     Q8_0: (32, 34),
+    Q2_K: (256, 84),
     Q3_K: (256, 110),
     Q4_K: (256, 144),
     Q5_K: (256, 176),
@@ -459,7 +559,22 @@ def dequantize_cuda(raw_flat: torch.Tensor, qtype: int, n_blocks: int, out_flat:
     """Dequantize ``n_blocks`` contiguous blocks of ``qtype`` from ``raw_flat`` (uint8 CUDA) into ``out_flat``."""
     if n_blocks == 0:
         return
-    if qtype == Q8_0:
+    if qtype == Q4_0:
+        bpb, nw = (32, 8) if n_blocks >= 4096 else (8, 2)
+        _deq_q4_0[(triton.cdiv(n_blocks, bpb),)](raw_flat, out_flat, n_blocks, BPB=bpb, num_warps=nw)
+    elif qtype == Q4_1:
+        bpb, nw = (32, 8) if n_blocks >= 4096 else (8, 2)
+        _deq_q4_1[(triton.cdiv(n_blocks, bpb),)](raw_flat, out_flat, n_blocks, BPB=bpb, num_warps=nw)
+    elif qtype == Q5_0:
+        bpb, nw = (32, 8) if n_blocks >= 4096 else (8, 2)
+        _deq_q5_0[(triton.cdiv(n_blocks, bpb),)](raw_flat, out_flat, n_blocks, BPB=bpb, num_warps=nw)
+    elif qtype == Q5_1:
+        bpb, nw = (32, 8) if n_blocks >= 4096 else (8, 2)
+        _deq_q5_1[(triton.cdiv(n_blocks, bpb),)](raw_flat, out_flat, n_blocks, BPB=bpb, num_warps=nw)
+    elif qtype == Q2_K:
+        bpb = 4
+        _deq_q2_k[(triton.cdiv(n_blocks, bpb),)](raw_flat, out_flat, n_blocks, BPB=bpb, num_warps=4)
+    elif qtype == Q8_0:
         bpb = 16 if n_blocks >= 4096 else 8
         _deq_q8_0[(triton.cdiv(n_blocks, bpb),)](raw_flat, out_flat, n_blocks, BPB=bpb, num_warps=4)
     elif qtype == IQ4_NL:
