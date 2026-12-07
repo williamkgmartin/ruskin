@@ -490,7 +490,9 @@ def run_train(cfg: TrainConfig) -> dict:
     c = g.config
     expert_lora_bytes = 16 * cfg.expert_lora_k * len(layers) * cfg.expert_lora_rank * (2 * c.hidden + 3 * c.expert_dim)
     max_slots = len(layers) * c.n_experts
-    n_slots = cfg.slots or min(max_slots, max(c.top_k * 2, int((free_vram - reserve_gb * (1 << 30) - expert_lora_bytes) // slot_bytes)))
+    live_slots = int((free_vram - reserve_gb * (1 << 30) - expert_lora_bytes) // slot_bytes)
+    cap_slots = plan.slots if (not cfg.slots and not cfg.reserve_gb) else max_slots
+    n_slots = cfg.slots or min(max_slots, cap_slots, max(c.top_k * 2, live_slots))
     # Guard against silent tier downgrade: if planner expected 100% GPU residency (pin_gguf=False)
     # but live free VRAM after model build fell slightly short of max_slots, promote to pinned_ram if RAM permits.
     if n_slots < max_slots and not pin_gguf and host_cache_gb <= 0 and cfg.pin_gguf is None:
@@ -679,6 +681,7 @@ def run_train(cfg: TrainConfig) -> dict:
                 else:
                     if k >= n:
                         p_val = torch.ones(n, dtype=allr.dtype, device=allr.device)
+                        keep = torch.ones(n, dtype=torch.bool, device=allr.device)
                     else:
                         l = allr.clamp_min(1e-6)
                         capped = torch.zeros(n, dtype=torch.bool, device=l.device)
@@ -692,9 +695,16 @@ def run_train(cfg: TrainConfig) -> dict:
                                 break
                             capped |= new
                         p_val = torch.where(capped, torch.ones_like(l), c_val * l).clamp_max(1.0)
-                    keep = torch.rand(n, device=allr.device) < p_val
-                    if not keep.any():
-                        keep[allr.argmax()] = True
+                        # Systematic PPS (Madow) sampling over a random permutation:
+                        # exact marginal inclusion probability p_val[i] (unbiased HT) with deterministic
+                        # sample size == k (avoids step-to-step batch-size jitter and Triton/fla re-tuning).
+                        perm = torch.randperm(n, device=allr.device)
+                        cs = p_val[perm].double().cumsum(0)
+                        u = torch.rand((), device=allr.device, dtype=torch.float64)
+                        targets = (u + torch.arange(k, device=allr.device, dtype=torch.float64)) * (cs[-1] / float(k))
+                        picked = torch.searchsorted(cs, targets).clamp_max(n - 1)
+                        keep = torch.zeros(n, dtype=torch.bool, device=allr.device)
+                        keep[perm[picked]] = True
                     f = torch.where(keep, 1.0 / p_val, 0.0)
                 out_rows, o = [], 0
                 for m, r in enumerate(rl):
@@ -746,13 +756,20 @@ def run_train(cfg: TrainConfig) -> dict:
             provider.tune(dt)
             ntok = sum(mb.n_tokens for mb in micros)
             disk_gb = _nvme_read_gb(nvme_dev) - disk0
+            host_read_gbs = float("nan")
+            if host is not None:
+                if not math.isfinite(disk_gb):
+                    disk_gb = host.stats.disk_bytes / 1e9
+                if host.stats.read_s > 0 and host.stats.disk_bytes > 0:
+                    host_read_gbs = (host.stats.disk_bytes / host.stats.read_s) / 1e9
             rec = {
                 "step": step, "loss": loss.item(), "grad_norm": gnorm.item(), "lr": sched.get_last_lr()[0],
                 "tokens": ntok, "step_s": dt, "tok_s": ntok / dt,
                 "t_forward": timer.t["forward"], "t_backward": timer.t["backward"], "t_loss": timer.t["loss"],
                 "h2d_gb": st.bytes_h2d / 1e9, "hit_rate": st.hits / max(1, st.hits + st.misses),
                 "peak_vram_gb": torch.cuda.max_memory_allocated() / (1 << 30),
-                "rss_anon_gb": _rss_anon_gb(), "disk_gb": disk_gb, "nvme_c": _nvme_temp_c(nvme_dev),
+                "rss_anon_gb": _rss_anon_gb(), "disk_gb": disk_gb, "host_read_gbs": host_read_gbs,
+                "nvme_c": _nvme_temp_c(nvme_dev),
                 "ac": _on_ac(), "alloc_retries": torch.cuda.memory_stats().get("num_alloc_retries", 0),
             }
             last_rec = rec
@@ -761,6 +778,8 @@ def run_train(cfg: TrainConfig) -> dict:
             if wb is not None:
                 wb.log(rec, step=step)
             disk_str = f" disk {disk_gb:.1f}GB" if math.isfinite(disk_gb) else ""
+            if math.isfinite(host_read_gbs):
+                disk_str += f" ({host_read_gbs:.2f}GB/s)"
             temp_str = f" nvme {rec['nvme_c']:.0f}C" if math.isfinite(rec["nvme_c"]) else ""
             print(
                 f"step {step}/{total_steps} loss {rec['loss']:.4f} tok {ntok} {dt:.1f}s {rec['tok_s']:.0f} tok/s "

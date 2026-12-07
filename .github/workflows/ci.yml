@@ -23,5 +23,22 @@ jobs:
             torch --index-url https://download.pytorch.org/whl/cpu
           uv pip install --python .venv/bin/python \
             numpy psutil gguf safetensors tokenizers pyarrow huggingface-hub pytest
+      - name: Build and verify wheel
+        run: |
+          uv build --wheel
+          .venv/bin/python -c "
+          import glob, zipfile
+          wheels = glob.glob('dist/ruskin-*.whl')
+          assert len(wheels) == 1, f'Expected 1 wheel, got {wheels}'
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          for required in ('ruskin/csrc/_io.c', 'ruskin/csrc/_copy.c'):
+              assert required in names, f'Missing {required} in {wheels[0]}'
+          "
+          uv pip install --python .venv/bin/python --no-deps dist/ruskin-*.whl
+      - name: Smoke-test CLI entry point
+        run: |
+          .venv/bin/ruskin --version
+          .venv/bin/ruskin --help
       - name: Run CPU-only test suite
         run: .venv/bin/pytest -q -m "not gpu"

@@ -13,18 +13,15 @@ from pathlib import Path
 # Must be set before importing torch so CUDA caching allocator enables expandable segments.
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
-import torch
-
-from .doctor import check_cuda_support, parse_device, run_doctor
-from .export import export_gguf_lora
-from .gguf_file import GGUFModel
-from .hf_hub import push_adapter, resolve_model_path
-from .planner import auto_plan, bench_cache_path, detect_hardware, format_plan, inspect_gguf, save_bench_cache
-from .sample import run_sample
-from .trainer import TrainConfig, run_train
+from . import __version__
 
 
 def _cmd_plan(args) -> None:
+    from .doctor import parse_device
+    from .gguf_file import GGUFModel
+    from .hf_hub import resolve_model_path
+    from .planner import auto_plan, detect_hardware, format_plan, inspect_gguf
+
     dev_idx = parse_device(args.device)
     model_path = resolve_model_path(args.model)
     g = GGUFModel(model_path)
@@ -53,6 +50,8 @@ def _cmd_plan(args) -> None:
 
 
 def _cmd_train(args) -> None:
+    from .trainer import TrainConfig, run_train
+
     cfg = TrainConfig(
         model=args.model,
         data=args.data,
@@ -119,6 +118,8 @@ def _cmd_train(args) -> None:
 
 
 def _cmd_export(args) -> None:
+    from .export import export_gguf_lora
+
     export_gguf_lora(
         args.run,
         gguf_path=args.model,
@@ -129,6 +130,8 @@ def _cmd_export(args) -> None:
 
 
 def _cmd_sample(args) -> None:
+    from .sample import run_sample
+
     run_sample(
         args.run,
         args.prompt,
@@ -143,11 +146,15 @@ def _cmd_sample(args) -> None:
 
 
 def _cmd_doctor(args) -> None:
+    from .doctor import parse_device, run_doctor
+
     dev_idx = parse_device(args.device)
     print(run_doctor(model_path=args.model, device=dev_idx))
 
 
 def _cmd_push(args) -> None:
+    from .hf_hub import push_adapter
+
     push_adapter(args.run, args.repo, private=args.private, sparse_experts=args.sparse_experts)
 
 
@@ -181,39 +188,92 @@ def _exec_serve(rest: list[str]) -> None:
     os.execvp(exe, cmd)
 
 
-def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 256) -> tuple[float, bool, str]:
+def _is_virtual_fs(target_dir: Path) -> bool:
+    """Return True if target_dir resides on an overlay/FUSE/cloud virtualized filesystem."""
+    try:
+        resolved = str(target_dir.resolve())
+        best_mount, best_fstype = "", ""
+        for line in Path("/proc/mounts").read_text().splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            mnt, fstype = parts[1], parts[2]
+            if (resolved == mnt or resolved.startswith(mnt.rstrip("/") + "/")) and len(mnt) >= len(best_mount):
+                best_mount, best_fstype = mnt, fstype
+        if best_fstype in ("overlay", "overlayfs", "fuse", "fuseblk", "virtiofs", "9p", "tmpfs"):
+            return True
+    except OSError:
+        pass
+    for dmi in ("/sys/class/dmi/id/product_name", "/sys/class/dmi/id/sys_vendor"):
+        try:
+            txt = Path(dmi).read_text().lower()
+            if any(k in txt for k in ("google compute engine", "amazon ec2", "microsoft corporation", "kvm", "qemu")):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 256, disk_file: Path | None = None) -> tuple[float, bool, str, str]:
     """Measure offset-sorted ``O_DIRECT`` disk read throughput on non-zero random data (matching ``HostTier``).
 
-    Returns ``(gbs, odirect_ok, backend_label)``.
+    Returns ``(gbs, odirect_ok, backend_label, warning_note)``.
     """
     import ctypes
     import mmap
     import numpy as np
 
     size_mb = max(32, int(size_mb))
-    nbytes = size_mb * 1024 * 1024
     w_chunk = 4 * 1024 * 1024
-    fd_w, tmp_path = tempfile.mkstemp(prefix=".ruskin_bench_", dir=str(target_dir))
+    rng = np.random.default_rng(42)
+    tmp_path = None
+    fd_w = -1
+    write_gbs = 0.0
+
+    if disk_file is not None and disk_file.is_file() and disk_file.stat().st_size >= 32 * 1024 * 1024:
+        bench_path = str(disk_file)
+        nbytes = disk_file.stat().st_size
+    else:
+        nbytes = size_mb * 1024 * 1024
+        fd_w, tmp_path = tempfile.mkstemp(prefix=".ruskin_bench_", dir=str(target_dir))
+        bench_path = tmp_path
+
     try:
-        # Non-zero pseudo-random bytes defeat sparse/zero-compressed virtual disks (WSL2 VHDX, cloud SSDs)
-        rng = np.random.default_rng(42)
-        rand_chunk = rng.integers(0, 256, size=w_chunk, dtype=np.uint8).tobytes()
-        for _ in range(nbytes // w_chunk):
-            os.write(fd_w, rand_chunk)
-        os.fsync(fd_w)
-        os.close(fd_w)
-        fd_w = -1
+        if tmp_path is not None:
+            # Non-zero pseudo-random bytes defeat sparse/zero-compressed virtual disks (WSL2 VHDX, cloud SSDs)
+            rand_chunk = rng.integers(0, 256, size=w_chunk, dtype=np.uint8).tobytes()
+            tw0 = time.perf_counter()
+            for _ in range(nbytes // w_chunk):
+                os.write(fd_w, rand_chunk)
+            os.fsync(fd_w)
+            tw_dt = max(1e-6, time.perf_counter() - tw0)
+            write_gbs = (nbytes / tw_dt) / 1e9
+            os.close(fd_w)
+            fd_w = -1
 
         odirect_ok = False
         o_direct = getattr(os, "O_DIRECT", 0)
         if o_direct:
             try:
-                fd_r = os.open(tmp_path, os.O_RDONLY | o_direct)
+                fd_r = os.open(bench_path, os.O_RDONLY | o_direct)
                 odirect_ok = True
             except OSError:
-                fd_r = os.open(tmp_path, os.O_RDONLY)
+                fd_r = os.open(bench_path, os.O_RDONLY)
         else:
-            fd_r = os.open(tmp_path, os.O_RDONLY)
+            fd_r = os.open(bench_path, os.O_RDONLY)
+
+        def _finalize(read_gbs: float, backend: str) -> tuple[float, bool, str, str]:
+            note = ""
+            if tmp_path is not None and write_gbs > 0 and read_gbs > 3.5 * write_gbs and _is_virtual_fs(target_dir):
+                # Cloud/VM hypervisors (e.g. GCP/Colab Persistent Disk) cache recently written temp blocks
+                # outside the guest page cache, bypassing guest O_DIRECT. Discount to sustained PD ceiling.
+                capped = min(read_gbs, max(write_gbs * 1.25, 0.40))
+                note = (
+                    f" [WARN: read {read_gbs:.2f} GB/s >> write {write_gbs:.2f} GB/s on virtual FS; "
+                    f"likely hypervisor cache — using {capped:.2f} GB/s; pass --disk-file <gguf> for exact cold read]"
+                )
+                return capped, odirect_ok, backend, note
+            return read_gbs, odirect_ok, backend, note
 
         try:
             if not odirect_ok and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
@@ -244,7 +304,7 @@ def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 256) -> tuple[float, b
                         min_lens = np.full(n_ops, blk, dtype=np.uint32)
                         addrs = np.arange(n_ops, dtype=np.uint64) * blk + base_ptr
                         bytes_out = ctypes.c_uint64(0)
-                        n_rounds = max(4, min(16, (nbytes // (n_ops * blk)) * 2))
+                        n_rounds = max(4, min(16, (min(nbytes, 1024 * 1024 * 1024) // (n_ops * blk)) * 2))
                         t0 = time.perf_counter()
                         tot = 0
                         for _ in range(n_rounds):
@@ -277,7 +337,7 @@ def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 256) -> tuple[float, b
                         backend = "io_uring" if ring else "pread8"
                         if not odirect_ok:
                             backend += "+buffered"
-                        return (tot / dt) / 1e9, odirect_ok, backend
+                        return _finalize((tot / dt) / 1e9, backend)
                     finally:
                         if ring:
                             lib.ruskin_io_destroy(ring)
@@ -290,7 +350,8 @@ def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 256) -> tuple[float, b
             buf = mmap.mmap(-1, blk)
             t0 = time.perf_counter()
             read_total = 0
-            while read_total < nbytes:
+            cap_bytes = min(nbytes, size_mb * 1024 * 1024)
+            while read_total < cap_bytes:
                 n = os.preadv(fd_r, [buf], read_total) if hasattr(os, "preadv") else len(os.pread(fd_r, blk, read_total))
                 if n <= 0:
                     break
@@ -298,21 +359,26 @@ def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 256) -> tuple[float, b
             dt = max(1e-6, time.perf_counter() - t0)
             buf.close()
             backend = "preadv" + ("" if odirect_ok else "+buffered")
-            return (read_total / dt) / 1e9, odirect_ok, backend
+            return _finalize((read_total / dt) / 1e9, backend)
         finally:
             os.close(fd_r)
     finally:
         if fd_w >= 0:
             os.close(fd_w)
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def _cmd_bench(args) -> None:
     from concurrent.futures import ThreadPoolExecutor
     import numpy as np
+    import torch
+
+    from .doctor import check_cuda_support, parse_device
+    from .planner import bench_cache_path, detect_hardware, save_bench_cache
 
     dev_idx = parse_device(args.device)
     if torch.cuda.is_available():
@@ -320,10 +386,12 @@ def _cmd_bench(args) -> None:
     hw = detect_hardware(dev_idx)
     print(f"GPU: {hw.gpu_name} ({hw.vram_free_gb:.1f}/{hw.vram_total_gb:.1f} GiB VRAM, cc {hw.cc_major}.{hw.cc_minor})")
     print(f"RAM: {hw.ram_available_gb:.1f}/{hw.ram_total_gb:.1f} GiB available")
-    disk_dir = Path(args.disk_dir).expanduser().resolve() if args.disk_dir else Path.cwd()
-    disk_gbs, odirect_ok, disk_backend = _bench_disk_read_gbs(disk_dir, size_mb=args.disk_mb)
+    disk_file = Path(args.disk_file).expanduser().resolve() if getattr(args, "disk_file", "") else None
+    disk_dir = (disk_file.parent if disk_file is not None else (Path(args.disk_dir).expanduser().resolve() if args.disk_dir else Path.cwd()))
+    disk_gbs, odirect_ok, disk_backend, disk_warn = _bench_disk_read_gbs(disk_dir, size_mb=args.disk_mb, disk_file=disk_file)
     od_note = "" if odirect_ok else " [WARN: O_DIRECT unsupported here; buffered read may reflect RAM cache]"
-    print(f"Disk read  : {disk_gbs:.2f} GB/s ({disk_backend}, {disk_dir}){od_note}")
+    target_label = str(disk_file) if disk_file is not None else str(disk_dir)
+    print(f"Disk read  : {disk_gbs:.2f} GB/s ({disk_backend}, {target_label}){od_note}{disk_warn}")
     if not torch.cuda.is_available():
         return
     torch.cuda.set_device(dev_idx)
@@ -443,6 +511,7 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     ap = argparse.ArgumentParser(prog="ruskin", description="MoE LoRA fine-tuning straight from GGUF on 8 GB VRAM")
+    ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     # plan
@@ -562,6 +631,7 @@ def main(argv: list[str] | None = None) -> None:
     p_bn = sub.add_parser("bench", help="Benchmark GPU compute, PCIe H2D, and disk read speed (cached for planner)")
     p_bn.add_argument("--device", default="cuda", help="CUDA device (e.g. cuda:0, cuda:1)")
     p_bn.add_argument("--disk-dir", default="", help="Directory/filesystem to benchmark disk reads on (default: cwd)")
+    p_bn.add_argument("--disk-file", default="", help="Optional existing large file (e.g. GGUF) to benchmark cold reads directly")
     p_bn.add_argument("--disk-mb", type=int, default=256, help="Temporary file size in MB for disk benchmark (default: 256)")
     p_bn.set_defaults(func=_cmd_bench)
 

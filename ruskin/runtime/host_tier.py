@@ -139,6 +139,8 @@ class HostTier:
         self.mv = memoryview(self.pool.numpy())
         self.entries: dict = {}
         self.cold: collections.OrderedDict = collections.OrderedDict()
+        self.cold_gpu: collections.OrderedDict = collections.OrderedDict()
+        self._gpu_resident = None
         self.hinted: set = set()
         self.free = list(range(n_slots))
         self.slot_copied: list[torch.cuda.Event | None] = [None] * n_slots
@@ -202,9 +204,26 @@ class HostTier:
         a1 = -(-(off + per) // ALIGN) * ALIGN
         return a0, a1 - a0, off - a0, per
 
+    def set_gpu_resident(self, gpu_lru) -> None:
+        self._gpu_resident = gpu_lru
+
+    def on_gpu_evict(self, key) -> None:
+        with self.lock:
+            if key in self.cold_gpu:
+                del self.cold_gpu[key]
+                self.cold[key] = None
+
     def _slot(self) -> int | None:
         if self.free:
             return self.free.pop()
+        # Prefer evicting cold entries currently resident in GPU VRAM (makes GPU+HostTier
+        # effectively exclusive on ping-pong fwd/bwd scans without requiring D2H writeback).
+        for key in self.cold_gpu:
+            ent = self.entries[key]
+            if ent.ready.is_set():
+                del self.cold_gpu[key]
+                self.hinted.discard(key)
+                return self.entries.pop(key).slot
         for only_consumed in (True, False):
             for key in self.cold:
                 if only_consumed and key in self.hinted:
@@ -229,11 +248,14 @@ class HostTier:
                     slot = self.free.pop()
                 else:
                     if victims is None:
-                        victims = iter([k for k in self.cold if k not in self.hinted and self.entries[k].ready.is_set()])
+                        gpu_cands = [k for k in self.cold_gpu if self.entries[k].ready.is_set()]
+                        host_cands = [k for k in self.cold if k not in self.hinted and self.entries[k].ready.is_set()]
+                        victims = iter(gpu_cands + host_cands)
                     victim = next(victims, None)
                     if victim is None:
                         break
-                    del self.cold[victim]
+                    self.cold_gpu.pop(victim, None)
+                    self.cold.pop(victim, None)
                     slot = self.entries.pop(victim).slot
                 self.entries[key] = _Entry(slot)
                 self.cold[key] = None
@@ -261,6 +283,7 @@ class HostTier:
             if ent is not None:
                 ent.refs += 1
                 self.cold.pop(key, None)
+                self.cold_gpu.pop(key, None)
                 self.hinted.discard(key)
                 self.stats.hits += 1
                 if self.seq and key in self.pref_q:
@@ -454,7 +477,10 @@ class HostTier:
             ent.refs -= 1
             self.slot_copied[ent.slot] = copied
             if ent.refs == 0:
-                self.cold[key] = None
+                if self._gpu_resident is not None and key in self._gpu_resident:
+                    self.cold_gpu[key] = None
+                else:
+                    self.cold[key] = None
             self._drain_backlog_locked()
 
     def close(self):

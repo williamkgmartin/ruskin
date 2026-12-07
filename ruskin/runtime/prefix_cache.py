@@ -87,6 +87,8 @@ def _write_split_cache(model: Model, provider, examples: list[tuple[list[int], i
 
     micros, micro_ex_ids = make_indexed_step(examples, list(range(len(examples))), tokens_per_micro, pad_id,
                                              token_mean=False, micro_cost=micro_cost)
+    t_split = time.perf_counter()
+    done_ex = 0
     with open(tmp_bin, "wb") as f:
         if total_bytes > 0:
             f.truncate(total_bytes)
@@ -111,8 +113,10 @@ def _write_split_cache(model: Model, provider, examples: list[tuple[list[int], i
                     f.seek(offsets[ex_idx])
                     f.write(q.view(torch.uint8).cpu().numpy().tobytes())
                     f.write(s.cpu().numpy().tobytes())
+                done_ex += len(ex_ids)
             del last
             i = j
+            print(f"  prefix cache [{split}]: {done_ex}/{len(examples)} examples ({time.perf_counter() - t_split:.0f}s)", flush=True)
 
     os.replace(tmp_bin, final_bin)
     meta = {
@@ -154,6 +158,7 @@ def build_prefix_cache(g: GGUFModel, prefix_layer: int, cache_dir: Path, meta_ke
     torch.cuda.synchronize()
     free, _ = torch.cuda.mem_get_info()
     slot_bytes = max(sum(g.expert_slices(l, p)[0].shape[1] for p in ("gate", "up", "down")) for l in layers)
+    slot_bytes = (slot_bytes + 255) // 256 * 256
     max_slots = len(layers) * g.config.n_experts
     use_slots = n_slots or min(max_slots, max(g.config.top_k, int((free - reserve_gb * 2**30) // slot_bytes)))
     host = None

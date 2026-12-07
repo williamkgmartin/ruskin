@@ -45,7 +45,8 @@ _GPU_SPEC_TABLE: tuple[tuple[re.Pattern[str], float, float, float, float, bool],
     # Ada Lovelace datacenter / workstation (sm_89: FP16-acc is 2x FP32-acc!)
     (re.compile(r"\bL40S\b", re.I), 181.0, 362.0, 760.0, 24.0, False),
     (re.compile(r"\bL40\b", re.I), 91.0, 181.0, 760.0, 24.0, False),
-    (re.compile(r"\bL4\b", re.I), 60.5, 121.0, 270.0, 16.0, False),
+    # NVIDIA L4 is 72W power-limited: BF16 (~72 TFLOPS) is within 1.14x of FP16-acc (~82 TFLOPS) -> auto_f16=False.
+    (re.compile(r"\bL4\b", re.I), 71.9, 81.7, 230.0, 12.25, True),
     (re.compile(r"\bRTX\s+6000\s+Ada\b", re.I), 181.0, 362.0, 840.0, 24.0, False),
     (re.compile(r"\bRTX\s+5000\s+Ada\b", re.I), 130.0, 260.0, 500.0, 24.0, False),
     (re.compile(r"\bRTX\s+4000\s+Ada\b", re.I), 63.0, 126.0, 320.0, 24.0, False),
@@ -610,9 +611,10 @@ def _layer_gpu_times(
     if not is_bwd:
         t_dense = t_mix_fwd + 2.0 * t_hc_one_fwd + t_sh_fwd + t_act_gpu
     else:
-        # Backward runs layer.mix fwd+bwd (~2.5x fwd), PLUS an extra 1x no_grad fwd when recompute_mids=True
+        # Backward always recomputes layer.mix (1x grad fwd + 1x bwd ~= 3.0x fwd),
+        # PLUS an extra 1x no_grad fwd when recompute_mids=True (~4.0x fwd).
         # (Inkling 2 looped backward runs no_grad pre_moe + one-microbatch-at-a-time pre_moe backward)
-        mix_bwd_mult = 4.0 if fp.arch == "inkling2_loop" else (3.5 if recompute_mids else 2.5)
+        mix_bwd_mult = 4.0 if fp.arch == "inkling2_loop" else (4.0 if recompute_mids else 3.0)
         hc_bwd_mult = 2.9 if recompute_mids else 1.9
         t_dense = mix_bwd_mult * t_mix_fwd + (hc_bwd_mult + 1.9) * t_hc_one_fwd + 2.5 * t_sh_fwd + t_act_gpu
 
@@ -710,7 +712,8 @@ def simulate_step(
     e_bwd = max(float(k_eff), min(e_fwd, E_avail_bwd * occ_bwd))
 
     n_micros_fwd = max(1, math.ceil(T / max(1, tokens_per_micro)))
-    n_micros_bwd = max(1, math.ceil(T_bwd / max(1, tokens_per_micro)))
+    # select_fn (sel_bp < 1.0) subsamples sequences within each microbatch, keeping the microbatch count unchanged
+    n_micros_bwd = n_micros_fwd
 
     act_bpe = {"bf16": 2.0, "fp8": 1.005, "int4": 0.54}[act_quant]
     act_layer_bytes_fwd = (T * fp.stream_dim * act_bpe * (1.0 if recompute_mids else 2.0)) if act_device == "cpu" else 0.0
@@ -725,8 +728,10 @@ def simulate_step(
     h2d_exp_bw = pcie_bw if expert_tier in ("pinned_ram", "nvme") else page_bw
 
     # Two-level LRU cache state: physical layer -> cached expert count
+    # HostTier 4K-aligns each of the 3 projections (gate/up/down), adding up to ~12 KiB/slot vs GPU slot_bytes.
     gpu_cap = float(slots)
-    host_cap = (host_cache_gb * GB / max(1, fp.slot_bytes)) if expert_tier == "nvme" else float("inf")
+    host_slot_bytes = max(1, fp.slot_bytes + 3 * 4096)
+    host_cap = (host_cache_gb * GB / host_slot_bytes) if expert_tier == "nvme" else float("inf")
     gpu_lru: collections.OrderedDict[int, float] = collections.OrderedDict()
     host_lru: collections.OrderedDict[int, float] = collections.OrderedDict()
 
@@ -1045,8 +1050,14 @@ def auto_plan(
         tokens_per_micro = 2048 if (fp.arch == "inkling2_loop" or hw.cc_major < 8) else 4096
         moe_chunk = 12288
     else:
-        # Keep microbatch <= 4096 on wide models (H >= 3072) or Inkling2 (explicit O(T^2) relative-bias SDPA)
-        tokens_per_micro = 4096 if (fp.hidden >= 3072 or fp.arch == "inkling2_loop") else 8192
+        # Keep microbatch <= 2048 on Inkling2 for <=24 GiB GPUs (explicit O(T^2) relative-bias SDPA scratch)
+        # and <= 4096 on wide models (H >= 3072) or Inkling2 on larger GPUs.
+        if fp.arch == "inkling2_loop" and vram_budget <= 24.5:
+            tokens_per_micro = 2048
+        elif fp.hidden >= 3072 or fp.arch == "inkling2_loop":
+            tokens_per_micro = 4096
+        else:
+            tokens_per_micro = 8192
         moe_chunk = 16384
 
     # Target tokens_per_step candidates (keep fixed if user specified; otherwise compare 8192 vs 16384)
@@ -1071,7 +1082,8 @@ def auto_plan(
         act_candidates.append(("cpu", "int4", True))
     act_candidates.append(("cpu", "bf16", True))
 
-    min_gpu_pool_gb = min(active_expert_bytes / GiB, max(1.0, 1.5 * layer_expert_bytes / GiB))
+    pool_all_gb = (total_active_experts * fp.slot_bytes) / GiB if fp.slot_bytes > 0 else (active_expert_bytes / GiB)
+    min_gpu_pool_gb = min(pool_all_gb, max(1.0, 1.5 * layer_expert_bytes / GiB))
     candidates: list[tuple[bool, float, TrainingPlan]] = []  # (is_non_disk, score, plan)
 
     for T in t_candidates:
@@ -1084,19 +1096,23 @@ def auto_plan(
             # Skip dense_offload=False if it doesn't even leave min_gpu_pool_gb
             if not dense_offload and free_for_pool_and_act_gb < min_gpu_pool_gb:
                 continue
-            # Skip dense_offload=True if dense_offload=False already fits all experts on GPU
-            if dense_offload and (vram_budget - reserve_gb - (head_gb + dense_gb + lora_state_gb)) >= (active_expert_bytes / GiB):
+            # Skip dense_offload=True if dense_offload=False already fits all experts on GPU (padded pool footprint)
+            if dense_offload and (vram_budget - reserve_gb - (head_gb + dense_gb + lora_state_gb)) >= pool_all_gb:
                 continue
 
             for act_device, act_quant, recompute_mids in act_candidates:
                 bpe = {"bf16": 2.0, "fp8": 1.005, "int4": 0.54}[act_quant]
                 per_layer_acts = 1.0 if recompute_mids else 2.0
                 act_gb = (per_layer_acts * active_accesses * fp.stream_dim * bpe * T * 1.15) / GiB
+                if fp.arch == "inkling2_loop":
+                    # Looped Inkling2 also stores depth-attention block tensors on act_device across all accesses
+                    n_depth_blks = fp.n_layers // 6 + 3
+                    act_gb += (n_depth_blks * fp.hidden * bpe * T * 1.15) / GiB
 
                 if act_device == "cuda":
                     # Only place activations on CUDA if all active experts ALSO fit on GPU with headroom
                     free_for_slots_gb = free_for_pool_and_act_gb - act_gb
-                    if free_for_slots_gb < (active_expert_bytes / GiB) + 0.5:
+                    if free_for_slots_gb < pool_all_gb + 0.5:
                         continue
                     act_ram_gb = 0.0
                     act_vram_gb = act_gb

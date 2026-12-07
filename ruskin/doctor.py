@@ -209,11 +209,14 @@ def run_doctor(model_path: str = "", device: int = 0) -> str:
     wsl = _is_wsl()
     lines.append(f"- **OS**: {platform.system()} {platform.release()} ({platform.machine()}){' [WSL2]' if wsl else ''}")
     lines.append(f"- **Python**: {sys.version.split()[0]}")
+    fla_ver = _pkg_version("flash-linear-attention")
+    serve_bin = shutil.which("ruskin-serve")
     lines.append(
         "- **Packages**: "
         f"ruskin={_pkg_version('ruskin')}, torch={_pkg_version('torch')}, triton={_pkg_version('triton')}, "
-        f"transformers={_pkg_version('transformers')}, gguf={_pkg_version('gguf')}, "
-        f"safetensors={_pkg_version('safetensors')}, pyarrow={_pkg_version('pyarrow')}"
+        f"fla={fla_ver}, transformers={_pkg_version('transformers')}, gguf={_pkg_version('gguf')}, "
+        f"safetensors={_pkg_version('safetensors')}, pyarrow={_pkg_version('pyarrow')}, "
+        f"ruskin-serve={'installed' if serve_bin else 'not installed'}"
     )
 
     # GPU
@@ -229,9 +232,17 @@ def run_doctor(model_path: str = "", device: int = 0) -> str:
             status = "PASS (Turing FP16 mode; no native BF16/FP8)"
         else:
             status = f"FAIL (requires cc >= {MIN_CC[0]}.{MIN_CC[1]})"
+        smem_optin = getattr(props, "shared_memory_per_block_optin", 0)
+        smem_str = f", smem_optin {smem_optin // 1024} KiB" if smem_optin else ""
+        caps = []
+        if cc >= (8, 0):
+            caps.append("BF16")
+        if cc >= (8, 9):
+            caps.append("FP8")
+        cap_str = f", native {'/'.join(caps)}" if caps else ""
         lines.append(
             f"- **GPU [{idx}/{count}]**: {props.name} — {free_b / GiB:.1f}/{total_b / GiB:.1f} GiB free/total, "
-            f"cc {props.major}.{props.minor} [{status}]"
+            f"cc {props.major}.{props.minor}{smem_str}{cap_str} [{status}]"
         )
         lines.append(f"- **CUDA / Driver**: torch CUDA {torch.version.cuda or 'none'}, driver {_nvidia_driver_version()}")
     else:

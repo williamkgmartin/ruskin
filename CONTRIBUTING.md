@@ -17,7 +17,7 @@ uv pip install -e ".[dev]"
   ```bash
   pytest -q -m "not gpu"
   ```
-- **GPU tests** (requires NVIDIA Ampere / Ada / Hopper / Blackwell GPU, compute capability ≥ 8.0):
+- **GPU tests** (requires NVIDIA Turing / Ampere / Ada / Hopper / Blackwell GPU, compute capability ≥ 7.5):
   ```bash
   pytest -q
   ```

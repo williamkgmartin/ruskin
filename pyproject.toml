@@ -11,6 +11,18 @@ license = { file = "LICENSE" }
 requires-python = ">=3.11"
 authors = [{ name = "William Martin" }]
 keywords = ["moe", "lora", "qlora", "gguf", "fine-tuning", "triton", "qwen4", "inkling"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
     "torch>=2.14",
     "triton>=3.8",
@@ -33,6 +45,12 @@ wandb = ["wandb>=0.18"]
 [project.scripts]
 ruskin = "ruskin.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/williamkgmartin/ruskin"
+Repository = "https://github.com/williamkgmartin/ruskin"
+Issues = "https://github.com/williamkgmartin/ruskin/issues"
+Changelog = "https://github.com/williamkgmartin/ruskin/blob/main/CHANGELOG.md"
+
 [tool.hatch.build.targets.wheel]
 packages = ["ruskin"]
 
@@ -40,5 +58,5 @@ packages = ["ruskin"]
 pythonpath = ["."]
 testpaths = ["tests"]
 markers = [
-    "gpu: requires an NVIDIA CUDA GPU (compute capability >= 8.0)",
+    "gpu: requires an NVIDIA CUDA GPU (Turing or newer, compute capability >= 7.5)",
 ]

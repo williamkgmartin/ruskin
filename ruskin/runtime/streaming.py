@@ -160,6 +160,8 @@ class StreamingExperts(ExpertProvider):
         self.pool = torch.empty(n_slots, self.slot_bytes, dtype=torch.uint8, device=self.device)
         self.slot_last_read: list[torch.cuda.Event | None] = [None] * n_slots
         self.lru: dict = {}
+        if self.host is not None and hasattr(self.host, "set_gpu_resident"):
+            self.host.set_gpu_resident(self.lru)
         self.cold: collections.OrderedDict = collections.OrderedDict()
         self.loads: dict = {}
         self.pending: dict = {}
@@ -422,6 +424,8 @@ class StreamingExperts(ExpertProvider):
         if self.cold:
             key, _ = self.cold.popitem(last=False)
             slot = self.lru.pop(key)
+            if self.host is not None and hasattr(self.host, "on_gpu_evict"):
+                self.host.on_gpu_evict(key)
             self.loads.pop(key, None)
             self.hinted.discard(key)
             self._poison(slot)
@@ -430,6 +434,8 @@ class StreamingExperts(ExpertProvider):
             key = max((k for k in self.lru if k in self.pending), key=self.pending.get, default=None)
             if key is not None and self.pending[key] > for_rank:
                 slot = self.lru.pop(key)
+                if self.host is not None and hasattr(self.host, "on_gpu_evict"):
+                    self.host.on_gpu_evict(key)
                 self.loads.pop(key, None)
                 heapq.heappush(self.want, (self.pending[key], key))
                 self.stats.steals += 1
@@ -496,6 +502,8 @@ class StreamingExperts(ExpertProvider):
                         break
                     del self.cold[victim]
                     slot = self.lru.pop(victim)
+                    if self.host is not None and hasattr(self.host, "on_gpu_evict"):
+                        self.host.on_gpu_evict(victim)
                     self.loads.pop(victim, None)
                     self._poison(slot)
                 if slot is None:

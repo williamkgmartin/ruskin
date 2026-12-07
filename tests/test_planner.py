@@ -194,9 +194,9 @@ def test_pipeline_model_physics_and_generalization():
     fp_q4 = _qwen4_35b_fp()
     fp_397 = _qwen35_397b_fp()
 
-    # 1. GPU fallback table distinguishes bandwidth-limited Ada L4 from high-BW Hopper H100
+    # 1. GPU fallback table distinguishes 72W power-limited Ada L4 from high-BW Hopper H100
     l4_bf, l4_f16, l4_dram, _, l4_use_f16 = _lookup_gpu_fallback("NVIDIA L4", 8, 9, 58, 22.5)
-    assert l4_use_f16 is True and l4_f16 > 1.5 * l4_bf and l4_dram <= 320.0
+    assert l4_use_f16 is False and l4_f16 < 1.25 * l4_bf and l4_dram <= 260.0
     h100_bf, h100_f16, h100_dram, _, h100_use_f16 = _lookup_gpu_fallback("NVIDIA H100 80GB HBM3", 9, 0, 132, 80.0)
     assert h100_use_f16 is False and h100_f16 == h100_bf and h100_dram >= 2500.0
 
@@ -309,4 +309,76 @@ def test_max_ram_gb_flag_and_env_cap(monkeypatch):
     monkeypatch.setenv("RUSKIN_MAX_RAM_GB", "")
     p_blank = auto_plan(fp_q4, HW_16GB_64RAM, preset="exact")
     assert p_blank.expert_tier == "pinned_ram"
+
+
+def test_mixed_quant_padded_pool_prevents_l4_inkling2_oom():
+    # Inkling-2-Mini UD-Q4_K_XL on 22 GiB L4: raw expert_bytes ~14.0 GiB, but mixed-quant
+    # uniform slot_bytes pads all 3072 slots to ~16.5 GiB (cannot fit 100% GPU + CUDA acts!).
+    fp_mixed = ModelFootprint(
+        arch="inkling2_loop",
+        n_layers=24,
+        n_accesses=48,
+        hidden=2560,
+        stream_dim=2560,
+        n_experts=128,
+        top_k=8,
+        expert_dim=1024,
+        total_bytes=int(16.4 * GiB),
+        expert_bytes=int(14.0 * GiB),
+        expert_shard_bytes=int(16.4 * GiB),
+        dense_bytes=int(1.8 * GiB),
+        head_bytes=int(0.5 * GiB),
+        ple_bytes=0,
+        slot_bytes=int(16.5 * GiB) // (24 * 128),
+        n_shards=1,
+    )
+    hw_l4 = HardwareProfile("NVIDIA L4", 22.03, 21.84, 53.0, 50.8, 8, 9, False, 71.9, 230.3, 12.25, 3.59, tflops_f16=81.7)
+    for preset in ("exact", "fast"):
+        plan = auto_plan(fp_mixed, hw_l4, preset=preset)
+        assert plan.act_device == "cpu"
+        assert plan.tokens_per_micro == 2048
+        assert plan.slots < fp_mixed.n_layers * fp_mixed.n_experts
+        assert plan.est_vram_gb <= hw_l4.vram_total_gb
+
+
+def test_host_tier_victim_aware_eviction():
+    import collections
+    import threading
+    from ruskin.runtime.host_tier import HostTier, _Entry
+
+    # Build a minimal HostTier instance without opening files or allocating pinned memory
+    ht = HostTier.__new__(HostTier)
+    ht.lock = threading.Lock()
+    ht.entries = {}
+    ht.cold = collections.OrderedDict()
+    ht.cold_gpu = collections.OrderedDict()
+    ht.hinted = set()
+    ht.free = []
+    ht.slot_copied = [None] * 4
+    ht.backlog = collections.deque()
+
+    gpu_lru = {(0, 0): 0, (0, 1): 1}
+    ht.set_gpu_resident(gpu_lru)
+
+    # Populate 2 GPU-resident keys in cold_gpu and 2 host-only keys in cold
+    for idx, key in enumerate([(0, 0), (0, 1), (1, 0), (1, 1)]):
+        ent = _Entry(idx)
+        ent.ready.set()
+        ht.entries[key] = ent
+    ht.cold_gpu[(0, 0)] = None
+    ht.cold_gpu[(0, 1)] = None
+    ht.cold[(1, 0)] = None
+    ht.cold[(1, 1)] = None
+
+    # Evicting from GPU promotes (0, 0) from cold_gpu -> cold
+    gpu_lru.pop((0, 0))
+    ht.on_gpu_evict((0, 0))
+    assert (0, 0) not in ht.cold_gpu and (0, 0) in ht.cold
+
+    # _slot() must evict GPU-resident (0, 1) FIRST, preserving host-only (1, 0), (1, 1), (0, 0)
+    evicted_slot = ht._slot()
+    assert evicted_slot == 1
+    assert (0, 1) not in ht.entries
+    assert (1, 0) in ht.entries and (0, 0) in ht.entries
+
 

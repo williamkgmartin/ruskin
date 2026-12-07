@@ -18,7 +18,7 @@ Result: each expert crosses PCIe/NVMe **at most twice per optimizer step** regar
 
 ## 2. Standalone Triton GGML Dequantization (`ruskin/kernels/dequant.py`)
 
-`ruskin` dequantizes raw GGML byte blocks directly on the GPU in pure Triton with **zero external CUDA wheel dependencies** (`max_abs_err == 0.0` in FP32 against `gguf.quants` across all 14 formats):
+`ruskin` dequantizes raw GGML byte blocks directly on the GPU in pure Triton with **zero external CUDA wheel dependencies** (`max_abs_err == 0.0` in FP32 against `gguf.quants` across all 19 formats):
 
 - **Legacy / K-quants**: `Q8_0`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`
 - **Importance quants**: `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ4_NL`, `IQ3_S`, `IQ2_S`, `IQ4_XS`

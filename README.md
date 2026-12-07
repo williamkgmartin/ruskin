@@ -226,7 +226,7 @@ Key `ruskin train` flags:
 
 ## What Doesn't Work (Yet)
 
-- **Windows native** (use Linux or WSL2; see WSL2 notes below)
+- **Windows native** (use Linux or WSL2)
 - **macOS / Apple Silicon** and **AMD ROCm** (CUDA + Triton required)
 - **GPUs older than Turing (`sm < 75`)** (e.g., Pascal GTX 10xx / Volta V100) — Turing `sm_75` (Colab T4 / RTX 20xx) is supported via BF16 activations + `rowscale16` FP16-FP32acc Tensor Cores, though slower than Ampere+ due to 64 KiB shared memory and lack of native BF16/FP8 Tensor Cores
 - **Dense (non-MoE) models** and **full fine-tuning** (LoRA on MoE GGUF architectures only)
@@ -253,7 +253,7 @@ Key `ruskin train` flags:
 
 `ruskin` builds on ideas and tooling from the open-source MoE and GGUF ecosystem:
 - **[experts4bit-qlora](https://github.com/jacek-marcin/experts4bit-qlora)** — pioneering 4-bit MoE expert offloading for QLoRA.
-- **[FreeToken](https://github.com/FlashML/freetoken)** — foundation for `ruskin-infer`'s high-throughput low-VRAM MoE serving engine.
+- **[FreeToken](https://github.com/FlashML-org/FreeToken)** — foundation for `ruskin-infer`'s high-throughput low-VRAM MoE serving engine.
 - **[llama.cpp / ggml](https://github.com/ggml-org/llama.cpp)** — GGUF container format, quantization layouts, and LoRA adapter specification.
 
 ## Documentation & Testing
