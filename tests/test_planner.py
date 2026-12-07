@@ -164,10 +164,16 @@ def test_format_plan_smoke(preset):
 
 
 def test_colab_l4_scaling():
-    hw_l4 = HardwareProfile("NVIDIA L4", 22.5, 22.0, 53.0, 48.0, 8, 9, True, 121.0, 300.0, 24.0, 2.0)
+    from ruskin.planner import _DATACENTER_PAT
+
+    assert not _DATACENTER_PAT.search("NVIDIA L4"), "L4 has 2:1 fp16-acc vs fp32-acc on Ada and should enable use_f16"
+    assert _DATACENTER_PAT.search("NVIDIA H100 80GB HBM3")
+
+    hw_l4 = HardwareProfile("NVIDIA L4", 22.5, 22.0, 53.0, 48.0, 8, 9, True, 60.5, 300.0, 24.0, 2.0)
 
     p_q4 = auto_plan(_qwen4_35b_fp(), hw_l4, preset="exact")
     assert p_q4.expert_tier == "gpu"
+    assert p_q4.use_f16 is True
     assert p_q4.ple_ram_resident is True
     assert p_q4.est_vram_gb <= hw_l4.vram_total_gb
 
@@ -180,3 +186,127 @@ def test_colab_l4_scaling():
     assert p_397.dense_offload is False
     assert p_397.host_cache_gb >= 20.0
     assert p_397.est_vram_gb <= hw_l4.vram_total_gb
+
+
+def test_pipeline_model_physics_and_generalization():
+    from ruskin.planner import _lookup_gpu_fallback, simulate_step
+
+    fp_q4 = _qwen4_35b_fp()
+    fp_397 = _qwen35_397b_fp()
+
+    # 1. GPU fallback table distinguishes bandwidth-limited Ada L4 from high-BW Hopper H100
+    l4_bf, l4_f16, l4_dram, _, l4_use_f16 = _lookup_gpu_fallback("NVIDIA L4", 8, 9, 58, 22.5)
+    assert l4_use_f16 is True and l4_f16 > 1.5 * l4_bf and l4_dram <= 320.0
+    h100_bf, h100_f16, h100_dram, _, h100_use_f16 = _lookup_gpu_fallback("NVIDIA H100 80GB HBM3", 9, 0, 132, 80.0)
+    assert h100_use_f16 is False and h100_f16 == h100_bf and h100_dram >= 2500.0
+
+    # 2. VRAM bandwidth sensitivity: raising dram_gbs from 270 -> 910 GB/s materially accelerates GPU-resident MoE
+    hw_low_bw = HardwareProfile("LowBW", 24.0, 23.0, 64.0, 58.0, 8, 9, True, 120.0, 270.0, 24.0, 2.0, 240.0)
+    hw_hi_bw = HardwareProfile("HighBW", 24.0, 23.0, 64.0, 58.0, 8, 9, True, 120.0, 910.0, 24.0, 2.0, 240.0)
+    s_low = simulate_step(fp_q4, hw_low_bw, expert_tier="gpu", slots=40 * 256, host_cache_gb=0.0, dense_offload=False,
+                          use_f16=True, act_device="cuda", act_quant="int4", recompute_mids=True, opt_cpu=False,
+                          tokens_per_step=8192, tokens_per_micro=4096, ple_ram_resident=True)
+    s_hi = simulate_step(fp_q4, hw_hi_bw, expert_tier="gpu", slots=40 * 256, host_cache_gb=0.0, dense_offload=False,
+                         use_f16=True, act_device="cuda", act_quant="int4", recompute_mids=True, opt_cpu=False,
+                         tokens_per_step=8192, tokens_per_micro=4096, ple_ram_resident=True)
+    assert s_hi.tok_s > s_low.tok_s * 1.8
+
+    # 3. pinned_ram strictly outperforms unpinned page_cache at identical slot count
+    s_pin = simulate_step(fp_q4, HW_8GB_32RAM, expert_tier="pinned_ram", slots=2000, host_cache_gb=0.0, dense_offload=False,
+                          use_f16=True, act_device="cpu", act_quant="int4", recompute_mids=True, opt_cpu=False,
+                          tokens_per_step=8192, tokens_per_micro=2048)
+    s_pgc = simulate_step(fp_q4, HW_8GB_32RAM, expert_tier="page_cache", slots=2000, host_cache_gb=0.0, dense_offload=False,
+                          use_f16=True, act_device="cpu", act_quant="int4", recompute_mids=True, opt_cpu=False,
+                          tokens_per_step=8192, tokens_per_micro=2048)
+    assert s_pin.tok_s > s_pgc.tok_s * 1.2
+
+    # 4. recompute_mids=True measurably increases backward time vs recompute_mids=False
+    s_norec = simulate_step(fp_q4, hw_hi_bw, expert_tier="gpu", slots=40 * 256, host_cache_gb=0.0, dense_offload=False,
+                            use_f16=True, act_device="cpu", act_quant="bf16", recompute_mids=False, opt_cpu=False,
+                            tokens_per_step=8192, tokens_per_micro=4096, ple_ram_resident=True)
+    s_rec = simulate_step(fp_q4, hw_hi_bw, expert_tier="gpu", slots=40 * 256, host_cache_gb=0.0, dense_offload=False,
+                          use_f16=True, act_device="cpu", act_quant="bf16", recompute_mids=True, opt_cpu=False,
+                          tokens_per_step=8192, tokens_per_micro=4096, ple_ram_resident=True)
+    assert s_rec.t_bwd > s_norec.t_bwd * 1.10
+    assert s_rec.t_fwd < s_norec.t_fwd  # halving saved acts reduces forward D2H
+
+    # 5. LRU cache simulation captures 397B turbo subset-eviction misses (non-zero disk reads even when bwd < cache)
+    s_turbo = simulate_step(fp_397, HW_8GB_32RAM, expert_tier="nvme", slots=800, host_cache_gb=19.0, dense_offload=True,
+                            use_f16=True, act_device="cpu", act_quant="int4", recompute_mids=True, opt_cpu=False,
+                            tokens_per_step=16384, tokens_per_micro=2048, prefix_cache_layer=30,
+                            fwd_topm=256, bwd_topk_mass=96, sel_bp=0.5)
+    assert s_turbo.disk_gb > 15.0  # forward evicts earlier layers, so backward subset still reads from disk!
+
+
+def test_colab_t4_turing_plan():
+    from ruskin.planner import _lookup_gpu_fallback
+
+    t4_f32, t4_f16, t4_dram, t4_pcie, t4_use_f16 = _lookup_gpu_fallback("Tesla T4", 7, 5, 40, 14.6)
+    assert t4_use_f16 is False  # 70W T4 runs FP16-fp32acc (~36 TF) at the same rate as FP16-acc
+    assert t4_f32 >= 30.0 and t4_dram >= 220.0 and t4_pcie <= 14.0
+
+    hw_t4_hi = HardwareProfile("Tesla T4", 14.6, 14.4, 51.0, 46.0, 7, 5, False, t4_f32, t4_dram, t4_pcie, 1.6, tflops_f16=t4_f16)
+    p_q4 = auto_plan(_qwen4_35b_fp(), hw_t4_hi, preset="exact")
+    # Turing (sm_75) keeps BF16 activations for exponent range and always enables rowscale16 FP16-TC GEMMs
+    assert p_q4.use_f16 is True
+    assert p_q4.act_quant != "fp8"
+    assert p_q4.expert_tier in ("pinned_ram", "page_cache")
+    assert p_q4.est_vram_gb <= hw_t4_hi.vram_total_gb
+
+    p_ink = auto_plan(_inkling2_mini_fp(), hw_t4_hi, preset="exact")
+    assert p_ink.use_f16 is True
+    assert p_ink.act_quant != "fp8"
+    assert p_ink.est_vram_gb <= hw_t4_hi.vram_total_gb
+
+    hw_t4_std = HardwareProfile("Tesla T4", 14.6, 14.4, 12.7, 10.8, 7, 5, False, t4_f32, t4_dram, t4_pcie, 1.6, tflops_f16=t4_f16, cpu_count=2)
+    p_q4_std = auto_plan(_qwen4_35b_fp(), hw_t4_std, preset="turbo")
+    assert p_q4_std.expert_tier == "gpu"
+    assert p_q4_std.est_vram_gb <= hw_t4_std.vram_total_gb
+
+    # Verify Turing FP32 GDN fallback and 2-vCPU streaming penalties lower predicted tok/s vs 8-vCPU sm_89 at equal raw specs
+    hw_t4_8cpu = HardwareProfile("Tesla T4", 14.6, 14.4, 12.7, 10.8, 7, 5, False, t4_f32, t4_dram, t4_pcie, 2.5, tflops_f16=t4_f16, cpu_count=8)
+    hw_t4_2cpu = HardwareProfile("Tesla T4", 14.6, 14.4, 12.7, 10.8, 7, 5, False, t4_f32, t4_dram, t4_pcie, 2.5, tflops_f16=t4_f16, cpu_count=2)
+    hw_ada_8cpu = HardwareProfile("Ada-ref", 14.6, 14.4, 12.7, 10.8, 8, 9, False, t4_f32, t4_dram, t4_pcie, 2.5, tflops_f16=t4_f16, cpu_count=8)
+    p_turing_turbo = auto_plan(_qwen4_35b_fp(), hw_t4_8cpu, preset="turbo")
+    p_ada_turbo = auto_plan(_qwen4_35b_fp(), hw_ada_8cpu, preset="turbo")
+    assert p_turing_turbo.est_tok_s < p_ada_turbo.est_tok_s * 0.65
+    p_2cpu_nvme = auto_plan(_qwen4_35b_fp(), hw_t4_2cpu, preset="exact", tokens_per_step=8192)
+    p_8cpu_nvme = auto_plan(_qwen4_35b_fp(), hw_t4_8cpu, preset="exact", tokens_per_step=8192)
+    assert p_2cpu_nvme.est_tok_s < p_8cpu_nvme.est_tok_s * 0.85
+
+
+def test_max_ram_gb_flag_and_env_cap(monkeypatch):
+    fp_q4 = _qwen4_35b_fp()
+    fp_397 = _qwen35_397b_fp()
+
+    # Without cap on 64 GB RAM, Qwen4 pins experts and keeps PLE in RAM
+    p_uncapped = auto_plan(fp_q4, HW_16GB_64RAM, preset="exact")
+    assert p_uncapped.expert_tier == "pinned_ram"
+    assert p_uncapped.ple_ram_resident is True
+
+    # Explicit max_ram_gb=10 forces NVMe tier with bounded host_cache_gb and disk PLE
+    p_tight = auto_plan(fp_q4, HW_16GB_64RAM, preset="exact", max_ram_gb=10.0)
+    assert p_tight.expert_tier == "nvme"
+    assert p_tight.pin_gguf is False
+    assert p_tight.ple_ram_resident is False
+    assert p_tight.est_ram_gb <= 10.0
+
+    # Very tight cap scales host_cache_gb below the old 2.0 GB floor
+    p_tiny = auto_plan(fp_397, HW_8GB_32RAM, preset="exact", max_ram_gb=9.0)
+    assert p_tiny.expert_tier == "nvme"
+    assert p_tiny.host_cache_gb < 2.0
+
+    # RUSKIN_MAX_RAM_GB env var applies when max_ram_gb is unset, and explicit kwarg overrides it
+    monkeypatch.setenv("RUSKIN_MAX_RAM_GB", "10")
+    p_env = auto_plan(fp_q4, HW_16GB_64RAM, preset="exact")
+    assert p_env.expert_tier == "nvme"
+    assert p_env.est_ram_gb <= 10.0
+
+    p_override = auto_plan(fp_q4, HW_16GB_64RAM, preset="exact", max_ram_gb=50.0)
+    assert p_override.expert_tier == "pinned_ram"
+
+    # Blank env var (e.g. unset Compose variable) is safely ignored
+    monkeypatch.setenv("RUSKIN_MAX_RAM_GB", "")
+    p_blank = auto_plan(fp_q4, HW_16GB_64RAM, preset="exact")
+    assert p_blank.expert_tier == "pinned_ram"
+

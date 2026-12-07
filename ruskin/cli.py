@@ -10,6 +10,9 @@ import tempfile
 import time
 from pathlib import Path
 
+# Must be set before importing torch so CUDA caching allocator enables expandable segments.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import torch
 
 from .doctor import check_cuda_support, parse_device, run_doctor
@@ -134,6 +137,8 @@ def _cmd_sample(args) -> None:
         compare=args.compare,
         device=args.device,
         thinking=args.thinking,
+        max_ram_gb=args.max_ram_gb,
+        max_vram_gb=args.max_vram_gb,
     )
 
 
@@ -176,37 +181,124 @@ def _exec_serve(rest: list[str]) -> None:
     os.execvp(exe, cmd)
 
 
-def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 256) -> float:
-    """Measure sequential disk read throughput (trying O_DIRECT when available) using a temporary file."""
+def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 256) -> tuple[float, bool, str]:
+    """Measure offset-sorted ``O_DIRECT`` disk read throughput on non-zero random data (matching ``HostTier``).
+
+    Returns ``(gbs, odirect_ok, backend_label)``.
+    """
+    import ctypes
+    import mmap
+    import numpy as np
+
+    size_mb = max(32, int(size_mb))
     nbytes = size_mb * 1024 * 1024
-    chunk = 4 * 1024 * 1024
+    w_chunk = 4 * 1024 * 1024
     fd_w, tmp_path = tempfile.mkstemp(prefix=".ruskin_bench_", dir=str(target_dir))
     try:
-        zero_buf = bytes(chunk)
-        for _ in range(nbytes // chunk):
-            os.write(fd_w, zero_buf)
+        # Non-zero pseudo-random bytes defeat sparse/zero-compressed virtual disks (WSL2 VHDX, cloud SSDs)
+        rng = np.random.default_rng(42)
+        rand_chunk = rng.integers(0, 256, size=w_chunk, dtype=np.uint8).tobytes()
+        for _ in range(nbytes // w_chunk):
+            os.write(fd_w, rand_chunk)
         os.fsync(fd_w)
         os.close(fd_w)
         fd_w = -1
 
-        flags = os.O_RDONLY | getattr(os, "O_DIRECT", 0)
-        try:
-            fd_r = os.open(tmp_path, flags)
-        except OSError:
+        odirect_ok = False
+        o_direct = getattr(os, "O_DIRECT", 0)
+        if o_direct:
+            try:
+                fd_r = os.open(tmp_path, os.O_RDONLY | o_direct)
+                odirect_ok = True
+            except OSError:
+                fd_r = os.open(tmp_path, os.O_RDONLY)
+        else:
             fd_r = os.open(tmp_path, os.O_RDONLY)
+
         try:
-            import mmap
-            buf = mmap.mmap(-1, chunk)
+            if not odirect_ok and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                try:
+                    os.posix_fadvise(fd_r, 0, nbytes, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
+
+            # Match HostTier's ~128 KiB offset-sorted batch read pattern
+            blk = 128 * 1024
+            max_blk = max(1, nbytes // blk)
+            n_ops = min(192, max_blk)
+
+            # Try native HostTier io_uring / 8-thread pread batch engine first
+            try:
+                from .runtime.host_tier import _io_lib
+                lib = _io_lib()
+                use_uring = bool(lib.ruskin_io_fd_prefer_uring(fd_r))
+                err = ctypes.c_int(0)
+                ring = lib.ruskin_io_create(128, ctypes.byref(err)) if use_uring else None
+                pp = None if ring else lib.ruskin_pread_create(8, ctypes.byref(err))
+                if ring or pp:
+                    try:
+                        buf = mmap.mmap(-1, n_ops * blk)
+                        base_ptr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+                        fds = np.full(n_ops, fd_r, dtype=np.int32)
+                        lens = np.full(n_ops, blk, dtype=np.uint32)
+                        min_lens = np.full(n_ops, blk, dtype=np.uint32)
+                        addrs = np.arange(n_ops, dtype=np.uint64) * blk + base_ptr
+                        bytes_out = ctypes.c_uint64(0)
+                        n_rounds = max(4, min(16, (nbytes // (n_ops * blk)) * 2))
+                        t0 = time.perf_counter()
+                        tot = 0
+                        for _ in range(n_rounds):
+                            offs = np.sort(rng.integers(0, max_blk, size=n_ops, dtype=np.uint64)) * blk
+                            if ring:
+                                rc = lib.ruskin_io_run_batch(
+                                    ring,
+                                    fds.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                                    offs.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+                                    addrs.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+                                    lens.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                                    min_lens.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                                    n_ops, 64, ctypes.byref(bytes_out),
+                                )
+                            else:
+                                rc = lib.ruskin_pread_run_batch(
+                                    pp,
+                                    fds.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                                    offs.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+                                    addrs.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+                                    lens.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                                    min_lens.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                                    n_ops, ctypes.byref(bytes_out),
+                                )
+                            if rc != 0:
+                                raise OSError(rc, "native batch read failed")
+                            tot += int(bytes_out.value)
+                        dt = max(1e-6, time.perf_counter() - t0)
+                        buf.close()
+                        backend = "io_uring" if ring else "pread8"
+                        if not odirect_ok:
+                            backend += "+buffered"
+                        return (tot / dt) / 1e9, odirect_ok, backend
+                    finally:
+                        if ring:
+                            lib.ruskin_io_destroy(ring)
+                        if pp:
+                            lib.ruskin_pread_destroy(pp)
+            except Exception:
+                pass
+
+            # Portable fallback: aligned preadv
+            buf = mmap.mmap(-1, blk)
             t0 = time.perf_counter()
             read_total = 0
             while read_total < nbytes:
-                n = os.preadv(fd_r, [buf], read_total) if hasattr(os, "preadv") else len(os.pread(fd_r, chunk, read_total))
+                n = os.preadv(fd_r, [buf], read_total) if hasattr(os, "preadv") else len(os.pread(fd_r, blk, read_total))
                 if n <= 0:
                     break
                 read_total += n
             dt = max(1e-6, time.perf_counter() - t0)
             buf.close()
-            return (read_total / dt) / 1e9
+            backend = "preadv" + ("" if odirect_ok else "+buffered")
+            return (read_total / dt) / 1e9, odirect_ok, backend
         finally:
             os.close(fd_r)
     finally:
@@ -219,43 +311,84 @@ def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 256) -> float:
 
 
 def _cmd_bench(args) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    import numpy as np
+
     dev_idx = parse_device(args.device)
+    if torch.cuda.is_available():
+        check_cuda_support(dev_idx)
     hw = detect_hardware(dev_idx)
     print(f"GPU: {hw.gpu_name} ({hw.vram_free_gb:.1f}/{hw.vram_total_gb:.1f} GiB VRAM, cc {hw.cc_major}.{hw.cc_minor})")
     print(f"RAM: {hw.ram_available_gb:.1f}/{hw.ram_total_gb:.1f} GiB available")
     disk_dir = Path(args.disk_dir).expanduser().resolve() if args.disk_dir else Path.cwd()
-    disk_gbs = _bench_disk_read_gbs(disk_dir, size_mb=args.disk_mb)
-    print(f"Disk read  : {disk_gbs:.2f} GB/s ({disk_dir})")
+    disk_gbs, odirect_ok, disk_backend = _bench_disk_read_gbs(disk_dir, size_mb=args.disk_mb)
+    od_note = "" if odirect_ok else " [WARN: O_DIRECT unsupported here; buffered read may reflect RAM cache]"
+    print(f"Disk read  : {disk_gbs:.2f} GB/s ({disk_backend}, {disk_dir}){od_note}")
     if not torch.cuda.is_available():
         return
-    check_cuda_support(dev_idx)
     torch.cuda.set_device(dev_idx)
     dev = torch.device("cuda", dev_idx)
-    # Pinned H2D bandwidth
-    buf_h = torch.empty(256 * 1024 * 1024, dtype=torch.uint8, pin_memory=True)
+
+    # 1. VRAM copy bandwidth (critical for bandwidth-bound GPUs like L4 / RTX 4060)
+    v_nbytes = 128 * 1024 * 1024
+    va = torch.empty(v_nbytes // 4, dtype=torch.float32, device=dev)
+    vb = torch.empty_like(va)
+    for _ in range(5):
+        vb.copy_(va)
+    torch.cuda.synchronize(dev)
+    t0 = time.perf_counter()
+    for _ in range(30):
+        vb.copy_(va)
+    torch.cuda.synchronize(dev)
+    dram_gbs = (30 * 2 * v_nbytes) / max(1e-6, time.perf_counter() - t0) / 1e9
+    del va, vb
+
+    # 2. Pinned H2D bandwidth
+    buf_h = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, pin_memory=True)
     buf_d = torch.empty_like(buf_h, device=dev)
     for _ in range(3):
         buf_d.copy_(buf_h, non_blocking=True)
     torch.cuda.synchronize(dev)
     t0 = time.perf_counter()
-    for _ in range(10):
+    for _ in range(12):
         buf_d.copy_(buf_h, non_blocking=True)
     torch.cuda.synchronize(dev)
-    h2d_gbs = (10 * buf_h.numel()) / (time.perf_counter() - t0) / 1e9
-    # BF16 vs FP16-acc GEMM TFLOPS
-    a = torch.randn(2048, 2048, dtype=torch.bfloat16, device=dev)
-    b = torch.randn(2048, 2048, dtype=torch.bfloat16, device=dev)
-    for _ in range(5):
-        _ = a @ b
-    torch.cuda.synchronize(dev)
-    t0 = time.perf_counter()
-    for _ in range(40):
-        _ = a @ b
-    torch.cuda.synchronize(dev)
-    bf16_tf = (40 * 2 * 2048**3) / (time.perf_counter() - t0) / 1e12
+    h2d_gbs = (12 * buf_h.numel()) / max(1e-6, time.perf_counter() - t0) / 1e9
+    del buf_h, buf_d
+
+    # 3. Unpinned page_cache staging throughput (4-thread CPU -> pinned ring memcpy, matching StreamingExperts)
+    n_exp_b, exp_sz = 128, 512 * 1024
+    src_np = np.random.default_rng(7).integers(0, 256, size=(n_exp_b, exp_sz), dtype=np.uint8)
+    ring_t = torch.empty(8 * exp_sz, dtype=torch.uint8, pin_memory=True)
+    ring_np = ring_t.numpy().reshape(8, exp_sz)
+    with ThreadPoolExecutor(4) as tp:
+        for _warm in range(2):
+            t0 = time.perf_counter()
+            for b0 in range(0, n_exp_b, 8):
+                def _cp(i, b0=b0):
+                    ring_np[i] = src_np[b0 + i]
+                list(tp.map(_cp, range(8)))
+            dt_cp = max(1e-6, time.perf_counter() - t0)
+    page_copy_gbs = min(h2d_gbs, (src_np.nbytes / dt_cp) / 1e9)
+    del src_np, ring_t
+
+    # 4. FP32-acc (BF16 on sm_80+, FP16 on Turing sm_75) vs FP16-acc GEMM TFLOPS
+    has_bf16 = (hw.cc_major, hw.cc_minor) >= (8, 0)
+    base_dt = torch.bfloat16 if has_bf16 else torch.float16
     prev = getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
+    torch.backends.cuda.matmul.allow_fp16_accumulation = False
+    a = torch.randn(2048, 2048, dtype=base_dt, device=dev)
+    b = torch.randn(2048, 2048, dtype=base_dt, device=dev)
+    for _ in range(5):
+        _ = a @ b
+    torch.cuda.synchronize(dev)
+    t0 = time.perf_counter()
+    for _ in range(40):
+        _ = a @ b
+    torch.cuda.synchronize(dev)
+    bf16_tf = (40 * 2 * 2048**3) / max(1e-6, time.perf_counter() - t0) / 1e12
     torch.backends.cuda.matmul.allow_fp16_accumulation = True
-    a16, b16 = a.half(), b.half()
+    a16, b16 = (a.half(), b.half()) if has_bf16 else (a, b)
     for _ in range(5):
         _ = a16 @ b16
     torch.cuda.synchronize(dev)
@@ -263,19 +396,42 @@ def _cmd_bench(args) -> None:
     for _ in range(40):
         _ = a16 @ b16
     torch.cuda.synchronize(dev)
-    f16_tf = (40 * 2 * 2048**3) / (time.perf_counter() - t0) / 1e12
+    f16_tf = (40 * 2 * 2048**3) / max(1e-6, time.perf_counter() - t0) / 1e12
     torch.backends.cuda.matmul.allow_fp16_accumulation = prev
+    del a, b, a16, b16
+
+    # 5. Per-kernel Python + CUDA launch floor (captures host CPU speed in MoE dispatch loops)
+    la = torch.randn(16, 64, dtype=base_dt, device=dev)
+    lb = torch.randn(64, 64, dtype=base_dt, device=dev)
+    lo = torch.empty(16, 64, dtype=base_dt, device=dev)
+    for _ in range(50):
+        torch.mm(la, lb, out=lo)
+    torch.cuda.synchronize(dev)
+    t0 = time.perf_counter()
+    for _ in range(800):
+        torch.mm(la, lb, out=lo)
+    torch.cuda.synchronize(dev)
+    launch_us = ((time.perf_counter() - t0) * 1e6) / 800.0
+    del la, lb, lo
+
     ratio = f16_tf / max(1e-6, bf16_tf)
     use_f16 = ratio >= 1.25
-    print(f"Pinned H2D : {h2d_gbs:.2f} GB/s")
-    print(f"BF16 GEMM  : {bf16_tf:.1f} TFLOPS")
+    print(f"VRAM copy  : {dram_gbs:.1f} GB/s")
+    print(f"Pinned H2D : {h2d_gbs:.2f} GB/s | Page-cache copy: {page_copy_gbs:.2f} GB/s")
+    print(f"{'BF16 GEMM  ' if has_bf16 else 'FP16-fp32  '}: {bf16_tf:.1f} TFLOPS")
     print(f"FP16-acc   : {f16_tf:.1f} TFLOPS ({ratio:.2f}x -> auto_f16={use_f16})")
+    print(f"Launch overhead: {launch_us:.1f} us/kernel")
     save_bench_cache(hw.gpu_name, {
+        "bench_version": 2,
+        "dram_gbs": round(dram_gbs, 1),
         "pcie_gbs": round(h2d_gbs, 2),
+        "page_copy_gbs": round(page_copy_gbs, 2),
         "disk_gbs": round(disk_gbs, 2),
+        "disk_odirect_ok": odirect_ok,
         "tflops_bf16": round(bf16_tf, 1),
         "tflops_f16": round(f16_tf, 1),
         "f16_ratio": round(ratio, 3),
+        "launch_us": round(launch_us, 1),
     })
     print(f"Saved benchmark profile to {bench_cache_path()} (used automatically by `ruskin plan` / `ruskin train`)")
 
@@ -294,8 +450,10 @@ def main(argv: list[str] | None = None) -> None:
     p_plan.add_argument("model", help="Path to GGUF (shard 1) or hf:<repo>:<quant>")
     p_plan.add_argument("--preset", default="all", choices=["all", "exact", "fast", "turbo"])
     p_plan.add_argument("--device", default="cuda", help="CUDA device (e.g. cuda:0, cuda:1)")
-    p_plan.add_argument("--max-ram-gb", type=float, default=0.0)
-    p_plan.add_argument("--max-vram-gb", type=float, default=0.0)
+    p_plan.add_argument("--max-ram-gb", type=float, default=0.0,
+                        help="Cap planner system RAM budget in GiB (0 = auto; env: RUSKIN_MAX_RAM_GB)")
+    p_plan.add_argument("--max-vram-gb", type=float, default=0.0,
+                        help="Cap planner GPU VRAM budget in GiB (0 = auto; env: RUSKIN_MAX_VRAM_GB)")
     p_plan.add_argument("--tokens-per-step", type=int, default=0)
     p_plan.add_argument("--layers", type=int, default=0)
     p_plan.add_argument("--rank", type=int, default=16)
@@ -331,8 +489,10 @@ def main(argv: list[str] | None = None) -> None:
     p_tr.add_argument("--token-mean", action="store_true", help="Token-mean loss instead of example-mean loss")
     p_tr.add_argument("--micro-cost", type=int, default=256)
     # Hardware overrides
-    p_tr.add_argument("--max-ram-gb", type=float, default=0.0)
-    p_tr.add_argument("--max-vram-gb", type=float, default=0.0)
+    p_tr.add_argument("--max-ram-gb", type=float, default=0.0,
+                      help="Cap planner system RAM budget in GiB (0 = auto; env: RUSKIN_MAX_RAM_GB)")
+    p_tr.add_argument("--max-vram-gb", type=float, default=0.0,
+                      help="Cap planner GPU VRAM budget in GiB (0 = auto; env: RUSKIN_MAX_VRAM_GB)")
     p_tr.add_argument("--slots", type=int, default=0)
     p_tr.add_argument("--reserve-gb", type=float, default=0.0)
     p_tr.add_argument("--dense-offload", action=argparse.BooleanOptionalAction, default=None)
@@ -392,6 +552,10 @@ def main(argv: list[str] | None = None) -> None:
     p_sm.add_argument("--compare", action="store_true", help="Print base model and adapted model completions side-by-side")
     p_sm.add_argument("--device", default="cuda", help="CUDA device (e.g. cuda:0, cuda:1)")
     p_sm.add_argument("--thinking", action="store_true")
+    p_sm.add_argument("--max-ram-gb", type=float, default=0.0,
+                      help="Cap planner system RAM budget in GiB (0 = auto; env: RUSKIN_MAX_RAM_GB)")
+    p_sm.add_argument("--max-vram-gb", type=float, default=0.0,
+                      help="Cap planner GPU VRAM budget in GiB (0 = auto; env: RUSKIN_MAX_VRAM_GB)")
     p_sm.set_defaults(func=_cmd_sample)
 
     # bench
