@@ -13,7 +13,7 @@
   - **Inkling 2 Mini (`inkling2_loop`)** — full 3-pass looped architecture training (block attention residuals, sliding + global attention with relative bias & sinks, SiTU softcap, NVFP4 / Q4_K_XL merged `ffn_gate_up_exps` + per-expert `.scale`).
 - **Flagship extreme-scale support**:
   - **Qwen3.5-397B-A17B (`qwen35moe`)** — stream 138 GB of routed experts straight from NVMe on an **8 GB VRAM** laptop, plus Qwen3.5/3.6 (35B / 122B), Qwen3-Next (80B), and Qwen3-MoE (30B).
-- **Zero-dependency standalone Triton dequantization**: Bit-exact (`max_abs_err == 0.0` vs `gguf.quants`) GPU dequantization for all 14 GGML quant formats (`Q8_0`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ4_NL`, `IQ3_S`, `IQ2_S`, `IQ4_XS`, `MXFP4`, `NVFP4`).
+- **Zero-dependency standalone Triton dequantization**: Bit-exact (`max_abs_err == 0.0` vs `gguf.quants`) GPU dequantization for all 19 GGML quant formats (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ4_NL`, `IQ3_S`, `IQ2_S`, `IQ4_XS`, `MXFP4`, `NVFP4`).
 - **Hardware-aware auto-planner (`ruskin plan` + `ruskin bench`)**: Measures your actual GPU TFLOPS (BF16 vs FP16-acc), PCIe H2D bandwidth, and disk read speed, respects Linux cgroup container memory limits, and picks safe, high-throughput tiers automatically.
 - **Three quality/speed presets**:
   - `--preset exact` — mathematically lossless full-depth training.
@@ -54,14 +54,26 @@ ruskin train \
 ```
 *(NVMe streaming reads ~130–200 GB per step; note that SSD **reads** do not consume flash write endurance / TBW, though sustained reads will warm the drive — `ruskin` prints live NVMe temperature and read GB per step.)*
 
+### Verified Performance (Google Colab Free-Tier Tesla T4 — 14.6 GiB VRAM, 12.7 GiB RAM, 2 vCPUs, 2.8 GB/s Cloud SSD)
+
+| Model (GGUF) | Expert Tier | `exact` | `fast` (full-depth) | `turbo` (suffix) | Peak VRAM / RAM | Status |
+|---|---|---:|---:|---:|---:|---|
+| **Qwen4-35B-A3B** (`UD-IQ4_XS`, 29.8 GiB incl. PLE) | Cloud SSD `O_DIRECT` (`exact`/`fast`) · 100% GPU (`turbo`) | **91 tok/s** (8k/step) | **182 tok/s** (8k/step, `187` peak) | **676 tok/s** (**`700`** peak) | 11.8–14.0 GiB / 5.2–6.6 GB | **Measured** |
+| **Inkling 2 Mini** (`UD-IQ4_XS`, 14.7 GiB, 48 looped passes) | Cloud SSD `O_DIRECT` + 2 GB HostTier | **111 tok/s** | **134 tok/s** | *(disabled for looped arch)* | 13.3–13.5 GiB / 7.5–7.7 GB | **Measured** |
+| **Qwen3.5-397B-A17B** (`UD-IQ2_XXS`, 107.0 GiB, 60L) | Cloud SSD `O_DIRECT` streaming | **20.8 tok/s** *(step 1 cold)* | **28.4 tok/s** *(step 1 cold)* | *~95–135 tok/s est.* | 13.4 GiB / 5.7 GB | **Measured (PoC)** |
+
+> **Why T4 is slower than Ampere/Ada (and upcoming L4 / Blackwell benchmarks):**
+> Free-tier Colab T4 runs on a 70W Turing (`sm_75`) GPU with only **~33–38 TFLOPS** FP16 Tensor Cores, no native BF16/FP8 Tensor Cores, and **64 KiB shared memory/SM** — below the 73.7 KiB required by `flash-linear-attention` (`fla`), forcing `ruskin` onto a pure-PyTorch FP32 GatedDeltaNet fallback (`_gdn_chunk_torch`) across 30/40 layers of Qwen4-35B and 45/60 layers of Qwen3.5-397B. On top of that, standard Colab T4 provides only **2 vCPUs and 12.7 GiB RAM**, preventing RAM-pinned experts and causing CPU thread contention during streaming (by contrast, `Qwen4-35B turbo` jumps to **676–700 tok/s** because its upper 20 layers fit 100% resident in T4 VRAM with zero host streaming). We intend to benchmark **Colab L4 (Ada Lovelace `sm_89`: 24 GiB VRAM, 53+ GiB RAM, 12 vCPUs, 99 KiB smem, native BF16/FP8 + fused `fla`)** and **Blackwell** instances as soon as cloud capacity is available, where throughput is expected to be **4×–8×+** higher across all models.
+
 ### Hardware Scaling Matrix (Automatic)
 
-| Hardware Class | Qwen4-35B (`UD-IQ4_XS`) | Inkling 2 Mini (`Q4_K_XL`) | Qwen3.5-397B (`UD-IQ3_S`) | Status |
+| Hardware Class | Qwen4-35B (`UD-IQ4_XS`) | Inkling 2 Mini (`UD-IQ4_XS` / `Q4_K_XL`) | Qwen3.5-397B (`UD-IQ2_XXS` / `UD-IQ3_S`) | Status |
 |---|---|---|---|---|
 | **8 GB VRAM + 32 GB RAM** (RTX 4060 Laptop) | Page-cache experts + disk PLE + `int4` acts | Page-cache experts + `int4`/`fp8` acts | NVMe `io_uring` `O_DIRECT` + `dense_offload` | **Measured** |
+| **15 GB VRAM + 13 GB RAM** (Colab Free T4, `sm_75`) | Cloud SSD `O_DIRECT` (`turbo`: 100% GPU pool) | Cloud SSD `O_DIRECT` + 2 GB HostTier | Cloud SSD `O_DIRECT` streaming (BF16+FP16-TC) | **Measured** |
 | **16 GB VRAM + 64 GB RAM** | Pinned-RAM experts + RAM-resident PLE | Pinned-RAM experts (zero-copy H2D) | NVMe + large GPU/host cache | *Planned / extrapolated* |
-| **24–32 GB VRAM + 64+ GB RAM** | **100% GPU-resident experts** + RAM PLE | **100% GPU-resident experts** | NVMe / large pinned host pool | *Planned / extrapolated* |
-| **80 GB H100/A100 + 256 GB RAM** | 100% GPU-resident, native BF16 | 100% GPU-resident, native BF16 | Pinned-RAM full 138 GB GGUF, native BF16 | *Planned / extrapolated* |
+| **24–32 GB VRAM + 53–64+ GB RAM** (L4 / RTX 4090) | **100% GPU-resident** (`turbo`) / pinned RAM (`exact`/`fast`) | **100% GPU-resident experts** | NVMe / large pinned host pool | *Planned (L4 queued)* |
+| **80–96+ GB H100/A100/Blackwell + 256 GB RAM** | 100% GPU-resident, native BF16 | 100% GPU-resident, native BF16 | Pinned-RAM full GGUF, native BF16 | *Planned (Blackwell queued)* |
 
 ---
 
@@ -69,7 +81,7 @@ ruskin train \
 
 ### 1. Install
 
-Requires **Linux** (or **WSL2**), **Python 3.11+**, **NVIDIA GPU (Ampere / Ada / Hopper / Blackwell, compute capability ≥ 8.0, 8 GB+ VRAM)**, PyTorch 2.14+, Triton 3.8+, Transformers 5.18+. (`gcc` + Linux kernel headers are recommended for native `io_uring` / `pread` helpers, with automatic Python fallbacks if absent.)
+Requires **Linux** (or **WSL2**), **Python 3.11+**, **NVIDIA GPU (Turing / Ampere / Ada / Hopper / Blackwell, compute capability ≥ 7.5, 8 GB+ VRAM)**, PyTorch 2.14+, Triton 3.8+, Transformers 5.18+. (`gcc` + Linux kernel headers are recommended for native `io_uring` / `pread` helpers, with automatic Python fallbacks if absent.)
 
 ```bash
 pip install ruskin
@@ -216,7 +228,7 @@ Key `ruskin train` flags:
 
 - **Windows native** (use Linux or WSL2; see WSL2 notes below)
 - **macOS / Apple Silicon** and **AMD ROCm** (CUDA + Triton required)
-- **GPUs older than Ampere (`sm < 80`)**, including Colab's free Tesla T4 (`sm_75`) and RTX 20xx Turing cards
+- **GPUs older than Turing (`sm < 75`)** (e.g., Pascal GTX 10xx / Volta V100) — Turing `sm_75` (Colab T4 / RTX 20xx) is supported via BF16 activations + `rowscale16` FP16-FP32acc Tensor Cores, though slower than Ampere+ due to 64 KiB shared memory and lack of native BF16/FP8 Tensor Cores
 - **Dense (non-MoE) models** and **full fine-tuning** (LoRA on MoE GGUF architectures only)
 
 ---
