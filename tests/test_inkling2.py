@@ -33,6 +33,11 @@ from ruskin.export import export_gguf_lora
 from ruskin.gguf_file import GGUFModel
 from ruskin.runtime.streaming import StreamingExperts
 
+pytestmark = [
+    pytest.mark.gpu,
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
+]
+
 pytestmark = pytest.mark.gpu
 
 

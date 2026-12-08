@@ -5,12 +5,20 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   cpu-tests:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -23,22 +31,32 @@ jobs:
             torch --index-url https://download.pytorch.org/whl/cpu
           uv pip install --python .venv/bin/python \
             numpy psutil gguf safetensors tokenizers pyarrow huggingface-hub pytest
-      - name: Build and verify wheel
+      - name: Syntax check package and tests
+        run: .venv/bin/python -m compileall -q ruskin tests
+      - name: Build and verify wheel & sdist
         run: |
-          uv build --wheel
+          uv build
           .venv/bin/python -c "
-          import glob, zipfile
+          import glob, tarfile, zipfile
           wheels = glob.glob('dist/ruskin-*.whl')
           assert len(wheels) == 1, f'Expected 1 wheel, got {wheels}'
           with zipfile.ZipFile(wheels[0]) as zf:
-              names = set(zf.namelist())
+              wnames = set(zf.namelist())
           for required in ('ruskin/csrc/_io.c', 'ruskin/csrc/_copy.c'):
-              assert required in names, f'Missing {required} in {wheels[0]}'
+              assert required in wnames, f'Missing {required} in {wheels[0]}'
+          sdists = glob.glob('dist/ruskin-*.tar.gz')
+          assert len(sdists) == 1, f'Expected 1 sdist, got {sdists}'
+          with tarfile.open(sdists[0], 'r:gz') as tf:
+              snames = set(tf.getnames())
+          for required in ('ruskin/csrc/_io.c', 'ruskin/csrc/_copy.c'):
+              assert any(n.endswith('/' + required) for n in snames), f'Missing {required} in {sdists[0]}'
           "
           uv pip install --python .venv/bin/python --no-deps dist/ruskin-*.whl
       - name: Smoke-test CLI entry point
         run: |
           .venv/bin/ruskin --version
           .venv/bin/ruskin --help
-      - name: Run CPU-only test suite
-        run: .venv/bin/pytest -q -m "not gpu"
+      - name: Run CPU-only test suite against installed wheel
+        run: |
+          .venv/bin/python -P -c "import ruskin, pathlib; p = pathlib.Path(ruskin.__file__).resolve(); assert '.venv' in p.parts, f'Expected installed wheel, got {p}'"
+          PYTHONSAFEPATH=1 .venv/bin/pytest -q -o pythonpath= --import-mode=importlib -m "not gpu"
