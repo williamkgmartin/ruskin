@@ -17,6 +17,7 @@ from . import __version__
 
 
 def _cmd_plan(args) -> None:
+    from ._ui import Style
     from .doctor import parse_device
     from .gguf_file import GGUFModel
     from .hf_hub import resolve_model_path
@@ -47,6 +48,10 @@ def _cmd_plan(args) -> None:
         if idx > 0:
             print()
         print(format_plan(fp, hw, plan))
+    st = Style()
+    chosen_preset = "exact" if args.preset == "all" else args.preset
+    print()
+    print(st.hint("Next:", f"ruskin train --model {args.model} --data <dataset.jsonl> --preset {chosen_preset} --out runs/my_run"))
 
 
 def _cmd_train(args) -> None:
@@ -149,7 +154,15 @@ def _cmd_doctor(args) -> None:
     from .doctor import parse_device, run_doctor
 
     dev_idx = parse_device(args.device)
-    print(run_doctor(model_path=args.model, device=dev_idx))
+    print(
+        run_doctor(
+            model_path=args.model,
+            device=dev_idx,
+            markdown=args.markdown,
+            as_json=args.json,
+            verbose=args.verbose,
+        )
+    )
 
 
 def _cmd_push(args) -> None:
@@ -159,14 +172,20 @@ def _cmd_push(args) -> None:
 
 
 def _exec_serve(rest: list[str]) -> None:
+    from ._ui import Style
+
     sibling = Path(sys.executable).parent / "ruskin-serve"
     exe = str(sibling) if sibling.is_file() else shutil.which("ruskin-serve")
     if not exe:
-        raise SystemExit(
-            "ruskin-serve (from `ruskin-infer`) was not found on PATH.\n"
-            "Install `ruskin-infer` (co-installs cleanly in the same venv): "
-            "https://github.com/williamkgmartin/ruskin-infer"
+        st = Style(stream=sys.stderr)
+        print(
+            st.error_line("ruskin-serve (from `ruskin-infer`) was not found on PATH.")
+            + "\n\nInstall `ruskin-infer` in this environment:\n"
+            + '  RUSKIN_NATIVE_ARCH=1 uv pip install --no-build-isolation "ruskin-infer[accel] @ git+https://github.com/williamkgmartin/ruskin-infer.git"\n'
+            + "\nSee https://github.com/williamkgmartin/ruskin-infer for CUDA 12 / manual install instructions.",
+            file=sys.stderr,
         )
+        raise SystemExit(1)
     forwarded: list[str] = []
     model_val = ""
     i = 0
@@ -188,8 +207,21 @@ def _exec_serve(rest: list[str]) -> None:
     os.execvp(exe, cmd)
 
 
+def _is_wsl() -> bool:
+    """Return True when running inside Windows Subsystem for Linux (WSL1/WSL2)."""
+    try:
+        ver = Path("/proc/version").read_text().lower()
+        if "microsoft" in ver or "wsl" in ver:
+            return True
+    except OSError:
+        pass
+    return Path("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
+
+
 def _is_virtual_fs(target_dir: Path) -> bool:
-    """Return True if target_dir resides on an overlay/FUSE/cloud virtualized filesystem."""
+    """Return True if target_dir resides on an overlay/FUSE/WSL/cloud virtualized filesystem."""
+    if _is_wsl():
+        return True
     try:
         resolved = str(target_dir.resolve())
         best_mount, best_fstype = "", ""
@@ -207,15 +239,51 @@ def _is_virtual_fs(target_dir: Path) -> bool:
     for dmi in ("/sys/class/dmi/id/product_name", "/sys/class/dmi/id/sys_vendor"):
         try:
             txt = Path(dmi).read_text().lower()
-            if any(k in txt for k in ("google compute engine", "amazon ec2", "microsoft corporation", "kvm", "qemu")):
+            if any(k in txt for k in ("google compute engine", "amazon ec2", "microsoft corporation", "kvm", "qemu", "vmware", "virtualbox", "xen")):
                 return True
         except OSError:
             pass
     return False
 
 
-def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 256, disk_file: Path | None = None) -> tuple[float, bool, str, str]:
-    """Measure offset-sorted ``O_DIRECT`` disk read throughput on non-zero random data (matching ``HostTier``).
+def _finalize_disk_gbs(
+    read_gbs: float,
+    write_gbs: float,
+    *,
+    is_temp_file: bool,
+    is_virtual_fs: bool,
+    is_wsl: bool,
+    odirect_ok: bool,
+    backend: str,
+) -> tuple[float, bool, str, str]:
+    """Adjust raw benchmark read throughput for read-after-write & hypervisor caching on temp files.
+
+    When reading an existing cold file (``--disk-file``), returns the raw measured throughput.
+    When reading a freshly written temp file, discounts warm SSD SLC/DRAM and host/hypervisor
+    caches so the planner gets a realistic sustained cold-read estimate.
+    """
+    if not is_temp_file:
+        return read_gbs, odirect_ok, backend, ""
+    # Cloud/VM hypervisors (e.g. GCP/Colab Persistent Disk) cache recently written temp blocks
+    # outside the guest page cache, bypassing guest O_DIRECT. Discount to sustained PD ceiling.
+    if is_virtual_fs and not is_wsl and write_gbs > 0 and read_gbs > 3.0 * write_gbs:
+        capped = min(read_gbs, max(write_gbs * 1.25, 0.40))
+        note = (
+            f" [WARN: read {read_gbs:.2f} GB/s >> write {write_gbs:.2f} GB/s on virtual FS; "
+            f"likely hypervisor cache — using {capped:.2f} GB/s; pass --disk-file <gguf> for exact cold read]"
+        )
+        return capped, odirect_ok, backend, note
+    # WSL2 VHDX writes sit warm in the Windows host file cache even with guest O_DIRECT;
+    # bare-metal NVMe temp writes sit warm in the SSD controller's DRAM/SLC write cache.
+    discount = 0.65 if is_wsl else 0.75
+    est = read_gbs * discount
+    why = "warm WSL2/host cache" if is_wsl else "warm write-cache"
+    note = f" [est. sustained cold from {read_gbs:.2f} GB/s {why} temp read; pass --disk-file <gguf> for exact cold read]"
+    return est, odirect_ok, backend, note
+
+
+def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 512, disk_file: Path | None = None) -> tuple[float, bool, str, str]:
+    """Measure offset-sorted ``O_DIRECT`` disk read throughput on unique incompressible data (matching ``HostTier``).
 
     Returns ``(gbs, odirect_ok, backend_label, warning_note)``.
     """
@@ -229,30 +297,62 @@ def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 256, disk_file: Path |
     tmp_path = None
     fd_w = -1
     write_gbs = 0.0
+    o_direct = getattr(os, "O_DIRECT", 0)
 
     if disk_file is not None and disk_file.is_file() and disk_file.stat().st_size >= 32 * 1024 * 1024:
         bench_path = str(disk_file)
         nbytes = disk_file.stat().st_size
     else:
+        try:
+            free_mb = shutil.disk_usage(target_dir).free // (1024 * 1024)
+            if free_mb > 0:
+                size_mb = max(32, min(size_mb, max(32, int(free_mb // 4))))
+        except OSError:
+            pass
+        # Align to 4 MiB chunks
+        size_mb = max(32, (size_mb // 4) * 4)
         nbytes = size_mb * 1024 * 1024
-        fd_w, tmp_path = tempfile.mkstemp(prefix=".ruskin_bench_", dir=str(target_dir))
+        tmp_path = str(target_dir / f".ruskin_bench_{os.getpid()}_{time.time_ns()}.tmp")
         bench_path = tmp_path
 
     try:
         if tmp_path is not None:
-            # Non-zero pseudo-random bytes defeat sparse/zero-compressed virtual disks (WSL2 VHDX, cloud SSDs)
-            rand_chunk = rng.integers(0, 256, size=w_chunk, dtype=np.uint8).tobytes()
-            tw0 = time.perf_counter()
-            for _ in range(nbytes // w_chunk):
-                os.write(fd_w, rand_chunk)
-            os.fsync(fd_w)
-            tw_dt = max(1e-6, time.perf_counter() - tw0)
-            write_gbs = (nbytes / tw_dt) / 1e9
+            # Open with O_DIRECT when supported so temp writes don't warm the guest page cache
+            w_direct = False
+            w_base = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+            if o_direct:
+                try:
+                    fd_w = os.open(tmp_path, w_base | o_direct, 0o600)
+                    w_direct = True
+                except OSError:
+                    fd_w = os.open(tmp_path, w_base, 0o600)
+            else:
+                fd_w = os.open(tmp_path, w_base, 0o600)
+            # Page-aligned incompressible buffer; mutate every 4 KiB page per chunk to defeat block dedup
+            buf_w = mmap.mmap(-1, w_chunk)
+            try:
+                arr_w = np.frombuffer(buf_w, dtype=np.uint8)
+                arr_w[:] = rng.integers(0, 256, size=w_chunk, dtype=np.uint8)
+                u64_w = np.frombuffer(buf_w, dtype=np.uint64)
+                tw0 = time.perf_counter()
+                for _ in range(nbytes // w_chunk):
+                    u64_w[::512] += 1
+                    os.write(fd_w, buf_w)
+                os.fsync(fd_w)
+                tw_dt = max(1e-6, time.perf_counter() - tw0)
+                write_gbs = (nbytes / tw_dt) / 1e9
+                if not w_direct and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                    try:
+                        os.posix_fadvise(fd_w, 0, nbytes, os.POSIX_FADV_DONTNEED)
+                    except OSError:
+                        pass
+                del arr_w, u64_w
+            finally:
+                buf_w.close()
             os.close(fd_w)
             fd_w = -1
 
         odirect_ok = False
-        o_direct = getattr(os, "O_DIRECT", 0)
         if o_direct:
             try:
                 fd_r = os.open(bench_path, os.O_RDONLY | o_direct)
@@ -262,18 +362,19 @@ def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 256, disk_file: Path |
         else:
             fd_r = os.open(bench_path, os.O_RDONLY)
 
+        is_wsl = _is_wsl()
+        is_virt = _is_virtual_fs(target_dir)
+
         def _finalize(read_gbs: float, backend: str) -> tuple[float, bool, str, str]:
-            note = ""
-            if tmp_path is not None and write_gbs > 0 and read_gbs > 3.5 * write_gbs and _is_virtual_fs(target_dir):
-                # Cloud/VM hypervisors (e.g. GCP/Colab Persistent Disk) cache recently written temp blocks
-                # outside the guest page cache, bypassing guest O_DIRECT. Discount to sustained PD ceiling.
-                capped = min(read_gbs, max(write_gbs * 1.25, 0.40))
-                note = (
-                    f" [WARN: read {read_gbs:.2f} GB/s >> write {write_gbs:.2f} GB/s on virtual FS; "
-                    f"likely hypervisor cache — using {capped:.2f} GB/s; pass --disk-file <gguf> for exact cold read]"
-                )
-                return capped, odirect_ok, backend, note
-            return read_gbs, odirect_ok, backend, note
+            return _finalize_disk_gbs(
+                read_gbs,
+                write_gbs,
+                is_temp_file=(tmp_path is not None),
+                is_virtual_fs=is_virt,
+                is_wsl=is_wsl,
+                odirect_ok=odirect_ok,
+                backend=backend,
+            )
 
         try:
             if not odirect_ok and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
@@ -282,10 +383,12 @@ def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 256, disk_file: Path |
                 except OSError:
                     pass
 
-            # Match HostTier's ~128 KiB offset-sorted batch read pattern
+            # Match HostTier's ~128 KiB offset-sorted batch read pattern, strictly WITHOUT replacement
+            # (single pass: no block is ever read twice within or across rounds).
             blk = 128 * 1024
             max_blk = max(1, nbytes // blk)
             n_ops = min(192, max_blk)
+            n_rounds = max(1, min(16, max_blk // n_ops))
 
             # Try native HostTier io_uring / 8-thread pread batch engine first
             try:
@@ -298,17 +401,23 @@ def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 256, disk_file: Path |
                 if ring or pp:
                     try:
                         buf = mmap.mmap(-1, n_ops * blk)
+                        # Pre-fault buffer pages so round 0 doesn't include page-fault jitter
+                        buf_u8 = np.frombuffer(buf, dtype=np.uint8)
+                        buf_u8.fill(0)
+                        del buf_u8
                         base_ptr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
                         fds = np.full(n_ops, fd_r, dtype=np.int32)
                         lens = np.full(n_ops, blk, dtype=np.uint32)
                         min_lens = np.full(n_ops, blk, dtype=np.uint32)
                         addrs = np.arange(n_ops, dtype=np.uint64) * blk + base_ptr
                         bytes_out = ctypes.c_uint64(0)
-                        n_rounds = max(4, min(16, (min(nbytes, 1024 * 1024 * 1024) // (n_ops * blk)) * 2))
-                        t0 = time.perf_counter()
+                        unique_blks = rng.choice(max_blk, size=n_rounds * n_ops, replace=False).astype(np.uint64)
+                        round_gbs: list[float] = []
                         tot = 0
-                        for _ in range(n_rounds):
-                            offs = np.sort(rng.integers(0, max_blk, size=n_ops, dtype=np.uint64)) * blk
+                        t_all = time.perf_counter()
+                        for r in range(n_rounds):
+                            offs = np.sort(unique_blks[r * n_ops:(r + 1) * n_ops]) * blk
+                            tr0 = time.perf_counter()
                             if ring:
                                 rc = lib.ruskin_io_run_batch(
                                     ring,
@@ -331,13 +440,19 @@ def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 256, disk_file: Path |
                                 )
                             if rc != 0:
                                 raise OSError(rc, "native batch read failed")
-                            tot += int(bytes_out.value)
-                        dt = max(1e-6, time.perf_counter() - t0)
+                            r_bytes = int(bytes_out.value)
+                            r_dt = max(1e-6, time.perf_counter() - tr0)
+                            round_gbs.append((r_bytes / r_dt) / 1e9)
+                            tot += r_bytes
+                        dt = max(1e-6, time.perf_counter() - t_all)
                         buf.close()
+                        mean_gbs = (tot / dt) / 1e9
+                        med_gbs = float(np.median(round_gbs)) if round_gbs else mean_gbs
+                        meas_gbs = min(mean_gbs, med_gbs)
                         backend = "io_uring" if ring else "pread8"
                         if not odirect_ok:
                             backend += "+buffered"
-                        return _finalize((tot / dt) / 1e9, backend)
+                        return _finalize(meas_gbs, backend)
                     finally:
                         if ring:
                             lib.ruskin_io_destroy(ring)
@@ -346,13 +461,15 @@ def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 256, disk_file: Path |
             except Exception:
                 pass
 
-            # Portable fallback: aligned preadv
+            # Portable fallback: aligned preadv on shuffled unique blocks
             buf = mmap.mmap(-1, blk)
+            n_fb = min(max_blk, max(1, (min(nbytes, size_mb * 1024 * 1024)) // blk))
+            fb_blks = rng.choice(max_blk, size=n_fb, replace=False).astype(np.uint64)
             t0 = time.perf_counter()
             read_total = 0
-            cap_bytes = min(nbytes, size_mb * 1024 * 1024)
-            while read_total < cap_bytes:
-                n = os.preadv(fd_r, [buf], read_total) if hasattr(os, "preadv") else len(os.pread(fd_r, blk, read_total))
+            for b_idx in fb_blks:
+                off = int(b_idx) * blk
+                n = os.preadv(fd_r, [buf], off) if hasattr(os, "preadv") else len(os.pread(fd_r, blk, off))
                 if n <= 0:
                     break
                 read_total += n
@@ -377,27 +494,65 @@ def _cmd_bench(args) -> None:
     import numpy as np
     import torch
 
-    from .doctor import check_cuda_support, parse_device
+    from ._ui import Style, clear_status, print_status
+    from .doctor import _cuda_mismatch_hint, check_cuda_support, cuda_available_quiet, parse_device
     from .planner import bench_cache_path, detect_hardware, save_bench_cache
 
+    st = Style()
+    as_json = bool(getattr(args, "json", False))
     dev_idx = parse_device(args.device)
-    if torch.cuda.is_available():
+    cuda_ok, cuda_warn = cuda_available_quiet()
+    if cuda_ok:
         check_cuda_support(dev_idx)
     hw = detect_hardware(dev_idx)
-    print(f"GPU: {hw.gpu_name} ({hw.vram_free_gb:.1f}/{hw.vram_total_gb:.1f} GiB VRAM, cc {hw.cc_major}.{hw.cc_minor})")
-    print(f"RAM: {hw.ram_available_gb:.1f}/{hw.ram_total_gb:.1f} GiB available")
+
     disk_file = Path(args.disk_file).expanduser().resolve() if getattr(args, "disk_file", "") else None
     disk_dir = (disk_file.parent if disk_file is not None else (Path(args.disk_dir).expanduser().resolve() if args.disk_dir else Path.cwd()))
+    if not as_json:
+        print_status("Benchmarking disk read throughput...")
     disk_gbs, odirect_ok, disk_backend, disk_warn = _bench_disk_read_gbs(disk_dir, size_mb=args.disk_mb, disk_file=disk_file)
+    if not as_json:
+        clear_status()
     od_note = "" if odirect_ok else " [WARN: O_DIRECT unsupported here; buffered read may reflect RAM cache]"
     target_label = str(disk_file) if disk_file is not None else str(disk_dir)
-    print(f"Disk read  : {disk_gbs:.2f} GB/s ({disk_backend}, {target_label}){od_note}{disk_warn}")
-    if not torch.cuda.is_available():
+
+    if not cuda_ok:
+        hint = _cuda_mismatch_hint().strip()
+        if as_json:
+            print(json.dumps({
+                "gpu_available": False,
+                "ram_available_gb": round(hw.ram_available_gb, 2),
+                "ram_total_gb": round(hw.ram_total_gb, 2),
+                "disk_gbs": round(disk_gbs, 2),
+                "disk_backend": disk_backend,
+                "disk_odirect_ok": odirect_ok,
+                "disk_target": target_label,
+                "cuda_fix": hint or None,
+                "cuda_warning": cuda_warn or None,
+            }, indent=2))
+            return
+        print(st.bold("Ruskin Benchmark"))
+        print()
+        print(st.kv("GPU", st.red("unavailable (skipping GPU benchmarks)"), status="fail"))
+        print(st.kv("RAM", f"{hw.ram_available_gb:.1f}/{hw.ram_total_gb:.1f} GiB available", status="ok"))
+        print(st.kv("Disk read", f"{disk_gbs:.2f} GB/s ({disk_backend}, {target_label}){od_note}{disk_warn}", status="ok" if odirect_ok else "warn"))
+        if hint:
+            print()
+            print(st.hint("Fix:", hint))
+        elif cuda_warn:
+            print()
+            print(st.hint("CUDA detail:", cuda_warn))
+        else:
+            print()
+            print(st.hint("Tip:", "Run `ruskin doctor` to diagnose CUDA/driver setup."))
         return
+
     torch.cuda.set_device(dev_idx)
     dev = torch.device("cuda", dev_idx)
 
     # 1. VRAM copy bandwidth (critical for bandwidth-bound GPUs like L4 / RTX 4060)
+    if not as_json:
+        print_status("Benchmarking VRAM & PCIe H2D bandwidth...")
     v_nbytes = 128 * 1024 * 1024
     va = torch.empty(v_nbytes // 4, dtype=torch.float32, device=dev)
     vb = torch.empty_like(va)
@@ -441,6 +596,8 @@ def _cmd_bench(args) -> None:
     del src_np, ring_t
 
     # 4. FP32-acc (BF16 on sm_80+, FP16 on Turing sm_75) vs FP16-acc GEMM TFLOPS
+    if not as_json:
+        print_status("Benchmarking GPU GEMM & kernel launch overhead...")
     has_bf16 = (hw.cc_major, hw.cc_minor) >= (8, 0)
     base_dt = torch.bfloat16 if has_bf16 else torch.float16
     prev = getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
@@ -481,16 +638,13 @@ def _cmd_bench(args) -> None:
     torch.cuda.synchronize(dev)
     launch_us = ((time.perf_counter() - t0) * 1e6) / 800.0
     del la, lb, lo
+    if not as_json:
+        clear_status()
 
     ratio = f16_tf / max(1e-6, bf16_tf)
     use_f16 = ratio >= 1.25
-    print(f"VRAM copy  : {dram_gbs:.1f} GB/s")
-    print(f"Pinned H2D : {h2d_gbs:.2f} GB/s | Page-cache copy: {page_copy_gbs:.2f} GB/s")
-    print(f"{'BF16 GEMM  ' if has_bf16 else 'FP16-fp32  '}: {bf16_tf:.1f} TFLOPS")
-    print(f"FP16-acc   : {f16_tf:.1f} TFLOPS ({ratio:.2f}x -> auto_f16={use_f16})")
-    print(f"Launch overhead: {launch_us:.1f} us/kernel")
-    save_bench_cache(hw.gpu_name, {
-        "bench_version": 2,
+    payload = {
+        "bench_version": 3,
         "dram_gbs": round(dram_gbs, 1),
         "pcie_gbs": round(h2d_gbs, 2),
         "page_copy_gbs": round(page_copy_gbs, 2),
@@ -500,19 +654,90 @@ def _cmd_bench(args) -> None:
         "tflops_f16": round(f16_tf, 1),
         "f16_ratio": round(ratio, 3),
         "launch_us": round(launch_us, 1),
-    })
-    print(f"Saved benchmark profile to {bench_cache_path()} (used automatically by `ruskin plan` / `ruskin train`)")
+    }
+    save_bench_cache(hw.gpu_name, payload)
+
+    if as_json:
+        print(json.dumps({
+            "gpu_available": True,
+            "gpu_name": hw.gpu_name,
+            "vram_free_gb": round(hw.vram_free_gb, 2),
+            "vram_total_gb": round(hw.vram_total_gb, 2),
+            "cc": f"{hw.cc_major}.{hw.cc_minor}",
+            "ram_available_gb": round(hw.ram_available_gb, 2),
+            "ram_total_gb": round(hw.ram_total_gb, 2),
+            "disk_backend": disk_backend,
+            "disk_target": target_label,
+            "auto_f16": use_f16,
+            "cache_path": str(bench_cache_path()),
+            **payload,
+        }, indent=2))
+        return
+
+    print(st.bold("Ruskin Benchmark"))
+    print()
+    print(st.kv("GPU", f"{hw.gpu_name} ({hw.vram_free_gb:.1f}/{hw.vram_total_gb:.1f} GiB VRAM, cc {hw.cc_major}.{hw.cc_minor})", status="ok"))
+    print(st.kv("RAM", f"{hw.ram_available_gb:.1f}/{hw.ram_total_gb:.1f} GiB available", status="ok"))
+    print(st.kv("Disk read", f"{disk_gbs:.2f} GB/s ({disk_backend}, {target_label}){od_note}{disk_warn}", status="ok" if odirect_ok else "warn"))
+    print(st.kv("VRAM copy", f"{dram_gbs:.1f} GB/s", status="info"))
+    print(st.kv("Pinned H2D", f"{h2d_gbs:.2f} GB/s · Page-cache copy: {page_copy_gbs:.2f} GB/s", status="info"))
+    print(st.kv("BF16 GEMM" if has_bf16 else "FP16-fp32", f"{bf16_tf:.1f} TFLOPS", status="info"))
+    print(st.kv("FP16-acc", f"{f16_tf:.1f} TFLOPS ({ratio:.2f}x -> auto_f16={use_f16})", status="info"))
+    print(st.kv("Launch", f"{launch_us:.1f} us/kernel", status="info"))
+    print()
+    print(st.hint("Saved:", f"{bench_cache_path()} (used automatically by `ruskin plan` / `ruskin train`)"))
+
+
+def _print_overview() -> None:
+    from ._ui import Style
+
+    st = Style()
+
+    def _row(cmd: str, desc: str) -> str:
+        return f"  {st.bold_cyan(f'{cmd:<10}')} {desc}"
+
+    lines = [
+        f"{st.bold('ruskin')} {st.dim(f'v{__version__}')} | The premier hardware-constrained MoE LoRA fine-tuning engine",
+        "",
+        f"{st.section('Usage')}",
+        "  ruskin <command> [options]",
+        "",
+        f"{st.section('Workflow')}",
+        _row("plan", "Inspect a GGUF and show auto-tuned training plans for this machine"),
+        _row("train", "Fine-tune a GGUF MoE model with LoRA"),
+        _row("sample", "Generate a quick completion from a trained adapter (--compare for base)"),
+        _row("export", "Export adapter.safetensors to GGUF LoRA for ruskin-infer / llama.cpp"),
+        _row("serve", "Serve a GGUF model + LoRA adapter via ruskin-infer (`ruskin-serve`)"),
+        _row("push", "Upload trained adapter and model card to Hugging Face Hub"),
+        "",
+        f"{st.section('Diagnostics')}",
+        _row("doctor", "Inspect GPU, driver, gcc, io_uring, O_DIRECT, RAM, and disk space"),
+        _row("bench", "Benchmark GPU compute, PCIe H2D, and disk read speed (cached for planner)"),
+        "",
+        f"{st.section('Quickstart')}",
+        "  ruskin doctor",
+        "  ruskin plan model.gguf",
+        "  ruskin train --model model.gguf --data train.jsonl --out runs/sft",
+        "",
+        st.dim("Run `ruskin <command> --help` for command options, or `ruskin --version`."),
+    ]
+    print("\n".join(lines))
 
 
 def main(argv: list[str] | None = None) -> None:
     raw = list(sys.argv[1:] if argv is None else argv)
-    if raw and raw[0] == "serve":
+    if not raw or raw in (["-h"], ["--help"], ["help"]):
+        _print_overview()
+        return
+    if raw[0] == "help" and len(raw) >= 2:
+        raw = [raw[1], "--help"]
+    if raw[0] == "serve":
         _exec_serve(raw[1:])
         return
 
     ap = argparse.ArgumentParser(prog="ruskin", description="MoE LoRA fine-tuning straight from GGUF on 8 GB VRAM")
     ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="cmd", required=False)
 
     # plan
     p_plan = sub.add_parser("plan", help="Inspect a GGUF and show auto-tuned training plans for this machine")
@@ -532,75 +757,82 @@ def main(argv: list[str] | None = None) -> None:
 
     # train
     p_tr = sub.add_parser("train", help="Fine-tune a GGUF MoE model with LoRA")
-    p_tr.add_argument("--model", "--gguf", dest="model", required=True, help="Path to GGUF (shard 1) or hf:<repo>:<quant>")
-    p_tr.add_argument("--data", required=True, help="JSONL/Parquet file or hf:<dataset>")
-    p_tr.add_argument("--out", required=True, help="Output directory for adapter.safetensors, adapter.gguf, logs, and checkpoints")
-    p_tr.add_argument("--eval-data", default="", help="Optional held-out JSONL/Parquet or hf:<dataset>")
-    p_tr.add_argument("--preset", default="exact", choices=["exact", "fast", "turbo"],
-                      help="exact (lossless), fast (full-depth near-lossless), turbo (prefix-cached suffix)")
-    p_tr.add_argument("--device", default="cuda", help="CUDA device (e.g. cuda:0, cuda:1)")
-    p_tr.add_argument("--thinking", action="store_true", help="Enable thinking mode in chat template")
-    p_tr.add_argument("--layers", type=int, default=0, help="Train first N layers only (0 = all)")
-    p_tr.add_argument("--steps", type=int, default=0, help="Optimizer steps (default: 1 epoch unless --epochs set)")
-    p_tr.add_argument("--epochs", type=float, default=0.0, help="Number of epochs (ignored if --steps > 0)")
-    p_tr.add_argument("--examples", type=int, default=0, help="Examples per step (0 = auto from --tokens-per-step)")
-    p_tr.add_argument("--tokens-per-step", type=int, default=0, help="Target tokens per optimizer step (0 = auto)")
-    p_tr.add_argument("--tokens-per-micro", type=int, default=0, help="Max padded tokens per microbatch (0 = auto)")
-    p_tr.add_argument("--max-examples", type=int, default=0, help="Cap training examples (0 = all)")
-    p_tr.add_argument("--max-len", type=int, default=1024)
-    p_tr.add_argument("--loss-on", default="all_assistant", choices=["all_assistant", "last_assistant"],
+    g_io = p_tr.add_argument_group("Model & Data")
+    g_io.add_argument("--model", "--gguf", dest="model", required=True, help="Path to GGUF (shard 1) or hf:<repo>:<quant>")
+    g_io.add_argument("--data", required=True, help="JSONL/Parquet file or hf:<dataset>")
+    g_io.add_argument("--out", required=True, help="Output directory for adapter.safetensors, adapter.gguf, logs, and checkpoints")
+    g_io.add_argument("--eval-data", default="", help="Optional held-out JSONL/Parquet or hf:<dataset>")
+    g_io.add_argument("--thinking", action="store_true", help="Enable thinking mode in chat template")
+    g_io.add_argument("--max-examples", type=int, default=0, help="Cap training examples (0 = all)")
+    g_io.add_argument("--max-len", type=int, default=1024, help="Max sequence length in tokens (default: 1024)")
+    g_io.add_argument("--loss-on", default="all_assistant", choices=["all_assistant", "last_assistant"],
                       help="Score all assistant turns (default) or only the final assistant turn")
-    p_tr.add_argument("--truncate", action="store_true", help="Truncate examples longer than --max-len instead of dropping them")
-    p_tr.add_argument("--lr", type=float, default=2e-4)
-    p_tr.add_argument("--warmup", type=int, default=10)
-    p_tr.add_argument("--rank", type=int, default=16)
-    p_tr.add_argument("--alpha", type=float, default=32.0)
-    p_tr.add_argument("--token-mean", action="store_true", help="Token-mean loss instead of example-mean loss")
-    p_tr.add_argument("--micro-cost", type=int, default=256)
-    # Hardware overrides
-    p_tr.add_argument("--max-ram-gb", type=float, default=0.0,
+    g_io.add_argument("--truncate", action="store_true", help="Truncate examples longer than --max-len instead of dropping them")
+
+    g_tr = p_tr.add_argument_group("Training")
+    g_tr.add_argument("--preset", default="exact", choices=["exact", "fast", "turbo"],
+                      help="exact (lossless), fast (full-depth near-lossless), turbo (prefix-cached suffix)")
+    g_tr.add_argument("--steps", type=int, default=0, help="Optimizer steps (default: 1 epoch unless --epochs set)")
+    g_tr.add_argument("--epochs", type=float, default=0.0, help="Number of epochs (ignored if --steps > 0)")
+    g_tr.add_argument("--examples", type=int, default=0, help="Examples per step (0 = auto from --tokens-per-step)")
+    g_tr.add_argument("--tokens-per-step", type=int, default=0, help="Target tokens per optimizer step (0 = auto)")
+    g_tr.add_argument("--tokens-per-micro", type=int, default=0, help="Max padded tokens per microbatch (0 = auto)")
+    g_tr.add_argument("--lr", type=float, default=2e-4, help="Peak learning rate (default: 2e-4)")
+    g_tr.add_argument("--warmup", type=int, default=10, help="Linear warmup steps (default: 10)")
+    g_tr.add_argument("--layers", type=int, default=0, help="Train first N layers only (0 = all)")
+    g_tr.add_argument("--token-mean", action="store_true", help="Token-mean loss instead of example-mean loss")
+    g_tr.add_argument("--micro-cost", type=int, default=256)
+    g_tr.add_argument("--seed", type=int, default=0)
+
+    g_lora = p_tr.add_argument_group("LoRA & Expert LoRA")
+    g_lora.add_argument("--rank", type=int, default=16, help="LoRA rank (default: 16)")
+    g_lora.add_argument("--alpha", type=float, default=32.0, help="LoRA alpha (default: 32.0)")
+    g_lora.add_argument("--init-lora", default="", help="Initialize LoRA weights from adapter.safetensors (or weights-only .pt)")
+    g_lora.add_argument("--expert-lora-k", type=int, default=0, help="Adapt top-K routed experts per layer (0 = attention/shared only)")
+    g_lora.add_argument("--expert-lora-rank", type=int, default=16)
+    g_lora.add_argument("--expert-lora-select", default="top", choices=["top", "random", "esft-token", "esft-gate", "uniform"])
+    g_lora.add_argument("--profile-n", type=int, default=128)
+    g_lora.add_argument("--expert-lora-from", default="")
+    g_lora.add_argument("--routing-from", default="")
+
+    g_hw = p_tr.add_argument_group("Hardware & Offload")
+    g_hw.add_argument("--device", default="cuda", help="CUDA device (e.g. cuda:0, cuda:1)")
+    g_hw.add_argument("--max-ram-gb", type=float, default=0.0,
                       help="Cap planner system RAM budget in GiB (0 = auto; env: RUSKIN_MAX_RAM_GB)")
-    p_tr.add_argument("--max-vram-gb", type=float, default=0.0,
+    g_hw.add_argument("--max-vram-gb", type=float, default=0.0,
                       help="Cap planner GPU VRAM budget in GiB (0 = auto; env: RUSKIN_MAX_VRAM_GB)")
-    p_tr.add_argument("--slots", type=int, default=0)
-    p_tr.add_argument("--reserve-gb", type=float, default=0.0)
-    p_tr.add_argument("--dense-offload", action=argparse.BooleanOptionalAction, default=None)
-    p_tr.add_argument("--host-cache-gb", type=float, default=None)
-    p_tr.add_argument("--pin-gguf", action=argparse.BooleanOptionalAction, default=None)
-    p_tr.add_argument("--opt-cpu", action=argparse.BooleanOptionalAction, default=None)
-    p_tr.add_argument("--f16", action=argparse.BooleanOptionalAction, default=None)
-    p_tr.add_argument("--act-device", default="", choices=["", "cpu", "cuda"])
-    p_tr.add_argument("--act-quant", default="", choices=["", "bf16", "fp8", "int4"])
-    p_tr.add_argument("--recompute-mids", action=argparse.BooleanOptionalAction, default=None)
-    p_tr.add_argument("--moe-chunk", type=int, default=0)
-    p_tr.add_argument("--disk-threads", type=int, default=8)
-    # Expert LoRA
-    p_tr.add_argument("--expert-lora-k", type=int, default=0)
-    p_tr.add_argument("--expert-lora-rank", type=int, default=16)
-    p_tr.add_argument("--expert-lora-select", default="top", choices=["top", "random", "esft-token", "esft-gate", "uniform"])
-    p_tr.add_argument("--profile-n", type=int, default=128)
-    p_tr.add_argument("--expert-lora-from", default="")
-    p_tr.add_argument("--routing-from", default="")
-    # Approximation overrides
-    p_tr.add_argument("--bwd-topk-mass", type=int, default=None)
-    p_tr.add_argument("--fwd-topm", type=int, default=None)
-    p_tr.add_argument("--train-topk", type=int, default=None)
-    p_tr.add_argument("--sel-bp", type=float, default=None)
-    p_tr.add_argument("--sel-mode", default="", choices=["", "top", "sample"])
-    p_tr.add_argument("--prefix-cache-layer", type=int, default=None)
-    p_tr.add_argument("--prefix-cache-dir", default="")
-    # Logging & checkpointing
-    p_tr.add_argument("--eval-every", type=int, default=50)
-    p_tr.add_argument("--eval-n", type=int, default=64)
-    p_tr.add_argument("--save-every", type=int, default=50)
-    p_tr.add_argument("--ckpt-every", type=int, default=25, help="Save resumable checkpoint every N steps (default: 25; 0 disables)")
-    p_tr.add_argument("--resume", action="store_true", help="Resume from ckpt.pt in --out (errors if missing or mismatched)")
-    p_tr.add_argument("--force", action="store_true", help="Allow --resume even if dataset/model/settings fingerprint differs")
-    p_tr.add_argument("--auto-export", action=argparse.BooleanOptionalAction, default=True,
-                      help="Automatically export adapter.gguf at the end of training (default: true)")
-    p_tr.add_argument("--init-lora", default="", help="Initialize LoRA weights from adapter.safetensors (or weights-only .pt)")
-    p_tr.add_argument("--seed", type=int, default=0)
-    p_tr.add_argument("--wandb-project", default="")
+    g_hw.add_argument("--slots", type=int, default=0)
+    g_hw.add_argument("--reserve-gb", type=float, default=0.0)
+    g_hw.add_argument("--dense-offload", action=argparse.BooleanOptionalAction, default=None)
+    g_hw.add_argument("--host-cache-gb", type=float, default=None)
+    g_hw.add_argument("--pin-gguf", action=argparse.BooleanOptionalAction, default=None)
+    g_hw.add_argument("--opt-cpu", action=argparse.BooleanOptionalAction, default=None)
+    g_hw.add_argument("--f16", action=argparse.BooleanOptionalAction, default=None)
+    g_hw.add_argument("--act-device", default="", choices=["", "cpu", "cuda"])
+    g_hw.add_argument("--act-quant", default="", choices=["", "bf16", "fp8", "int4"])
+    g_hw.add_argument("--recompute-mids", action=argparse.BooleanOptionalAction, default=None)
+    g_hw.add_argument("--moe-chunk", type=int, default=0)
+    g_hw.add_argument("--disk-threads", type=int, default=8)
+
+    g_apx = p_tr.add_argument_group("Speed Presets & Approximations")
+    g_apx.add_argument("--bwd-topk-mass", type=int, default=None)
+    g_apx.add_argument("--fwd-topm", type=int, default=None)
+    g_apx.add_argument("--train-topk", type=int, default=None)
+    g_apx.add_argument("--sel-bp", type=float, default=None)
+    g_apx.add_argument("--sel-mode", default="", choices=["", "top", "sample"])
+    g_apx.add_argument("--prefix-cache-layer", type=int, default=None)
+    g_apx.add_argument("--prefix-cache-dir", default="")
+
+    g_log = p_tr.add_argument_group("Checkpointing & Logging")
+    g_log.add_argument("--eval-every", type=int, default=50)
+    g_log.add_argument("--eval-n", type=int, default=64)
+    g_log.add_argument("--save-every", type=int, default=50)
+    g_log.add_argument("--ckpt-every", type=int, default=25, help="Save resumable checkpoint every N steps (default: 25; 0 disables)")
+    g_log.add_argument("--resume", action="store_true", help="Resume from ckpt.pt in --out (errors if missing or mismatched)")
+    g_log.add_argument("--force", action="store_true", help="Allow --resume even if dataset/model/settings fingerprint differs")
+    g_log.add_argument("--auto-export", action=argparse.BooleanOptionalAction, default=True,
+                       help="Automatically export adapter.gguf at the end of training (default: true)")
+    g_log.add_argument("--wandb-project", default="")
     p_tr.set_defaults(func=_cmd_train)
 
     # export
@@ -632,13 +864,17 @@ def main(argv: list[str] | None = None) -> None:
     p_bn.add_argument("--device", default="cuda", help="CUDA device (e.g. cuda:0, cuda:1)")
     p_bn.add_argument("--disk-dir", default="", help="Directory/filesystem to benchmark disk reads on (default: cwd)")
     p_bn.add_argument("--disk-file", default="", help="Optional existing large file (e.g. GGUF) to benchmark cold reads directly")
-    p_bn.add_argument("--disk-mb", type=int, default=256, help="Temporary file size in MB for disk benchmark (default: 256)")
+    p_bn.add_argument("--disk-mb", type=int, default=512, help="Temporary file size in MB for disk benchmark (default: 512)")
+    p_bn.add_argument("--json", action="store_true", help="Emit benchmark results as JSON")
     p_bn.set_defaults(func=_cmd_bench)
 
     # doctor
     p_doc = sub.add_parser("doctor", help="Inspect GPU, driver, gcc, io_uring, O_DIRECT, cgroup RAM, and disk space")
     p_doc.add_argument("--model", default="", help="Optional model path to test O_DIRECT and disk space on its filesystem")
     p_doc.add_argument("--device", default="cuda", help="CUDA device (e.g. cuda:0, cuda:1)")
+    p_doc.add_argument("--markdown", action="store_true", help="Format report as GitHub-issue-ready Markdown")
+    p_doc.add_argument("--json", action="store_true", help="Format report as JSON")
+    p_doc.add_argument("-v", "--verbose", action="store_true", help="Show extra package versions and low-level details")
     p_doc.set_defaults(func=_cmd_doctor)
 
     # push
@@ -653,7 +889,21 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("serve", add_help=False, help="Serve a GGUF model + LoRA adapter via ruskin-infer (`ruskin-serve`)")
 
     args = ap.parse_args(raw)
-    args.func(args)
+    if not getattr(args, "cmd", None):
+        _print_overview()
+        return
+    try:
+        args.func(args)
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        raise SystemExit(130)
+    except (RuntimeError, ValueError, FileNotFoundError) as exc:
+        if os.environ.get("RUSKIN_DEBUG", "").strip() not in ("", "0"):
+            raise
+        from ._ui import Style
+
+        print(Style(stream=sys.stderr).error_line(str(exc)), file=sys.stderr)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

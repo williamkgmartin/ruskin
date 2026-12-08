@@ -1,8 +1,8 @@
-# ruskin — MoE LoRA from GGUF on 8 GB VRAM
+# ruskin
 
-**Fast, low-VRAM LoRA fine-tuning of Mixture-of-Experts (MoE) models straight from GGUF — scaling seamlessly from an 8 GB laptop GPU to 24–80 GB workstations.**
+**Fine-tune a 397B parameter MoE model on your laptop, fast.**
 
-`ruskin` fine-tunes quantized GGUF MoE checkpoints directly without converting to FP16/BF16 safetensors and without hand-tuning offload flags. It inspects your GGUF and hardware (VRAM, system/cgroup RAM, GPU architecture, cached disk/PCIe benchmarks), automatically places experts across **GPU VRAM → pinned RAM → page cache → NVMe (`io_uring` `O_DIRECT`)**, saves safe `adapter.safetensors` weights, and auto-exports GGUF LoRA adapters (`adapter.gguf`) ready to serve immediately in **`ruskin-infer`** (and **`llama.cpp` / Ollama** for mainline architectures).
+`ruskin` is a LoRA fine-tuning engine that trains Qwen4-35B-A3B, Inkling 2 Mini, and **Qwen3.5-397B-A17B** on an **8 GB VRAM laptop GPU,** direct from GGUF and fast enough for practical uses. It inspects your GGUF and hardware (VRAM, system/cgroup RAM, GPU architecture, cached disk/PCIe benchmarks), automatically places experts across **GPU VRAM → pinned RAM → page cache → NVMe (`io_uring` `O_DIRECT`)**, saves safe `adapter.safetensors` weights, and auto-exports GGUF LoRA adapters (`adapter.gguf`) ready to serve immediately in **`ruskin-infer`** (and **`llama.cpp` / Ollama** for supported architectures).
 
 ---
 
@@ -12,7 +12,7 @@
   - **Qwen4-35B-A3B (`qwen4exp`)** — full 40-layer training (GatedDeltaNet, QSA sparse attention, 4-stream hyper-connections, n-gram PLE table, shared + routed MoE LoRA).
   - **Inkling 2 Mini (`inkling2_loop`)** — full 3-pass looped architecture training (block attention residuals, sliding + global attention with relative bias & sinks, SiTU softcap, NVFP4 / Q4_K_XL merged `ffn_gate_up_exps` + per-expert `.scale`).
 - **Flagship extreme-scale support**:
-  - **Qwen3.5-397B-A17B (`qwen35moe`)** — stream 138 GB of routed experts straight from NVMe on an **8 GB VRAM** laptop, plus Qwen3.5/3.6 (35B / 122B), Qwen3-Next (80B), and Qwen3-MoE (30B).
+  - **Qwen3.5-397B-A17B (`qwen35moe`)** — stream 138 GB of routed experts from NVMe on an **8 GB VRAM** laptop, plus Qwen3.5/3.6 (35B / 122B), Qwen3-Next (80B), and Qwen3-MoE (30B).
 - **Zero-dependency standalone Triton dequantization**: Bit-exact (`max_abs_err == 0.0` vs `gguf.quants`) GPU dequantization for all 19 GGML quant formats (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ4_NL`, `IQ3_S`, `IQ2_S`, `IQ4_XS`, `MXFP4`, `NVFP4`).
 - **Hardware-aware auto-planner (`ruskin plan` + `ruskin bench`)**: Measures your actual GPU TFLOPS (BF16 vs FP16-acc), PCIe H2D bandwidth, and disk read speed, respects Linux cgroup container memory limits, and picks safe, high-throughput tiers automatically.
 - **Three quality/speed presets**:
@@ -54,6 +54,21 @@ ruskin train \
 ```
 *(NVMe streaming reads ~130–200 GB per step; note that SSD **reads** do not consume flash write endurance / TBW, though sustained reads will warm the drive — `ruskin` prints live NVMe temperature and read GB per step.)*
 
+### Verified Performance (Google Colab L4 — 22.0 GiB VRAM, 53.0 GiB RAM, 12 vCPUs, Ada `sm_89` 72W)
+
+| Model (GGUF) | Expert Tier | `exact` | `fast` (full-depth) | `turbo` (suffix) | Peak VRAM / RAM | Status |
+|---|---|---:|---:|---:|---:|---|
+| **Qwen4-35B-A3B** (`UD-IQ4_XS`, 29.8 GiB incl. PLE) | 100% GPU (`exact`/`turbo`) · Pinned RAM + RAM PLE (`fast`) | **680 tok/s** (**`705`** peak) | **704 tok/s** (**`916`** peak) | **1,676 tok/s** (**`1,747`** peak) | 15.5–19.9 GiB / 3.1–18.4 GB | **Measured** |
+| **Inkling 2 Mini** (`UD-Q4_K_XL`, 16.4 GiB, 48 looped passes)¹ | Pinned RAM (`1843–2033/3072` GPU slots) | **192 tok/s** | **253 tok/s** | *(disabled for looped arch)* | 20.1 GiB / 2.6–5.7 GB | **Measured** |
+| **Qwen3.5-397B-A17B** (`UD-IQ2_XXS`, 107.0 GiB, 60L) | Cloud SSD `O_DIRECT` + 17–24 GB HostTier | **40.8 tok/s** | **76.7 tok/s** | **201 tok/s** (**`204`** peak) | 19.7–21.0 GiB / 36.3–39.3 GB | **Measured** |
+
+¹ *On 22.0 GiB L4 VRAM, `Inkling-2-Mini-UD-Q4_K_XL` used `--reserve-gb 4.5` (`exact`) and `--reserve-gb 6.0` (`fast`). All three models converged cleanly on held-out eval (`Qwen4 fast`: loss `2.582 → 2.059`, acc `55.1% → 59.3%`; `Inkling 2 fast`: loss `2.294 → 1.954`, acc `57.4% → 60.1%`; `Qwen3.5-397B turbo`: loss `2.756 → 2.138`, acc `53.1% → 58.4%`).*
+
+> **L4 Hardware, Cloud Disk & Serving Takeaways:**
+> - **Native BF16 under 72W TDP**: `ruskin bench` measured **71.9 TFLOPS** BF16 vs. **81.7 TFLOPS** FP16-acc (`1.14×` ratio due to L4's 72W power cap), so the planner automatically keeps `auto_f16=False` (native BF16) while enabling fused `flash-linear-attention` (`fla`) via L4's 99 KiB shared memory.
+> - **Local NVMe vs. Colab Cloud SSD**: On `Qwen3.5-397B` `exact`/`fast`, the 8 GB RTX 4060 Laptop (156 / 161–220 tok/s) still outperforms Colab L4 (40.8 / 76.7 tok/s) because local consumer NVMe sustains **1.6 GB/s**, whereas Colab's `/content` disk drops from ~3.6–5.0 GB/s hypervisor-cached bursts to a **~0.38–0.46 GB/s** GCP Persistent Disk ceiling on sustained 107 GiB cold reads.
+> - **End-to-end LoRA serving on L4 (`ruskin-infer`)**: `Inkling-2-Mini` (`UD-Q4_K_XL`, `fused` 100% GPU) served at **41.9–42.0 tok/s** decode (zero LoRA overhead) and **1,611–1,980 tok/s** prefill on ~1.8k-token prompts; `Qwen4-35B-A3B` (`UD-IQ4_XS`, `--moe-strategy hybrid --moe-cache-auto --moe-prefill-hit-d2d`) served at **49.4–57.0 tok/s** decode and **723–2,347 tok/s** prefill.
+
 ### Verified Performance (Google Colab Free-Tier Tesla T4 — 14.6 GiB VRAM, 12.7 GiB RAM, 2 vCPUs, 2.8 GB/s Cloud SSD)
 
 | Model (GGUF) | Expert Tier | `exact` | `fast` (full-depth) | `turbo` (suffix) | Peak VRAM / RAM | Status |
@@ -62,8 +77,8 @@ ruskin train \
 | **Inkling 2 Mini** (`UD-IQ4_XS`, 14.7 GiB, 48 looped passes) | Cloud SSD `O_DIRECT` + 2 GB HostTier | **111 tok/s** | **134 tok/s** | *(disabled for looped arch)* | 13.3–13.5 GiB / 7.5–7.7 GB | **Measured** |
 | **Qwen3.5-397B-A17B** (`UD-IQ2_XXS`, 107.0 GiB, 60L) | Cloud SSD `O_DIRECT` streaming | **20.8 tok/s** *(step 1 cold)* | **28.4 tok/s** *(step 1 cold)* | *~95–135 tok/s est.* | 13.4 GiB / 5.7 GB | **Measured (PoC)** |
 
-> **Why T4 is slower than Ampere/Ada (and upcoming L4 / Blackwell benchmarks):**
-> Free-tier Colab T4 runs on a 70W Turing (`sm_75`) GPU with only **~33–38 TFLOPS** FP16 Tensor Cores, no native BF16/FP8 Tensor Cores, and **64 KiB shared memory/SM** — below the 73.7 KiB required by `flash-linear-attention` (`fla`), forcing `ruskin` onto a pure-PyTorch FP32 GatedDeltaNet fallback (`_gdn_chunk_torch`) across 30/40 layers of Qwen4-35B and 45/60 layers of Qwen3.5-397B. On top of that, standard Colab T4 provides only **2 vCPUs and 12.7 GiB RAM**, preventing RAM-pinned experts and causing CPU thread contention during streaming (by contrast, `Qwen4-35B turbo` jumps to **676–700 tok/s** because its upper 20 layers fit 100% resident in T4 VRAM with zero host streaming). We intend to benchmark **Colab L4 (Ada Lovelace `sm_89`: 24 GiB VRAM, 53+ GiB RAM, 12 vCPUs, 99 KiB smem, native BF16/FP8 + fused `fla`)** and **Blackwell** instances as soon as cloud capacity is available, where throughput is expected to be **4×–8×+** higher across all models.
+> **Why T4 is slower than Ada/Ampere (vs. Colab L4 & upcoming Blackwell benchmarks):**
+> Free-tier Colab T4 runs on a 70W Turing (`sm_75`) GPU with only **~33–38 TFLOPS** FP16 Tensor Cores, no native BF16/FP8 Tensor Cores, and **64 KiB shared memory/SM** — below the 73.7 KiB required by `flash-linear-attention` (`fla`), forcing `ruskin` onto a pure-PyTorch FP32 GatedDeltaNet fallback (`_gdn_chunk_torch`) across 30/40 layers of Qwen4-35B and 45/60 layers of Qwen3.5-397B. On top of that, standard Colab T4 provides only **2 vCPUs and 12.7 GiB RAM**, preventing RAM-pinned experts and causing CPU thread contention during streaming (by contrast, `Qwen4-35B turbo` jumps to **676–700 tok/s** because its upper 20 layers fit 100% resident in T4 VRAM with zero host streaming). Upgrading to **Colab L4** (above) delivers **1.7×–7.7×** higher measured throughput across all models (**7.5×–7.7×** on `Qwen4 exact`, **3.9×–5.0×** on `Qwen4 fast`, **2.5×** on `Qwen4 turbo`, **1.7×–1.9×** on `Inkling 2 Mini` even at larger `UD-Q4_K_XL`, and **2.0×–2.7×** on `Qwen3.5-397B`). **Blackwell** benchmarks remain queued as cloud capacity becomes available.
 
 ### Hardware Scaling Matrix (Automatic)
 
@@ -72,7 +87,7 @@ ruskin train \
 | **8 GB VRAM + 32 GB RAM** (RTX 4060 Laptop) | Page-cache experts + disk PLE + `int4` acts | Page-cache experts + `int4`/`fp8` acts | NVMe `io_uring` `O_DIRECT` + `dense_offload` | **Measured** |
 | **15 GB VRAM + 13 GB RAM** (Colab Free T4, `sm_75`) | Cloud SSD `O_DIRECT` (`turbo`: 100% GPU pool) | Cloud SSD `O_DIRECT` + 2 GB HostTier | Cloud SSD `O_DIRECT` streaming (BF16+FP16-TC) | **Measured** |
 | **16 GB VRAM + 64 GB RAM** | Pinned-RAM experts + RAM-resident PLE | Pinned-RAM experts (zero-copy H2D) | NVMe + large GPU/host cache | *Planned / extrapolated* |
-| **24–32 GB VRAM + 53–64+ GB RAM** (L4 / RTX 4090) | **100% GPU-resident** (`turbo`) / pinned RAM (`exact`/`fast`) | **100% GPU-resident experts** | NVMe / large pinned host pool | *Planned (L4 queued)* |
+| **22–32 GB VRAM + 53–64+ GB RAM** (Colab L4 / RTX 4090) | **100% GPU-resident** (`exact`/`turbo`) · pinned RAM + RAM PLE (`fast`) | Pinned-RAM experts (`60–66%` GPU pool on 22G L4; 100% on 24–32G) | Cloud SSD / NVMe + 17–24 GB HostTier + GPU pool | **Measured (L4)** |
 | **80–96+ GB H100/A100/Blackwell + 256 GB RAM** | 100% GPU-resident, native BF16 | 100% GPU-resident, native BF16 | Pinned-RAM full GGUF, native BF16 | *Planned (Blackwell queued)* |
 
 ---
@@ -102,12 +117,13 @@ uv pip install -e .
 - Raise WSL2's default 50% host RAM cap in `%USERPROFILE%\.wslconfig` on Windows (e.g., `[wsl2]` → `memory=24GB`, `swap=16GB`), then run `wsl --shutdown`.
 - Keep GGUF files on WSL's Linux filesystem (`~/models`) rather than `/mnt/c` or `/mnt/d` for full NVMe speed.
 
-**Google Colab (L4 — 22.5 GB VRAM, 53 GB RAM, CUDA 13.0 + `torch 2.14.1+cu130` + `uv` preinstalled)**:
+**Google Colab (L4 — 22.0 GiB VRAM, 53.0 GiB RAM, 12 vCPUs, CUDA 13.0 + `torch 2.14.1+cu130` + `uv` preinstalled)**:
 ```bash
-# Colab already ships Driver 580+ / nvcc 13.0 / torch 2.14.1+cu130 / uv + io_uring & O_DIRECT (~3.3 GB/s disk)
+# Colab already ships Driver 580+ / nvcc 13.0 / torch 2.14.1+cu130 / uv + io_uring & O_DIRECT
+# (Note: /content bursts ~3.6 GB/s from GCP hypervisor cache, ~0.4 GB/s on sustained cold reads)
 uv pip install --system -q "git+https://github.com/williamkgmartin/ruskin.git"
 ruskin doctor
-ruskin bench --disk-mb 128
+ruskin bench --disk-mb 512
 ```
 *(See [`notebooks/colab_l4_benchmark.ipynb`](notebooks/colab_l4_benchmark.ipynb) for an end-to-end L4 training, serving, and cost-model benchmark notebook.)*
 
@@ -212,6 +228,7 @@ For mainline architectures (`qwen35moe`, `qwen3moe`, `qwen3next`), `adapter.gguf
 | `ruskin train --model ... --data ... --out ...` | Run LoRA fine-tuning (auto-checkpoints every 25 steps, auto-exports `adapter.gguf`) |
 | `ruskin sample <run_dir> "<prompt>" [--compare]` | Generate greedy completions from a trained adapter (optionally vs. base model) |
 | `ruskin export <run_dir>` | Re-export `adapter.safetensors` (or `--ckpt`) to GGUF LoRA (`--sparse-experts` optional) |
+| `ruskin serve --model ... [--lora ...]` | Serve a GGUF model + LoRA adapter via `ruskin-infer` (`ruskin-serve`) |
 | `ruskin push <run_dir> <hf-repo>` | Upload adapter + auto-generated model card to Hugging Face Hub |
 
 Key `ruskin train` flags:
@@ -224,9 +241,9 @@ Key `ruskin train` flags:
 
 ---
 
-## What Doesn't Work (Yet)
+## Not Supported
 
-- **Windows native** (use Linux or WSL2)
+- **Windows native**
 - **macOS / Apple Silicon** and **AMD ROCm** (CUDA + Triton required)
 - **GPUs older than Turing (`sm < 75`)** (e.g., Pascal GTX 10xx / Volta V100) — Turing `sm_75` (Colab T4 / RTX 20xx) is supported via BF16 activations + `rowscale16` FP16-FP32acc Tensor Cores, though slower than Ampere+ due to 64 KiB shared memory and lack of native BF16/FP8 Tensor Cores
 - **Dense (non-MoE) models** and **full fine-tuning** (LoRA on MoE GGUF architectures only)
@@ -252,8 +269,8 @@ Key `ruskin train` flags:
 ## Prior Work & Acknowledgements
 
 `ruskin` builds on ideas and tooling from the open-source MoE and GGUF ecosystem:
-- **[experts4bit-qlora](https://github.com/jacek-marcin/experts4bit-qlora)** — pioneering 4-bit MoE expert offloading for QLoRA.
 - **[FreeToken](https://github.com/FlashML-org/FreeToken)** — foundation for `ruskin-infer`'s high-throughput low-VRAM MoE serving engine.
+- **[experts4bit-qlora](https://github.com/pjordanandrsn/experts4bit-qlora)** — an earlier 4-bit MoE expert offloading system for QLoRA.
 - **[llama.cpp / ggml](https://github.com/ggml-org/llama.cpp)** — GGUF container format, quantization layouts, and LoRA adapter specification.
 
 ## Documentation & Testing

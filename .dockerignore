@@ -8,6 +8,7 @@
 # Local virtualenvs & Python build/test artifacts
 .venv/
 venv/
+.env
 __pycache__/
 *.py[cod]
 *.so
@@ -16,8 +17,10 @@ __pycache__/
 dist/
 build/
 
-# Large local data, checkpoints, and models (mount these at runtime instead)
+# Large local data, checkpoints, logs, and models (mount these at runtime instead)
 runs/
+logs/
+scripts/
 models/
 *.gguf
 *.safetensors

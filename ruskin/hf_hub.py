@@ -7,6 +7,14 @@ import re
 from pathlib import Path
 
 
+def _strip_hf_prefix(spec: str) -> str:
+    if spec.startswith("hf://"):
+        return spec[5:]
+    if spec.startswith("hf:"):
+        return spec[3:]
+    return spec
+
+
 def _is_hf_model_spec(spec: str) -> bool:
     if not spec:
         return False
@@ -27,7 +35,7 @@ def resolve_model_path(spec: str) -> str:
     if not _is_hf_model_spec(spec):
         return os.path.expanduser(spec)
 
-    body = spec[3:] if spec.startswith("hf:") else spec
+    body = _strip_hf_prefix(spec)
     if ":" not in body:
         raise ValueError(
             f"Hugging Face model spec {spec!r} must include a quant selector, e.g. "
@@ -107,7 +115,7 @@ def push_adapter(
         raise ImportError("Pushing adapters requires `huggingface-hub` (`pip install huggingface-hub`).") from exc
 
     run = Path(run_dir).expanduser()
-    clean_repo = repo_id[5:] if repo_id.startswith("hf://") else (repo_id[3:] if repo_id.startswith("hf:") else repo_id)
+    clean_repo = _strip_hf_prefix(repo_id)
 
     gguf_name = "adapter_sparse.gguf" if sparse_experts else "adapter.gguf"
     gguf_file = run / gguf_name

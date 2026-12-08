@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass
 import psutil
 import torch
 
-from ._env import cache_dir, env_float
+from ._env import cache_dir, env_float, read_cgroup_memory_bytes
 from .gguf_file import GGUFModel
 
 GB = 1e9
@@ -78,41 +78,7 @@ _GPU_SPEC_TABLE: tuple[tuple[re.Pattern[str], float, float, float, float, bool],
 )
 
 
-def read_cgroup_memory_bytes() -> tuple[int | None, int | None]:
-    """Return ``(limit_bytes, current_bytes)`` from cgroup v2 or v1, or ``(None, None)`` if unlimited/unavailable."""
-    # cgroup v2
-    try:
-        raw = open("/sys/fs/cgroup/memory.max").read().strip()
-        if raw.isdigit():
-            limit = int(raw)
-            if 0 < limit < (1 << 50):
-                cur = None
-                try:
-                    c_raw = open("/sys/fs/cgroup/memory.current").read().strip()
-                    if c_raw.isdigit():
-                        cur = int(c_raw)
-                except OSError:
-                    pass
-                return limit, cur
-    except OSError:
-        pass
-    # cgroup v1
-    try:
-        raw = open("/sys/fs/cgroup/memory/memory.limit_in_bytes").read().strip()
-        if raw.isdigit():
-            limit = int(raw)
-            if 0 < limit < (1 << 50):
-                cur = None
-                try:
-                    c_raw = open("/sys/fs/cgroup/memory/memory.usage_in_bytes").read().strip()
-                    if c_raw.isdigit():
-                        cur = int(c_raw)
-                except OSError:
-                    pass
-                return limit, cur
-    except OSError:
-        pass
-    return None, None
+# read_cgroup_memory_bytes is imported from ._env and re-exported here for callers.
 
 
 def bench_cache_path():
@@ -205,7 +171,10 @@ def detect_hardware(device: int = 0) -> HardwareProfile:
             ram_avail = min(ram_avail, max(0.0, (cg_limit - cg_used) / GiB))
         else:
             ram_avail = min(ram_avail, ram_tot)
-    if not torch.cuda.is_available():
+    from .doctor import cuda_available_quiet
+
+    cuda_ok, _ = cuda_available_quiet()
+    if not cuda_ok:
         return HardwareProfile("CPU", 0.0, 0.0, ram_tot, ram_avail, 0, 0, False)
     props = torch.cuda.get_device_properties(device)
     free_b, total_b = torch.cuda.mem_get_info(device)

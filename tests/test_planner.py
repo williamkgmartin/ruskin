@@ -382,3 +382,53 @@ def test_host_tier_victim_aware_eviction():
     assert (1, 0) in ht.entries and (0, 0) in ht.entries
 
 
+def test_finalize_disk_gbs_calibration():
+    from ruskin.cli import _finalize_disk_gbs
+
+    # Existing cold --disk-file: no temp-file discount or warning
+    gbs, od, bk, note = _finalize_disk_gbs(
+        2.10, 0.0, is_temp_file=False, is_virtual_fs=True, is_wsl=True, odirect_ok=True, backend="io_uring"
+    )
+    assert gbs == 2.10 and od is True and bk == "io_uring" and note == ""
+
+    # Cloud/VM hypervisor cache (e.g. Colab/GCP PD: 3.59 GB/s read vs 0.36 GB/s write)
+    gbs, _, _, note = _finalize_disk_gbs(
+        3.59, 0.36, is_temp_file=True, is_virtual_fs=True, is_wsl=False, odirect_ok=True, backend="pread8"
+    )
+    assert 0.40 <= gbs <= 0.50
+    assert "hypervisor cache" in note
+
+    # WSL2 warm host-cache temp file (e.g. 2.55 GB/s warm temp read -> ~1.66 GB/s sustained cold)
+    gbs, _, _, note = _finalize_disk_gbs(
+        2.55, 1.25, is_temp_file=True, is_virtual_fs=True, is_wsl=True, odirect_ok=True, backend="pread8"
+    )
+    assert abs(gbs - 2.55 * 0.65) < 1e-6
+    assert "WSL2" in note and "--disk-file" in note
+
+    # Bare-metal NVMe warm write-cache temp file (0.75x sustained discount)
+    gbs, _, _, note = _finalize_disk_gbs(
+        2.20, 1.80, is_temp_file=True, is_virtual_fs=False, is_wsl=False, odirect_ok=True, backend="io_uring"
+    )
+    assert abs(gbs - 2.20 * 0.75) < 1e-6
+    assert "warm write-cache" in note and "--disk-file" in note
+
+
+def test_bench_disk_read_gbs_temp_and_existing_file(tmp_path):
+    from ruskin.cli import _bench_disk_read_gbs
+
+    # Small temp-file run completes cleanly, deletes temp file, and annotates warm-temp discount
+    gbs, _od, backend, note = _bench_disk_read_gbs(tmp_path, size_mb=32)
+    assert gbs > 0
+    assert backend
+    assert "--disk-file" in note
+    assert list(tmp_path.glob(".ruskin_bench_*")) == []
+
+    # Existing cold file run applies no temp-file discount note
+    cold = tmp_path / "cold.bin"
+    cold.write_bytes(b"\x5a" * (32 * 1024 * 1024))
+    gbs_cold, _od2, _bk2, note_cold = _bench_disk_read_gbs(tmp_path, size_mb=32, disk_file=cold)
+    assert gbs_cold > 0
+    assert note_cold == ""
+
+
+

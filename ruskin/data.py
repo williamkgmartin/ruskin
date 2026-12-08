@@ -100,7 +100,7 @@ def load_hf_dataset(spec: str, split: str = "train", max_examples: int = 0, seed
         from datasets import load_dataset
     except ImportError as e:
         raise ImportError("Loading hf: datasets requires `pip install ruskin[datasets]` (or `uv pip install datasets`)") from e
-    body = spec[3:] if spec.startswith("hf:") else spec
+    body = spec[5:] if spec.startswith("hf://") else (spec[3:] if spec.startswith("hf:") else spec)
     if "@" in body:
         body, split = body.rsplit("@", 1)
     parts = body.split(":", 1)

@@ -20,7 +20,7 @@ Result: each expert crosses PCIe/NVMe **at most twice per optimizer step** regar
 
 `ruskin` dequantizes raw GGML byte blocks directly on the GPU in pure Triton with **zero external CUDA wheel dependencies** (`max_abs_err == 0.0` in FP32 against `gguf.quants` across all 19 formats):
 
-- **Legacy / K-quants**: `Q8_0`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`
+- **Legacy / K-quants**: `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`
 - **Importance quants**: `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ4_NL`, `IQ3_S`, `IQ2_S`, `IQ4_XS`
 - **FP4 quants**: `MXFP4` (E8M0 shared exponent), `NVFP4` (UE4M3 sub-block scale + optional per-expert FP32 `.scale` tensor)
 - **Float passthrough**: `F32`, `F16`, `BF16`
@@ -44,7 +44,7 @@ Dense weights (`DenseOffload`) and AdamW optimizer moments (`OffloadAdamW`) can 
 
 ## 4. Consumer GeForce FP16-Accumulate GEMMs (`ruskin/kernels/f16.py`)
 
-Consumer GeForce GPUs (RTX 30/40/50 series) run BF16/FP16 with FP32 accumulation at half the tensor-core rate of FP16 accumulation. When `use_f16=True` (enabled automatically on consumer GeForce GPUs, disabled on A100/H100/B200), `ruskin` scales each row of the activation operand by an exact power of two into `[1, 2)` via a fused Triton kernel (`rowscale16`), executes the frozen-weight matmul with FP16 accumulation, and unscales the output—giving **~1.7–1.9× GEMM throughput** with overflow guards (`check_fp16_range`).
+Consumer GeForce GPUs (RTX 30/40/50 series) run BF16/FP16 with FP32 accumulation at half the tensor-core rate of FP16 accumulation. When `use_f16=True` (enabled automatically when `ruskin bench` measures `> 1.25×` FP16-acc speedup—typical on consumer GeForce GPUs, disabled on A100/H100/B200 and power-capped 72W datacenter Ada cards like the NVIDIA L4, where measured BF16 is **71.9 TFLOPS** vs. **81.7 TFLOPS** FP16-acc, only `1.14×`), `ruskin` scales each row of the activation operand by an exact power of two into `[1, 2)` via a fused Triton kernel (`rowscale16`), executes the frozen-weight matmul with FP16 accumulation, and unscales the output—giving **~1.7–1.9× GEMM throughput** with overflow guards (`check_fp16_range`).
 
 ---
 

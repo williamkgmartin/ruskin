@@ -33,3 +33,29 @@ def cache_dir() -> Path:
     xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
     base = Path(xdg).expanduser() if xdg else (Path.home() / ".cache")
     return base / "ruskin"
+
+
+def read_cgroup_memory_bytes() -> tuple[int | None, int | None]:
+    """Return ``(limit_bytes, current_bytes)`` from cgroup v2 or v1, or ``(None, None)`` if unlimited/unavailable."""
+    for lim_p, cur_p in (
+        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+        ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    ):
+        try:
+            with open(lim_p) as f:
+                raw = f.read().strip()
+            if raw.isdigit():
+                limit = int(raw)
+                if 0 < limit < (1 << 50):
+                    cur = None
+                    try:
+                        with open(cur_p) as cf:
+                            c_raw = cf.read().strip()
+                        if c_raw.isdigit():
+                            cur = int(c_raw)
+                    except OSError:
+                        pass
+                    return limit, cur
+        except OSError:
+            pass
+    return None, None
