@@ -1,4 +1,4 @@
-"""Export a trained ruskin LoRA adapter (``lora.pt`` or ``ckpt.pt``) to llama.cpp / ruskin-infer GGUF LoRA format.
+"""Export a trained ruskin LoRA adapter (``adapter.safetensors``, ``lora.pt``, or ``ckpt.pt``) to llama.cpp / ruskin-infer GGUF LoRA format.
 
 Supports all ruskin architectures:
 - ``qwen4exp`` (GDN, QSA, PLE, shared MoE, routed experts)

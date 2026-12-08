@@ -55,14 +55,22 @@ class _PyCopyLib:
 def _copy_lib():
     """ruskin/csrc/_copy.c built once into cache_dir() (gcc), loaded with ctypes (with Python fallback)."""
     src = os.path.join(os.path.dirname(os.path.dirname(__file__)), "csrc", "_copy.c")
-    tag = hashlib.sha1(open(src, "rb").read()).hexdigest()[:12]
+    with open(src, "rb") as f:
+        tag = hashlib.sha1(f.read()).hexdigest()[:12]
     out = str(cache_dir() / f"_copy_{tag}.so")
     try:
         if not os.path.exists(out):
             os.makedirs(os.path.dirname(out), exist_ok=True)
-            tmp = f"{out}.{os.getpid()}.tmp"
-            subprocess.run(["gcc", "-O2", "-shared", "-fPIC", "-o", tmp, src, "-ldl"], check=True)
-            os.replace(tmp, out)
+            tmp = f"{out}.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                subprocess.run(["gcc", "-O2", "-shared", "-fPIC", "-o", tmp, src, "-ldl"], check=True)
+                os.replace(tmp, out)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
         lib = ctypes.CDLL(out)
         lib.ruskin_copy_batch.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
         lib.ruskin_copy_batch.restype = ctypes.c_int

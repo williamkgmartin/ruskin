@@ -11,8 +11,12 @@ uv venv && source .venv/bin/activate
 uv pip install -e ".[dev]"
 ```
 
-## Running Tests
+## Running Tests & Lint
 
+- **Lint** (run in CI):
+  ```bash
+  ruff check ruskin tests
+  ```
 - **CPU-only tests** (fast, run in CI):
   ```bash
   pytest -q -m "not gpu"

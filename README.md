@@ -147,7 +147,7 @@ Optional extras:
 ```bash
 pip install "ruskin[datasets]"   # Hugging Face hf:<dataset> loader
 pip install "ruskin[wandb]"      # Weights & Biases logging
-pip install "ruskin[dev]"        # pytest test suite
+pip install "ruskin[dev]"        # pytest, peft, and ruff lint suite
 ```
 
 ### 2. Check & benchmark your machine
@@ -277,6 +277,8 @@ Key `ruskin train` flags:
 
 - [Architecture & Kernels](docs/ARCHITECTURE.md)
 - [Supported Models & Recipes](docs/MODELS.md)
+- [Changelog](CHANGELOG.md)
+- [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 
 ```bash
 pytest -q -m "not gpu"                     # Fast CPU-only test suite (runs in CI)

@@ -1,10 +1,11 @@
 """Standalone, bit-exact Triton GPU dequantization kernels for ggml block formats.
 
 Zero dependency on FreeToken, tvm-ffi, or CUDA-13-only prebuilt wheels: works across PyTorch 2.x + Triton 3.x on
-any NVIDIA GPU. Covers all 14 ggml quantization formats used by Qwen4, Inkling 2 Mini, Qwen3.5/3.6, Qwen3-Next,
+any NVIDIA GPU. Covers all 19 ggml quantization formats used by Qwen4, Inkling 2 Mini, Qwen3.5/3.6, Qwen3-Next,
 Qwen3-MoE, and FP4 models:
 
-  Q8_0, Q3_K, Q4_K, Q5_K, Q6_K,
+  Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
+  Q2_K, Q3_K, Q4_K, Q5_K, Q6_K,
   IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS,
   MXFP4, NVFP4
 

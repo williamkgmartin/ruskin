@@ -42,7 +42,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-venv \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /usr/local/bin/uv
 
 ENV VIRTUAL_ENV=/opt/venv \
     PATH="/opt/venv/bin:${PATH}" \
@@ -65,8 +65,10 @@ WORKDIR /app
 COPY pyproject.toml README.md LICENSE ./
 COPY ruskin ./ruskin
 
-# Install ruskin while preserving the CUDA PyTorch wheel selected above.
-RUN uv pip install --no-cache "/app${EXTRAS}" \
+# Install ruskin while constraining torch to the CUDA wheel selected above.
+RUN python -c "import torch; print(f'torch=={torch.__version__}')" > /tmp/torch.constraints \
+    && uv pip install --no-cache -c /tmp/torch.constraints "/app${EXTRAS}" \
+    && rm -f /tmp/torch.constraints \
     && python -c "import torch; assert torch.version.cuda, 'Expected CUDA PyTorch wheel'"
 
 ENV HOME=/cache

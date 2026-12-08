@@ -6,7 +6,6 @@ import json
 import os
 import shutil
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -177,6 +176,14 @@ def _exec_serve(rest: list[str]) -> None:
     sibling = Path(sys.executable).parent / "ruskin-serve"
     exe = str(sibling) if sibling.is_file() else shutil.which("ruskin-serve")
     if not exe:
+        if rest in (["-h"], ["--help"]):
+            print(
+                "usage: ruskin serve --model <model.gguf> [--lora name=adapter.gguf] [ruskin-serve options...]\n\n"
+                "Forwards all arguments to `ruskin-serve` (from the companion `ruskin-infer` package).\n"
+                "Install `ruskin-infer` in this environment:\n"
+                '  RUSKIN_NATIVE_ARCH=1 uv pip install --no-build-isolation "ruskin-infer[accel] @ git+https://github.com/williamkgmartin/ruskin-infer.git"'
+            )
+            return
         st = Style(stream=sys.stderr)
         print(
             st.error_line("ruskin-serve (from `ruskin-infer`) was not found on PATH.")
@@ -593,7 +600,7 @@ def _cmd_bench(args) -> None:
                 list(tp.map(_cp, range(8)))
             dt_cp = max(1e-6, time.perf_counter() - t0)
     page_copy_gbs = min(h2d_gbs, (src_np.nbytes / dt_cp) / 1e9)
-    del src_np, ring_t
+    src_np = ring_t = None
 
     # 4. FP32-acc (BF16 on sm_80+, FP16 on Turing sm_75) vs FP16-acc GEMM TFLOPS
     if not as_json:
@@ -897,7 +904,7 @@ def main(argv: list[str] | None = None) -> None:
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)
         raise SystemExit(130)
-    except (RuntimeError, ValueError, FileNotFoundError) as exc:
+    except (RuntimeError, ValueError, FileNotFoundError, ImportError) as exc:
         if os.environ.get("RUSKIN_DEBUG", "").strip() not in ("", "0"):
             raise
         from ._ui import Style

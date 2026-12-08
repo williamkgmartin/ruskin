@@ -227,8 +227,8 @@ def test_qwen4_full_40_layer_kld_parity(g):
 
         @torch.no_grad()
         def fn(m, h):
-            hs = model.final_hidden(h[0, first : n_ctx - 1]).float()
-            head = model.head
+            hs = m.final_hidden(h[0, first : n_ctx - 1]).float()
+            head = m.head
             raw = head.raw.view(-1, ggml.row_bytes(head.qtype, head.k))
             chunks = []
             for v0 in range(0, raw.shape[0], 16384):

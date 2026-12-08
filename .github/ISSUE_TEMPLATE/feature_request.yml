@@ -1,0 +1,40 @@
+name: Feature Request
+description: Suggest support for a new MoE architecture, GGML quant, preset, or training feature
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Model Architecture Support
+        - GGML Quantization / Triton Kernels
+        - Planner / Offloading / Performance
+        - LoRA / Export / Checkpoint Compatibility
+        - CLI / Docker / Packaging
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Problem / Motivation
+      description: What model or training workflow are you trying to run, and what is missing or slow?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired CLI flags, behavior, or architecture support.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context
+      description: Target hardware (GPU VRAM / RAM / NVMe), HF/GGUF links, or related `ruskin-infer` issues.

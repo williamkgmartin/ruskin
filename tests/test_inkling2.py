@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import json
-import math
 from pathlib import Path
 
 import gguf
@@ -19,15 +18,10 @@ import torch.nn.functional as F
 
 from ruskin import ggml
 from ruskin.arch.inkling2 import (
-    Inkling2Layer,
     depth_attention,
     depth_normalized,
-    l2_clip,
-    log_scale,
-    short_conv_seq,
-    unweighted_rms_norm,
 )
-from ruskin.arch.layers import ResidentExperts, rms_norm
+from ruskin.arch.layers import ResidentExperts
 from ruskin.arch.model import Model, layer_major_eval, layer_major_step, lm_loss, save_lora_state
 from ruskin.export import export_gguf_lora
 from ruskin.gguf_file import GGUFModel

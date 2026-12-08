@@ -999,9 +999,9 @@ class ExpertsFnLoop(torch.autograd.Function):
                 gu[s:s + n].addmm_(xs[s:s + n] @ lw[0][i].t(), lw[1][i].t(), alpha=lora.scale)
 
         _per_expert(provider, layer, segs, x.dtype, "gu", gu_pass, s_gu)
-        del xs
+        xs = None
         h = _act_fwd(gu, c)
-        del gu
+        gu = None
         out = x.new_empty(R, H)
 
         def d_pass(e, W, s, n):
@@ -1055,9 +1055,9 @@ class ExpertsFnLoop(torch.autograd.Function):
 
         _per_expert(provider, layer, segs, x.dtype, "gu", pass_a_gu, s_gu)
         _per_expert(provider, layer, segs, x.dtype, "d", pass_a_d, s_d)
-        del gys
+        gys = None
         dgu, dws = _act_bwd(gu, p, ws.float(), ctx.c)
-        del gu, p
+        gu = p = None
         dxs = x.new_empty(R, H)
 
         def pass_b(e, W, s, n):
@@ -1070,7 +1070,7 @@ class ExpertsFnLoop(torch.autograd.Function):
                 g[0][i] += (sc * t.t() @ xs[s:s + n]).float()
 
         _per_expert(provider, layer, segs, x.dtype, "gu", pass_b, s_gu)
-        del dgu, xs
+        dgu = xs = None
         dx = torch.empty_like(dxs)
         dx[order] = dxs
         dw = torch.empty_like(dws)

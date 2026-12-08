@@ -1,24 +1,51 @@
 name: Bug Report
-description: Report a bug or compatibility issue in ruskin
+description: Report a crash, OOM, dequantization/training bug, or planner issue in ruskin
+title: "[bug]: "
 labels: ["bug"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in **ruskin**. Please include `ruskin doctor` output and your exact command so we can reproduce the issue quickly.
+
   - type: textarea
     id: description
     attributes:
       label: What happened?
-      description: Describe the issue, command you ran, and full traceback.
+      description: Clear description of the bug, expected behavior, and actual behavior.
     validations:
       required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Command & `ruskin plan` output
+      description: Exact `ruskin` command you ran (and `ruskin plan` output if relevant).
+      render: bash
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Model & Quant
+      description: Base GGUF repo and quantization filename.
+      placeholder: e.g. unsloth/Qwen4-35B-A3B-GGUF (UD-IQ4_XS)
+    validations:
+      required: true
+
   - type: textarea
     id: doctor
     attributes:
       label: Output of `ruskin doctor`
       description: Run `ruskin doctor --model /path/to/model.gguf` and paste the output below.
-      render: markdown
+      render: text
     validations:
       required: true
-  - type: input
-    id: model
+
+  - type: textarea
+    id: logs
     attributes:
-      label: Model & Quant
-      placeholder: e.g. Qwen4-35B-A3B-UD-IQ4_XS
+      label: Logs / Traceback
+      description: Full error traceback or relevant training logs.
+      render: text

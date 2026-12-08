@@ -20,7 +20,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ..gguf_file import Config, GGUFModel
+from ..gguf_file import GGUFModel
 from .layers import LoRALinear, MoE, QLinear, QWeight, rms_norm
 
 _DEPTH_EPS = 1e-6

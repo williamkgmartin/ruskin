@@ -35,13 +35,21 @@ HOST_WINDOW = env_int("HOST_WINDOW", 64)
 def _io_lib():
     """ruskin/csrc/_io.c built once into cache_dir() (gcc), loaded with ctypes."""
     src = os.path.join(os.path.dirname(os.path.dirname(__file__)), "csrc", "_io.c")
-    tag = hashlib.sha1(open(src, "rb").read()).hexdigest()[:12]
+    with open(src, "rb") as f:
+        tag = hashlib.sha1(f.read()).hexdigest()[:12]
     out = str(cache_dir() / f"_io_{tag}.so")
     if not os.path.exists(out):
         os.makedirs(os.path.dirname(out), exist_ok=True)
-        tmp = f"{out}.{os.getpid()}.tmp"
-        subprocess.run(["gcc", "-O2", "-pthread", "-shared", "-fPIC", "-o", tmp, src], check=True)
-        os.replace(tmp, out)
+        tmp = f"{out}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            subprocess.run(["gcc", "-O2", "-pthread", "-shared", "-fPIC", "-o", tmp, src], check=True)
+            os.replace(tmp, out)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
     lib = ctypes.CDLL(out)
     lib.ruskin_io_fd_prefer_uring.argtypes = [ctypes.c_int]
     lib.ruskin_io_fd_prefer_uring.restype = ctypes.c_int

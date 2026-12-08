@@ -38,7 +38,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "peft>=0.14"]
+dev = ["pytest>=8.0", "peft>=0.14", "ruff>=0.8"]
 datasets = ["datasets>=3.0"]
 wandb = ["wandb>=0.18"]
 
@@ -60,3 +60,11 @@ testpaths = ["tests"]
 markers = [
     "gpu: requires an NVIDIA CUDA GPU (Turing or newer, compute capability >= 7.5)",
 ]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E9", "E722", "F"]
+ignore = ["F841"]
