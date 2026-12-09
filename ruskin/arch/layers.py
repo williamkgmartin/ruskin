@@ -61,21 +61,37 @@ class QWeight:
         return self.raw.numel()
 
 
+class _fp32_split_k:
+    """cuBLAS may reduce split-K partial sums of an fp16 GEMM in fp16 (torch's default
+    ``allow_fp16_reduced_precision_reduction=True``): with ~1e4 outlier activations the partials overflow and a
+    representable output (e.g. -10326) comes back NaN. Force fp32 reduction for the call (no measurable cost)."""
+
+    def __enter__(self):
+        m = torch.backends.cuda.matmul
+        self.prev = m.allow_fp16_reduced_precision_reduction
+        m.allow_fp16_reduced_precision_reduction = False
+
+    def __exit__(self, *exc):
+        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = self.prev
+
+
 class _QLinearFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, qw: QWeight):
         ctx.qw = qw
         if f16_mod.ENABLED and x.is_cuda and x.dtype != torch.float32:
             return mm_scaled(x.reshape(-1, x.shape[-1]), qw.get(torch.float16), True, x.dtype, cache=True).view(
-                *x.shape[:-1], -1)
-        return F.linear(x, qw.get(x.dtype))
+                *x.shape[:-1], qw.n)  # explicit width: view(..., -1) is ambiguous for an empty batch
+        with _fp32_split_k():
+            return F.linear(x, qw.get(x.dtype))
 
     @staticmethod
     def backward(ctx, gy):
         if f16_mod.ENABLED and gy.is_cuda and gy.dtype != torch.float32:
             return mm_scaled(gy.reshape(-1, gy.shape[-1]), ctx.qw.get(torch.float16), False, gy.dtype).view(
-                *gy.shape[:-1], -1), None
-        return gy @ ctx.qw.get(gy.dtype), None
+                *gy.shape[:-1], ctx.qw.k), None
+        with _fp32_split_k():
+            return gy @ ctx.qw.get(gy.dtype), None
 
 
 class QLinear(nn.Module):

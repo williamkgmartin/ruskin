@@ -15,6 +15,7 @@ from .. import ggml, guards
 from .._env import env_bool, env_int
 from ..gguf_file import GGUFModel
 from ..kernels import f16 as f16_mod
+from ..kernels.qgemm import tf32_enabled
 from ..kernels.act_quant import FORMATS as ACT_FORMATS, pack_act, unpack_act
 from ..kernels.f16 import check_fp16_range, mm_scaled, rowscale16, unscale
 from ..runtime.dense_offload import DenseOffload
@@ -266,12 +267,11 @@ class HeadLossFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, go):
-        prev = torch.backends.cuda.matmul.allow_tf32
-        torch.backends.cuda.matmul.allow_tf32 = prev or ctx.saved_tensors[0].dtype != torch.float32
+        prev = _tf32_enter(ctx.saved_tensors[0].dtype != torch.float32)
         try:
             return HeadLossFn._backward(ctx, go)
         finally:
-            torch.backends.cuda.matmul.allow_tf32 = prev
+            torch.backends.cuda.matmul.fp32_precision = prev
 
     @staticmethod
     def _backward(ctx, go):
@@ -309,16 +309,23 @@ class HeadLossFn(torch.autograd.Function):
         return (dh * go).to(h.dtype), None, None, None, None, None, None, None
 
 
+def _tf32_enter(want: bool) -> str:
+    """Enable TF32 if ``want`` (never disables it); returns the previous setting for restoring."""
+    prev = torch.backends.cuda.matmul.fp32_precision
+    if want and not tf32_enabled():
+        torch.backends.cuda.matmul.fp32_precision = "tf32"
+    return prev
+
+
 def head_loss(model: Model, h, targets, weights, chunk=16384, blocks=None):
-    prev = torch.backends.cuda.matmul.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = prev or h.dtype != torch.float32
+    prev = _tf32_enter(h.dtype != torch.float32)
     try:
         return HeadLossFn.apply(
             model.final_hidden(h, blocks=blocks), targets, weights, model.head, chunk, None,
             model.c.final_logit_softcap, model.c.unpadded_vocab,
         )
     finally:
-        torch.backends.cuda.matmul.allow_tf32 = prev
+        torch.backends.cuda.matmul.fp32_precision = prev
 
 
 @torch.no_grad()

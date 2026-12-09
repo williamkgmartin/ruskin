@@ -5,17 +5,35 @@ copied to pinned host RAM are quantized on the GPU before D2H and dequantized af
 
 - ``bf16``: identity (2.00 B/elem).
 - ``fp8``: per-row absmax scaled ``torch.float8_e4m3fn`` + fp32 row scale (1.001 B/elem at H=4096, 2.0x RAM savings).
-- ``int4``: per-group-64 FWHT symmetric signed INT4 (2 values/byte) + fp16 group scale (0.531 B/elem, 3.76x savings).
+- ``int4``: per-group-64 FWHT symmetric signed INT4 (2 values/byte) + bf16 group scale (0.531 B/elem, 3.76x savings).
+  The scale is rounded *up* to bf16 and the encoder divides by that stored value, so encoder and decoder agree and no
+  coefficient clips; bf16 (unlike fp16) keeps tiny groups (< ~5e-4) out of the subnormal range.
+
+Both encoders divide by the scale (``div_rn``) instead of multiplying by ``1 / scale``: for rows with amax below
+~5e-36 the scale is subnormal and its reciprocal overflows to inf.
 """
 from __future__ import annotations
 
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 FORMATS = ("bf16", "fp8", "int4")
 _FP8_MAX = 448.0
 _INT4_GROUP = 64
+
+
+@triton.jit
+def _round_e4m3(u):
+    """Round fp32 ``u`` (|u| <= 448) to the nearest e4m3 value, ties to even, exactly in fp32.
+
+    Triton's fp32 -> float8e4nv cast double-rounds on sm_89 (~0.3% of values land a full e4m3 ulp away from the
+    nearest code); after this the cast is exact."""
+    bits = u.to(tl.int32, bitcast=True)
+    e = tl.maximum(((bits >> 23) & 0xFF) - 127, -6)
+    step = ((e - 3 + 127) << 23).to(tl.float32, bitcast=True)
+    return libdevice.rint(u / step) * step
 
 
 @triton.jit
@@ -28,11 +46,10 @@ def _fp8_pack_kernel(X, Q, S, H, sx, BLOCK: tl.constexpr):
         m = tl.maximum(m, tl.abs(v))
     amax = tl.max(m, 0)
     scale = tl.where(amax > 0.0, amax / 448.0, 1.0)
-    inv = 1.0 / scale
     for k0 in range(0, H, BLOCK):
         o = k0 + tl.arange(0, BLOCK)
         v = tl.load(X + r * sx + o, mask=o < H, other=0.0).to(tl.float32)
-        q = tl.minimum(tl.maximum(v * inv, -448.0), 448.0)
+        q = _round_e4m3(tl.minimum(tl.maximum(tl.math.div_rn(v, scale), -448.0), 448.0))
         tl.store(Q + r * H + o, q.to(Q.dtype.element_ty), mask=o < H)
     tl.store(S + r, scale)
 
@@ -76,11 +93,14 @@ def _int4_pack_kernel(X, Q, S):
     e, o = tl.split(tl.reshape(v, (32, 2)))
     amax = tl.maximum(tl.max(tl.abs(e), 0), tl.max(tl.abs(o), 0))
     scale = tl.where(amax > 0.0, amax / 7.5, 0.0)
-    inv = tl.where(scale > 0.0, 1.0 / scale, 0.0)
-    qe = tl.minimum(tl.maximum(tl.floor(e * inv + 8.0), 0.0), 15.0).to(tl.int32)
-    qo = tl.minimum(tl.maximum(tl.floor(o * inv + 8.0), 0.0), 15.0).to(tl.int32)
+    sb = scale.to(tl.bfloat16)  # round up to bf16: the stored scale is what both sides use
+    sb = tl.where(sb.to(tl.float32) < scale, (sb.to(tl.uint16, bitcast=True) + 1).to(tl.bfloat16, bitcast=True), sb)
+    sf = sb.to(tl.float32)
+    safe = tl.where(sf > 0.0, sf, 1.0)
+    qe = tl.minimum(tl.maximum(tl.floor(tl.math.div_rn(e, safe) + 8.0), 0.0), 15.0).to(tl.int32)
+    qo = tl.minimum(tl.maximum(tl.floor(tl.math.div_rn(o, safe) + 8.0), 0.0), 15.0).to(tl.int32)
     tl.store(Q + pid * 32 + tl.arange(0, 32), (qe | (qo << 4)).to(tl.uint8))
-    tl.store(S + pid, scale.to(tl.float16))
+    tl.store(S + pid, sb)
 
 
 @triton.jit
@@ -127,7 +147,7 @@ def pack_act(x: torch.Tensor, fmt: str):
             x2 = x2.contiguous()
         G = H // _INT4_GROUP
         q = torch.empty(*lead, H // 2, dtype=torch.uint8, device=x.device)
-        s = torch.empty(*lead, G, dtype=torch.float16, device=x.device)
+        s = torch.empty(*lead, G, dtype=torch.bfloat16, device=x.device)
         if M:
             _int4_pack_kernel[(M * G,)](x2, q, s, num_warps=1)
         return q, s

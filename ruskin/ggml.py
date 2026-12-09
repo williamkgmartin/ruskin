@@ -54,9 +54,16 @@ def dequantize(raw: torch.Tensor, qtype: int, k: int, dtype: torch.dtype = torch
     """``raw``: uint8 tensor holding whole rows (any shape whose last dim is row_bytes, or flat).
     Returns ``[rows, k]`` in ``dtype``, always new memory (or ``out``): never a view of ``raw``.
     """
+    if out is not None and qtype not in (F32, F16, BF16) and not out.is_contiguous():
+        # the kernels write a flat contiguous block: a strided ``out`` would be over-run (or, after reshape's
+        # silent copy, never written), so go through a temporary
+        return out.copy_(dequantize(raw, qtype, k, out.dtype).view(out.shape))
     if qtype in (F32, F16, BF16):
         src = {F32: torch.float32, F16: torch.float16, BF16: torch.bfloat16}[qtype]
-        w = raw.contiguous().reshape(-1).view(src).view(-1, k)
+        flat = raw.contiguous().reshape(-1)
+        if flat.storage_offset() % src.itemsize:  # bytes at an unaligned offset cannot be reinterpreted in place
+            flat = flat.clone()
+        w = flat.view(src).view(-1, k)
         return w.to(dtype, copy=True) if out is None else out.copy_(w)
     rb = row_bytes(qtype, k)
     raw2 = raw.contiguous().reshape(-1, rb)
