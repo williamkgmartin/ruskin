@@ -110,6 +110,12 @@ def _hc_combine_bwd(Y, S, GOUT, DY, DS, D, HC: tl.constexpr, BLOCK: tl.constexpr
     tl.store(DY + row * D + cols, dy.to(DY.dtype.element_ty), mask=m)
 
 
+def _check_split(W: int, n: int, what: str) -> int:
+    if n < 1 or W % n:
+        raise ValueError(f"{what}: last dim {W} is not divisible by {n}")
+    return W // n
+
+
 def _cfg(D: int) -> tuple[int, int]:
     block = triton.next_power_of_2(D)
     return block, 4 if block <= 1024 else 8
@@ -121,7 +127,9 @@ class GroupedRMSNormFn(torch.autograd.Function):
         xc = x.contiguous()
         wc = w.contiguous()
         W = xc.shape[-1]
-        D = W // num_groups
+        D = _check_split(W, num_groups, "GroupedRMSNorm")
+        if wc.numel() != W:
+            raise ValueError(f"GroupedRMSNorm: weight has {wc.numel()} elements, expected {W}")
         rows = xc.numel() // W
         y = torch.empty_like(xc)
         r = torch.empty(rows * num_groups, device=xc.device, dtype=torch.float32)
@@ -153,7 +161,9 @@ class HCGateMixFn(torch.autograd.Function):
         rnc = rn.contiguous()
         gc = gate.contiguous()
         W = rnc.shape[-1]
-        D = W // hc_count
+        D = _check_split(W, hc_count, "HCGateMix")
+        if gc.shape != rnc.shape:
+            raise ValueError(f"HCGateMix: gate shape {tuple(gc.shape)} != rn shape {tuple(rnc.shape)}")
         rows = rnc.numel() // W
         out = torch.empty((*rnc.shape[:-1], D), device=rnc.device, dtype=rnc.dtype)
         block, nw = _cfg(D)
@@ -186,8 +196,11 @@ class HCCombineFn(torch.autograd.Function):
         yc = y.contiguous()
         sc = s.contiguous()
         W = rc.shape[-1]
-        D = W // hc_count
+        D = _check_split(W, hc_count, "HCCombine")
         rows = rc.numel() // W
+        if yc.numel() != rows * D or sc.numel() != rows * hc_count:
+            raise ValueError(f"HCCombine: y {tuple(yc.shape)} / s {tuple(sc.shape)} do not match r {tuple(rc.shape)} "
+                             f"with hc_count={hc_count}")
         out = torch.empty_like(rc)
         block, nw = _cfg(D)
         if rows:

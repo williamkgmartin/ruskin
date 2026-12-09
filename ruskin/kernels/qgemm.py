@@ -129,8 +129,16 @@ def _bn(max_n: int) -> int:
 BN_LARGE = 128
 
 
+def tf32_enabled() -> bool:
+    """Whether fp32 cuBLAS matmuls may use TF32. Reads only the new ``fp32_precision`` API: since torch 2.9 the legacy
+    ``allow_tf32`` / ``get_float32_matmul_precision`` getters raise once anything in the process (inductor, user code)
+    has used the new one, while the new getter also reflects legacy writes."""
+    p = torch.backends.cuda.matmul.fp32_precision
+    return p == "tf32" or (p == "none" and torch.backends.fp32_precision == "tf32")
+
+
 def _prec(x: torch.Tensor) -> str:
-    return "ieee" if x.dtype == torch.float32 and not torch.backends.cuda.matmul.allow_tf32 else "tf32"
+    return "ieee" if x.dtype == torch.float32 and not tf32_enabled() else "tf32"
 
 
 def qgemm(x: torch.Tensor, buf: torch.Tensor, woff: torch.Tensor, xoff: torch.Tensor, max_n: int, R: int, K: int,
