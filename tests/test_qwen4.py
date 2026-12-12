@@ -202,8 +202,8 @@ def test_qwen4_cuda_layer_major_step_parity(g):
 def test_qwen4_full_40_layer_kld_parity(g):
     """End-to-end 40-layer Qwen4-35B forward KLD parity vs llama.cpp-qwen4 baseline using standalone Triton dequant."""
     kld_path = Path(KLD_BASE)
-    if not kld_path.exists():
-        pytest.skip(f"KLD baseline not found at {kld_path}")
+    if not KLD_BASE or not kld_path.is_file():
+        pytest.skip(f"KLD baseline not found (set RUSKIN_QWEN4_KLD_BASE; got {KLD_BASE!r})")
 
     raw_file = np.memmap(kld_path, dtype=np.uint8, mode="r")
     assert bytes(raw_file[:8]) == b"_logits_"

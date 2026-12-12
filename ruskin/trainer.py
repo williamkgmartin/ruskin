@@ -67,7 +67,7 @@ def _nvme_read_gb(dev: str | None) -> float:
     if not dev:
         return float("nan")
     try:
-        return int(open(f"/sys/block/{dev}/stat").read().split()[2]) * 512 / 1e9
+        return int(open(f"/sys/block/{dev}/stat").read().split()[2]) * 512 / (1 << 30)
     except OSError:
         return float("nan")
 
@@ -172,6 +172,7 @@ class TrainConfig:
     layers: int = 0
     steps: int = 0
     epochs: float = 0.0
+    time_budget_min: float = 0.0  # >0: stop after this much wall time (load + prefix build count, eval does not)
     examples: int = 0  # 0 = auto from tokens_per_step
     tokens_per_step: int = 0  # 0 = auto from planner
     max_step_tokens: int = 0  # 0 = no hard cap per step
@@ -579,6 +580,8 @@ def run_train(cfg: TrainConfig) -> dict:
     )
     if cfg.steps > 0:
         total_steps = cfg.steps
+    elif cfg.time_budget_min > 0:
+        total_steps = 10**6  # the time budget ends the run
     elif cfg.epochs > 0:
         total_steps = max(1, math.ceil(cfg.epochs * len(train) / examples_per_step))
     else:
@@ -586,6 +589,10 @@ def run_train(cfg: TrainConfig) -> dict:
 
     est_s, est_disk_gb = estimate_run(fp, plan, total_steps, examples_per_step * mean_len)
     print(format_plan(fp, hw, plan), flush=True)
+    if use_f16 != plan.use_f16:
+        acc = "fp16 accumulation" if torch.backends.cuda.matmul.allow_fp16_accumulation else "fp32 accumulation"
+        print(f"Override : precision={'fp16 (' + acc + ')' if use_f16 else 'bf16'} (--{'' if use_f16 else 'no-'}f16; plan picked "
+              f"{'fp16' if plan.use_f16 else 'bf16'})", flush=True)
     if plan.ram_overcommit_gb() > 0.25:
         fit = plan.max_fitting_tokens_per_step()
         raise SystemExit(
@@ -599,7 +606,7 @@ def run_train(cfg: TrainConfig) -> dict:
     if est_disk_gb >= 1000.0:
         disk_msg = f" | est SSD reads ~{est_disk_gb / 1000.0:.2f} TB (NVMe streaming; reads do not consume flash write endurance)"
     elif est_disk_gb >= 1.0:
-        disk_msg = f" | est SSD reads ~{est_disk_gb:.0f} GB"
+        disk_msg = f" | est SSD reads ~{est_disk_gb:.0f} GiB"
     else:
         disk_msg = ""
     print(f"Estimate : ~{format_duration(est_s)} wall time{disk_msg}", flush=True)
@@ -806,9 +813,29 @@ def run_train(cfg: TrainConfig) -> dict:
 
     params = model.lora_parameters()
     opt = OffloadAdamW(params, lr=cfg.lr, weight_decay=0.0) if opt_cpu else torch.optim.AdamW(params, lr=cfg.lr, weight_decay=0.0)
+    eval_s_total = [0.0]
+
+    def train_clock() -> float:
+        return time.perf_counter() - run_t0 - eval_s_total[0]
+
+    budget_s = cfg.time_budget_min * 60.0
+
+    train_t0 = [None]  # train clock at the first optimizer step
+
+    def progress(s: int) -> float:
+        # With a time budget the cosine decays over the training part of the budget: from the first step to the end.
+        # Setup (load, prefix-cache build) still counts against the budget, but not against the schedule, so a preset
+        # with a long setup starts at the peak LR like the others instead of partway down the decay.
+        if budget_s > 0 and cfg.steps <= 0:
+            if train_t0[0] is None:
+                return 0.0
+            span = budget_s - train_t0[0]
+            return 1.0 if span <= 0 else min(1.0, (train_clock() - train_t0[0]) / span)
+        return min(1.0, s / max(1, total_steps))
+
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt,
-        lambda s: min(1.0, (s + 1) / max(1, cfg.warmup)) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, s / max(1, total_steps))))),
+        lambda s: min(1.0, (s + 1) / max(1, cfg.warmup)) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * progress(s)))),
     )
 
     wb = None
@@ -851,7 +878,8 @@ def run_train(cfg: TrainConfig) -> dict:
         provider.stats.reset()
         t = time.perf_counter()
         r = evaluate(model, provider, test, tokens_per_micro, pad, cfg.micro_cost, cfg.token_mean, cache=eval_cache)
-        r |= {"step": step, "eval_s": time.perf_counter() - t}
+        r |= {"step": step, "eval_s": time.perf_counter() - t, "train_clock_s": train_clock()}
+        eval_s_total[0] += r["eval_s"]
         print("EVAL", json.dumps(r), flush=True)
         log.write(json.dumps(r) + "\n")
         log.flush()
@@ -879,6 +907,7 @@ def run_train(cfg: TrainConfig) -> dict:
     signal.signal(signal.SIGTERM, _on_signal)
     last_rec = {}
     try:
+        train_t0[0] = train_clock()
         for step in range(start, total_steps + 1):
             batch_indices, pos = _select_step_batch(train, order, pos, examples_per_step, effective_max_step_tokens)
             batch = [train[i] for i in batch_indices]
@@ -1029,19 +1058,20 @@ def run_train(cfg: TrainConfig) -> dict:
             host_read_gbs = float("nan")
             if host is not None:
                 if not math.isfinite(disk_gb):
-                    disk_gb = host.stats.disk_bytes / 1e9
+                    disk_gb = host.stats.disk_bytes / (1 << 30)
                 if host.stats.read_s > 0 and host.stats.disk_bytes > 0:
-                    host_read_gbs = (host.stats.disk_bytes / host.stats.read_s) / 1e9
+                    host_read_gbs = (host.stats.disk_bytes / host.stats.read_s) / (1 << 30)
             rec = {
+                "train_clock_s": train_clock(),
                 "step": step, "loss": loss.item(), "grad_norm": gnorm.item(), "lr": sched.get_last_lr()[0],
                 "tokens": ntok, "step_s": dt, "tok_s": ntok / dt,
                 "t_forward": timer.t["forward"], "t_backward": timer.t["backward"], "t_loss": timer.t["loss"],
-                "h2d_gb": st.bytes_h2d / 1e9, "hit_rate": st.hits / max(1, st.hits + st.misses),
+                "h2d_gb": st.bytes_h2d / (1 << 30), "hit_rate": st.hits / max(1, st.hits + st.misses),
                 "peak_vram_gb": torch.cuda.max_memory_allocated() / (1 << 30),
                 "rss_anon_gb": _rss_anon_gb(), "disk_gb": disk_gb, "host_read_gbs": host_read_gbs,
                 # the step's pinned host stash (activations, Qwen4 _hc_y): bytes used vs the arena's size
-                "act_host_gb": (model.act_arena.high / 1e9) if model.act_arena is not None else 0.0,
-                "act_arena_gb": (model.act_arena.cap / 1e9) if model.act_arena is not None else 0.0,
+                "act_host_gb": (model.act_arena.high / (1 << 30)) if model.act_arena is not None else 0.0,
+                "act_arena_gb": (model.act_arena.cap / (1 << 30)) if model.act_arena is not None else 0.0,
                 "nvme_c": _nvme_temp_c(nvme_dev),
                 "ac": _on_ac(), "alloc_retries": torch.cuda.memory_stats().get("num_alloc_retries", 0),
             }
@@ -1051,7 +1081,7 @@ def run_train(cfg: TrainConfig) -> dict:
                     "host_hits": hs.hits, "host_misses": hs.misses, "host_reads": hs.reads,
                     "host_rereads": hs.rereads, "host_evict_gpu": hs.evict_gpu, "host_evict_cold": hs.evict_cold, "host_evict_stale": hs.evict_stale,
                     "host_lost": hs.lost, "host_prefetch_dropped": hs.prefetch_dropped,
-                    "host_disk_gb": hs.disk_bytes / 1e9,
+                    "host_disk_gb": hs.disk_bytes / (1 << 30),
                     **{f"host_{k}": v for k, v in host.residency(getattr(model, "allowed_experts", None)).items()},
                 })
             last_rec = rec
@@ -1059,15 +1089,15 @@ def run_train(cfg: TrainConfig) -> dict:
             log.flush()
             if wb is not None:
                 wb.log(rec, step=step)
-            disk_str = f" disk {disk_gb:.1f}GB" if math.isfinite(disk_gb) else ""
+            disk_str = f" disk {disk_gb:.1f}GiB" if math.isfinite(disk_gb) else ""
             if math.isfinite(host_read_gbs):
-                disk_str += f" ({host_read_gbs:.2f}GB/s)"
+                disk_str += f" ({host_read_gbs:.2f}GiB/s)"
             temp_str = f" nvme {rec['nvme_c']:.0f}C" if math.isfinite(rec["nvme_c"]) else ""
             print(
                 f"step {step}/{total_steps} loss {rec['loss']:.4f} tok {ntok} {dt:.1f}s {rec['tok_s']:.0f} tok/s "
-                f"h2d {rec['h2d_gb']:.1f}GB hit {rec['hit_rate']:.2f} "
-                f"vram {rec['peak_vram_gb']:.2f}GiB anon {rec['rss_anon_gb']:.1f}GB"
-                + (f" act {rec['act_host_gb']:.1f}/{rec['act_arena_gb']:.1f}GB" if rec["act_arena_gb"] > 0 else "")
+                f"h2d {rec['h2d_gb']:.1f}GiB hit {rec['hit_rate']:.2f} "
+                f"vram {rec['peak_vram_gb']:.2f}GiB anon {rec['rss_anon_gb']:.1f}GiB"
+                + (f" act {rec['act_host_gb']:.1f}/{rec['act_arena_gb']:.1f}GiB" if rec["act_arena_gb"] > 0 else "")
                 + f"{disk_str}{temp_str}"
                 + ("" if rec["ac"] is not False else " ON BATTERY"),
                 flush=True,
@@ -1075,20 +1105,26 @@ def run_train(cfg: TrainConfig) -> dict:
             if host is not None:
                 print(
                     f"  host: hit {rec['host_hits']} miss {rec['host_misses']} | read {rec['host_reads']} "
-                    f"({rec['host_rereads']} reread, {rec['host_disk_gb']:.1f}GB) | evict gpu-dup {rec['host_evict_gpu']} "
+                    f"({rec['host_rereads']} reread, {rec['host_disk_gb']:.1f}GiB) | evict gpu-dup {rec['host_evict_gpu']} "
                     f"cold {rec['host_evict_cold']} stale {rec['host_evict_stale']} | lost {rec['host_lost']} | pf-drop {rec['host_prefetch_dropped']} | "
                     f"resident {rec['host_resident']}/{host.n_slots}"
                     + (f" (working-set {rec['host_resident_allowed']}/{rec['host_working_set']}, stale {rec['host_resident_stale']})"
                        if "host_working_set" in rec else ""),
                     flush=True,
                 )
-            if step == start + 1 and total_steps > step:
+            if step == start + 1 and total_steps > step and budget_s <= 0:
                 rem_s = (total_steps - step) * dt
                 print(f"Calibrated ETA (from steady-state step {step}): ~{format_duration(rem_s)} remaining ({rec['tok_s']:.0f} tok/s vs est {plan.est_tok_s:.0f} tok/s)", flush=True)
-            if cfg.eval_every and step % cfg.eval_every == 0:
+            evaluated = bool(cfg.eval_every and step % cfg.eval_every == 0)
+            if evaluated:
                 do_eval(step)
             stop_file = out / "STOP"
-            stopping = stop_file.exists() or stop_sig[0] is not None
+            over_budget = budget_s > 0 and train_clock() >= budget_s
+            if over_budget:
+                print(f"time budget reached ({cfg.time_budget_min:g} min) after step {step}", flush=True)
+                if not evaluated and cfg.eval_every:
+                    do_eval(step)
+            stopping = stop_file.exists() or stop_sig[0] is not None or over_budget
             if (cfg.save_every and (step % cfg.save_every == 0 or step == total_steps)) or stopping:
                 save_adapter_weights(save_lora_state(model), out / "adapter.safetensors")
             if (cfg.ckpt_every and step % cfg.ckpt_every == 0) or stopping:

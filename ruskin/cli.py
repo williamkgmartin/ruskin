@@ -107,6 +107,7 @@ def _cmd_train(args) -> None:
         sel_mode=args.sel_mode,
         prefix_cache_layer=args.prefix_cache_layer,
         prefix_cache_dir=args.prefix_cache_dir,
+        time_budget_min=args.time_budget_min,
         eval_every=args.eval_every,
         eval_n=args.eval_n,
         save_every=args.save_every,
@@ -276,8 +277,8 @@ def _finalize_disk_gbs(
     if is_virtual_fs and not is_wsl and write_gbs > 0 and read_gbs > 3.0 * write_gbs:
         capped = min(read_gbs, max(write_gbs * 1.25, 0.40))
         note = (
-            f" [WARN: read {read_gbs:.2f} GB/s >> write {write_gbs:.2f} GB/s on virtual FS; "
-            f"likely hypervisor cache — using {capped:.2f} GB/s; pass --disk-file <gguf> for exact cold read]"
+            f" [WARN: read {read_gbs:.2f} GiB/s >> write {write_gbs:.2f} GiB/s on virtual FS; "
+            f"likely hypervisor cache — using {capped:.2f} GiB/s; pass --disk-file <gguf> for exact cold read]"
         )
         return capped, odirect_ok, backend, note
     # WSL2 VHDX writes sit warm in the Windows host file cache even with guest O_DIRECT;
@@ -285,7 +286,7 @@ def _finalize_disk_gbs(
     discount = 0.65 if is_wsl else 0.75
     est = read_gbs * discount
     why = "warm WSL2/host cache" if is_wsl else "warm write-cache"
-    note = f" [est. sustained cold from {read_gbs:.2f} GB/s {why} temp read; pass --disk-file <gguf> for exact cold read]"
+    note = f" [est. sustained cold from {read_gbs:.2f} GiB/s {why} temp read; pass --disk-file <gguf> for exact cold read]"
     return est, odirect_ok, backend, note
 
 
@@ -347,7 +348,7 @@ def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 512, disk_file: Path |
                     os.write(fd_w, buf_w)
                 os.fsync(fd_w)
                 tw_dt = max(1e-6, time.perf_counter() - tw0)
-                write_gbs = (nbytes / tw_dt) / 1e9
+                write_gbs = (nbytes / tw_dt) / (1 << 30)
                 if not w_direct and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
                     try:
                         os.posix_fadvise(fd_w, 0, nbytes, os.POSIX_FADV_DONTNEED)
@@ -449,11 +450,11 @@ def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 512, disk_file: Path |
                                 raise OSError(rc, "native batch read failed")
                             r_bytes = int(bytes_out.value)
                             r_dt = max(1e-6, time.perf_counter() - tr0)
-                            round_gbs.append((r_bytes / r_dt) / 1e9)
+                            round_gbs.append((r_bytes / r_dt) / (1 << 30))
                             tot += r_bytes
                         dt = max(1e-6, time.perf_counter() - t_all)
                         buf.close()
-                        mean_gbs = (tot / dt) / 1e9
+                        mean_gbs = (tot / dt) / (1 << 30)
                         med_gbs = float(np.median(round_gbs)) if round_gbs else mean_gbs
                         meas_gbs = min(mean_gbs, med_gbs)
                         backend = "io_uring" if ring else "pread8"
@@ -483,7 +484,7 @@ def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 512, disk_file: Path |
             dt = max(1e-6, time.perf_counter() - t0)
             buf.close()
             backend = "preadv" + ("" if odirect_ok else "+buffered")
-            return _finalize((read_total / dt) / 1e9, backend)
+            return _finalize((read_total / dt) / (1 << 30), backend)
         finally:
             os.close(fd_r)
     finally:
@@ -615,7 +616,7 @@ def _cmd_bench(args) -> None:
         print()
         print(st.kv("GPU", st.red("unavailable (skipping GPU benchmarks)"), status="fail"))
         print(st.kv("RAM", f"{hw.ram_available_gb:.1f}/{hw.ram_total_gb:.1f} GiB available", status="ok"))
-        print(st.kv("Disk read", f"{disk_gbs:.2f} GB/s ({disk_backend}, {target_label}){od_note}{disk_warn}", status="ok" if odirect_ok else "warn"))
+        print(st.kv("Disk read", f"{disk_gbs:.2f} GiB/s ({disk_backend}, {target_label}){od_note}{disk_warn}", status="ok" if odirect_ok else "warn"))
         if hint:
             print()
             print(st.hint("Fix:", hint))
@@ -643,7 +644,7 @@ def _cmd_bench(args) -> None:
     for _ in range(30):
         vb.copy_(va)
     torch.cuda.synchronize(dev)
-    dram_gbs = (30 * 2 * v_nbytes) / max(1e-6, time.perf_counter() - t0) / 1e9
+    dram_gbs = (30 * 2 * v_nbytes) / max(1e-6, time.perf_counter() - t0) / (1 << 30)
     del va, vb
 
     # 2. Pinned H2D bandwidth
@@ -656,7 +657,7 @@ def _cmd_bench(args) -> None:
     for _ in range(12):
         buf_d.copy_(buf_h, non_blocking=True)
     torch.cuda.synchronize(dev)
-    h2d_gbs = (12 * buf_h.numel()) / max(1e-6, time.perf_counter() - t0) / 1e9
+    h2d_gbs = (12 * buf_h.numel()) / max(1e-6, time.perf_counter() - t0) / (1 << 30)
     del buf_h, buf_d
 
     # 3. Unpinned page_cache staging throughput (4-thread CPU -> pinned ring memcpy, matching StreamingExperts)
@@ -672,7 +673,7 @@ def _cmd_bench(args) -> None:
                     ring_np[i] = src_np[b0 + i]
                 list(tp.map(_cp, range(8)))
             dt_cp = max(1e-6, time.perf_counter() - t0)
-    page_copy_gbs = min(h2d_gbs, (src_np.nbytes / dt_cp) / 1e9)
+    page_copy_gbs = min(h2d_gbs, (src_np.nbytes / dt_cp) / (1 << 30))
     src_np = ring_t = None
 
     # 4. FP32-acc (BF16 on sm_80+, FP16 on Turing sm_75) vs FP16-acc GEMM TFLOPS (4096x4096 for steady-state)
@@ -728,7 +729,7 @@ def _cmd_bench(args) -> None:
     ratio = f16_tf / max(1e-6, bf16_tf)
     use_f16 = ratio >= 1.25
     payload = {
-        "bench_version": 3,
+        "bench_version": 4,  # rates in GiB/s (planner.BENCH_VERSION)
         "dram_gbs": round(dram_gbs, 1),
         "pcie_gbs": round(h2d_gbs, 2),
         "page_copy_gbs": round(page_copy_gbs, 2),
@@ -762,9 +763,9 @@ def _cmd_bench(args) -> None:
     print()
     print(st.kv("GPU", f"{hw.gpu_name} ({hw.vram_free_gb:.1f}/{hw.vram_total_gb:.1f} GiB VRAM, cc {hw.cc_major}.{hw.cc_minor})", status="ok"))
     print(st.kv("RAM", f"{hw.ram_available_gb:.1f}/{hw.ram_total_gb:.1f} GiB available", status="ok"))
-    print(st.kv("Disk read", f"{disk_gbs:.2f} GB/s ({disk_backend}, {target_label}){od_note}{disk_warn}", status="ok" if odirect_ok else "warn"))
-    print(st.kv("VRAM copy", f"{dram_gbs:.1f} GB/s", status="info"))
-    print(st.kv("Pinned H2D", f"{h2d_gbs:.2f} GB/s · Page-cache copy: {page_copy_gbs:.2f} GB/s", status="info"))
+    print(st.kv("Disk read", f"{disk_gbs:.2f} GiB/s ({disk_backend}, {target_label}){od_note}{disk_warn}", status="ok" if odirect_ok else "warn"))
+    print(st.kv("VRAM copy", f"{dram_gbs:.1f} GiB/s", status="info"))
+    print(st.kv("Pinned H2D", f"{h2d_gbs:.2f} GiB/s · Page-cache copy: {page_copy_gbs:.2f} GiB/s", status="info"))
     print(st.kv("BF16 GEMM" if has_bf16 else "FP16-fp32", f"{bf16_tf:.1f} TFLOPS", status="info"))
     f16_note = ("fast/turbo eligible: used when e2e speedup s > 1.1 x measured k (`ruskin precision-probe`)"
                 if use_f16 else "bf16 default")
@@ -859,6 +860,9 @@ def main(argv: list[str] | None = None) -> None:
     g_tr.add_argument("--preset", default="exact", choices=["exact", "fast", "turbo"],
                       help="exact (lossless), fast (full-depth near-lossless), turbo (prefix-cached suffix)")
     g_tr.add_argument("--steps", type=int, default=0, help="Optimizer steps (default: 1 epoch unless --epochs set)")
+    g_tr.add_argument("--time-budget-min", type=float, default=0.0,
+                      help="Stop after N minutes of wall time (load and prefix build count, eval does not); "
+                           "without --steps the cosine LR decays over the budget. A final eval runs at the stop.")
     g_tr.add_argument("--epochs", type=float, default=0.0, help="Number of epochs (ignored if --steps > 0)")
     g_tr.add_argument("--examples", type=int, default=0, help="Examples per step (0 = auto from --tokens-per-step)")
     g_tr.add_argument("--tokens-per-step", type=int, default=0, help="Target tokens per optimizer step (0 = auto)")
@@ -890,9 +894,9 @@ def main(argv: list[str] | None = None) -> None:
     g_hw.add_argument("--max-vram-gb", type=float, default=0.0,
                       help="Cap planner GPU VRAM budget in GiB (0 = auto; env: RUSKIN_MAX_VRAM_GB)")
     g_hw.add_argument("--slots", type=int, default=0)
-    g_hw.add_argument("--reserve-gb", type=float, default=0.0)
+    g_hw.add_argument("--reserve-gb", type=float, default=0.0, help="VRAM in GiB kept free for activations (0 = planner)")
     g_hw.add_argument("--dense-offload", action=argparse.BooleanOptionalAction, default=None)
-    g_hw.add_argument("--host-cache-gb", type=float, default=None)
+    g_hw.add_argument("--host-cache-gb", type=float, default=None, help="Pinned host expert cache in GiB (nvme tier; default: planner)")
     g_hw.add_argument("--pin-gguf", action=argparse.BooleanOptionalAction, default=None)
     g_hw.add_argument("--opt-cpu", action=argparse.BooleanOptionalAction, default=None)
     g_hw.add_argument("--f16", action=argparse.BooleanOptionalAction, default=None)
@@ -973,7 +977,7 @@ def main(argv: list[str] | None = None) -> None:
     p_bn.add_argument("--device", default="cuda", help="CUDA device (e.g. cuda:0, cuda:1)")
     p_bn.add_argument("--disk-dir", default="", help="Directory/filesystem to benchmark disk reads on (default: cwd)")
     p_bn.add_argument("--disk-file", default="", help="Optional existing large file (e.g. GGUF) to benchmark cold reads directly")
-    p_bn.add_argument("--disk-mb", type=int, default=512, help="Temporary file size in MB for disk benchmark (default: 512)")
+    p_bn.add_argument("--disk-mb", type=int, default=512, help="Temporary file size in MiB for disk benchmark (default: 512)")
     p_bn.add_argument("--json", action="store_true", help="Emit benchmark results as JSON")
     p_bn.set_defaults(func=_cmd_bench)
 
