@@ -344,7 +344,7 @@ def test_mixed_quant_padded_pool_prevents_l4_inkling2_oom():
 def test_host_tier_victim_aware_eviction():
     import collections
     import threading
-    from ruskin.runtime.host_tier import HostTier, _Entry
+    from ruskin.runtime.host_tier import HostStats, HostTier, _Entry
 
     # Build a minimal HostTier instance without opening files or allocating pinned memory
     ht = HostTier.__new__(HostTier)
@@ -356,6 +356,7 @@ def test_host_tier_victim_aware_eviction():
     ht.free = []
     ht.slot_copied = [None] * 4
     ht.backlog = collections.deque()
+    ht.stats = HostStats()
 
     gpu_lru = {(0, 0): 0, (0, 1): 1}
     ht.set_gpu_resident(gpu_lru)
@@ -498,3 +499,24 @@ def test_6gb_vram_and_inkling2_micro_and_page_cache_ux():
     assert summary.count("Hardware :") == 1
     assert "exact" in summary and "fast" in summary and "turbo" in summary
     assert "Placement :" in summary
+
+
+def test_precision_rule_planner_wiring():
+    """fast/turbo on a consumer GPU: BF16 without a probe; FP16-acc only when simulated s > 1.1 * k."""
+    import math
+    fp = _qwen4_35b_fp()
+    p_none = auto_plan(fp, HW_8GB_32RAM, preset="turbo")
+    assert p_none.use_f16 is False and p_none.f16_k == 0.0
+    s = p_none.f16_speedup
+    assert s > 1.0, "consumer GeForce should simulate an fp16-acc speedup"
+
+    def probe(k):
+        return {"bf16": {"a": 3.0, "b": 0.15}, "f16": {"a": 3.0 + 0.15 * math.log(k), "b": 0.15}, "horizon_tokens": 1e5}
+
+    p_fast = auto_plan(fp, HW_8GB_32RAM, preset="turbo", f16_probe=probe(1.0))
+    assert p_fast.f16_k == pytest.approx(1.0)
+    assert p_fast.use_f16 is (s > 1.1)
+    p_slow = auto_plan(fp, HW_8GB_32RAM, preset="turbo", f16_probe=probe(s))  # wall-clock tie -> BF16
+    assert p_slow.use_f16 is False
+    # exact never considers fp16-acc on Ampere+, probe or not
+    assert auto_plan(fp, HW_8GB_32RAM, preset="exact", f16_probe=probe(1.0)).use_f16 is False

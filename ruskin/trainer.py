@@ -38,6 +38,7 @@ from .export import export_gguf_lora, load_adapter_weights, save_adapter_weights
 from .gguf_file import GGUFModel
 from .hf_hub import resolve_model_path
 from .kernels import f16 as f16_mod
+from .precision import load_probe, probe_key
 from .planner import auto_plan, detect_hardware, estimate_run, format_duration, format_plan, inspect_gguf
 from .runtime.host_tier import HostTier
 from .runtime.offload_adam import OffloadAdamW
@@ -521,9 +522,16 @@ def run_train(cfg: TrainConfig) -> dict:
     total_layers = cfg.layers or g.config.n_layers
     hw = detect_hardware(dev_idx)
     fp = inspect_gguf(g, list(range(total_layers)))
+    # Planned run length in train tokens, so the precision rule reads the probe's k at the right horizon.
+    train_tokens = sum(len(ids) for ids, _ in train)
+    if cfg.steps:
+        horizon_tokens = cfg.steps * (cfg.tokens_per_step or 16384)
+    else:
+        horizon_tokens = train_tokens * (cfg.epochs if cfg.epochs > 0 else 1.0)
     plan = auto_plan(
         fp, hw, preset=cfg.preset, max_ram_gb=cfg.max_ram_gb, max_vram_gb=cfg.max_vram_gb,
         tokens_per_step=cfg.tokens_per_step, rank=cfg.rank, expert_lora_k=cfg.expert_lora_k,
+        f16_probe=load_probe(probe_key(g.path, cfg.preset)), horizon_tokens=horizon_tokens,
     )
 
     # Apply explicit user overrides cleanly on top of auto-plan
@@ -774,6 +782,8 @@ def run_train(cfg: TrainConfig) -> dict:
             model.set_fwd_topm(fwd_topm, profile_gates)
         else:
             need_step1_topm = True
+    if host is not None and model.allowed_experts:
+        host.set_working_set(model.allowed_experts)
 
     if model.act_arena is not None:
         per_layer = 1 if recompute_mids else 2
@@ -1001,6 +1011,8 @@ def run_train(cfg: TrainConfig) -> dict:
                     L.mlp.route_gates = None
                 model.set_fwd_topm(fwd_topm, step1_gates)
                 need_step1_topm = False
+                if host is not None:
+                    host.set_working_set(model.allowed_experts)
 
             with timer("optim"):
                 gnorm = torch.nn.utils.clip_grad_norm_(params, 1.0)
@@ -1033,6 +1045,15 @@ def run_train(cfg: TrainConfig) -> dict:
                 "nvme_c": _nvme_temp_c(nvme_dev),
                 "ac": _on_ac(), "alloc_retries": torch.cuda.memory_stats().get("num_alloc_retries", 0),
             }
+            if host is not None:
+                hs = host.stats
+                rec.update({
+                    "host_hits": hs.hits, "host_misses": hs.misses, "host_reads": hs.reads,
+                    "host_rereads": hs.rereads, "host_evict_gpu": hs.evict_gpu, "host_evict_cold": hs.evict_cold, "host_evict_stale": hs.evict_stale,
+                    "host_lost": hs.lost, "host_prefetch_dropped": hs.prefetch_dropped,
+                    "host_disk_gb": hs.disk_bytes / 1e9,
+                    **{f"host_{k}": v for k, v in host.residency(getattr(model, "allowed_experts", None)).items()},
+                })
             last_rec = rec
             log.write(json.dumps(rec) + "\n")
             log.flush()
@@ -1051,6 +1072,16 @@ def run_train(cfg: TrainConfig) -> dict:
                 + ("" if rec["ac"] is not False else " ON BATTERY"),
                 flush=True,
             )
+            if host is not None:
+                print(
+                    f"  host: hit {rec['host_hits']} miss {rec['host_misses']} | read {rec['host_reads']} "
+                    f"({rec['host_rereads']} reread, {rec['host_disk_gb']:.1f}GB) | evict gpu-dup {rec['host_evict_gpu']} "
+                    f"cold {rec['host_evict_cold']} stale {rec['host_evict_stale']} | lost {rec['host_lost']} | pf-drop {rec['host_prefetch_dropped']} | "
+                    f"resident {rec['host_resident']}/{host.n_slots}"
+                    + (f" (working-set {rec['host_resident_allowed']}/{rec['host_working_set']}, stale {rec['host_resident_stale']})"
+                       if "host_working_set" in rec else ""),
+                    flush=True,
+                )
             if step == start + 1 and total_steps > step:
                 rem_s = (total_steps - step) * dt
                 print(f"Calibrated ETA (from steady-state step {step}): ~{format_duration(rem_s)} remaining ({rec['tok_s']:.0f} tok/s vs est {plan.est_tok_s:.0f} tok/s)", flush=True)
