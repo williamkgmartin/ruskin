@@ -118,7 +118,7 @@ def run_sample(
         h0 = HostTier(g, layers, n_slots=1, threads=4)
         hsb = h0.slot_bytes
         h0.close()
-        host = HostTier(g, layers, n_slots=max(g.config.top_k * 2, int(plan.host_cache_gb * 1e9 // hsb)), threads=4)
+        host = HostTier(g, layers, n_slots=max(g.config.top_k * 2, int(plan.host_cache_gb * (1 << 30) // hsb)), threads=4)
 
     provider = StreamingExperts(g, layers, n_slots=plan.slots, device=dev, host=host, pin_gguf=plan.pin_gguf)
     model.set_experts(provider)

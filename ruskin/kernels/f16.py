@@ -14,6 +14,9 @@ import triton.language as tl
 from .._env import env_bool
 
 ENABLED = env_bool("F16", False)
+# RUSKIN_F16_ACC=0 keeps fp16 operands but accumulates in fp32 (the Turing path) on cc >= 8.0 too: half the fp16-acc
+# GEMM rate on GeForce, but no fp16 accumulation error. Experimental; compared against bf16 and fp16-acc in docs.
+F16_ACC = env_bool("F16_ACC", True)
 
 
 def set_enabled(flag: bool) -> None:
@@ -22,11 +25,11 @@ def set_enabled(flag: bool) -> None:
     if torch.cuda.is_available():
         cc = torch.cuda.get_device_capability()
         # Turing (sm_75) uses rowscale16 + FP16-in/FP32-acc Tensor Cores (same speed on 70W T4, zero fp16-acc error).
-        torch.backends.cuda.matmul.allow_fp16_accumulation = bool(ENABLED and cc >= (8, 0))
+        torch.backends.cuda.matmul.allow_fp16_accumulation = bool(ENABLED and F16_ACC and cc >= (8, 0))
 
 
 if ENABLED and torch.cuda.is_available():
-    torch.backends.cuda.matmul.allow_fp16_accumulation = torch.cuda.get_device_capability() >= (8, 0)
+    torch.backends.cuda.matmul.allow_fp16_accumulation = F16_ACC and torch.cuda.get_device_capability() >= (8, 0)
 
 
 @triton.jit

@@ -145,7 +145,7 @@ def build_prefix_cache(g: GGUFModel, prefix_layer: int, cache_dir: Path, meta_ke
         t_meta = json.loads((cache_dir / "train_meta.json").read_text())
         e_bytes = json.loads((cache_dir / "eval_meta.json").read_text())["total_bytes"] if eval_examples else 0
         print(f"prefix cache HIT in {cache_dir} (L0..{prefix_layer - 1}, "
-              f"train {t_meta['total_bytes'] / 1e9:.2f} GB, eval {e_bytes / 1e9:.2f} GB)", flush=True)
+              f"train {t_meta['total_bytes'] / (1 << 30):.2f} GiB, eval {e_bytes / (1 << 30):.2f} GiB)", flush=True)
         return {"skipped": True, "build_s": 0.0, "train_bytes": t_meta["total_bytes"], "eval_bytes": e_bytes}
 
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -166,7 +166,7 @@ def build_prefix_cache(g: GGUFModel, prefix_layer: int, cache_dir: Path, meta_ke
         h0 = HostTier(g, layers, n_slots=1, threads=disk_threads)
         sb = h0.slot_bytes
         h0.close()
-        host = HostTier(g, layers, n_slots=max(g.config.top_k * 2, int(host_cache_gb * 1e9 // sb)), threads=disk_threads)
+        host = HostTier(g, layers, n_slots=max(g.config.top_k * 2, int(host_cache_gb * (1 << 30) // sb)), threads=disk_threads)
     provider = StreamingExperts(g, layers, n_slots=use_slots, host=host)
     model.set_experts(provider)
     if routing_counts is not None:
@@ -186,8 +186,8 @@ def build_prefix_cache(g: GGUFModel, prefix_layer: int, cache_dir: Path, meta_ke
         gc.collect()
         torch.cuda.empty_cache()
     dt = time.perf_counter() - t0
-    print(f"prefix cache built in {dt:.1f}s: train {tr['tokens']} tok ({tr['bytes'] / 1e9:.2f} GB), "
-          f"eval {ev['tokens']} tok ({ev['bytes'] / 1e9:.2f} GB)", flush=True)
+    print(f"prefix cache built in {dt:.1f}s: train {tr['tokens']} tok ({tr['bytes'] / (1 << 30):.2f} GiB), "
+          f"eval {ev['tokens']} tok ({ev['bytes'] / (1 << 30):.2f} GiB)", flush=True)
     return {"skipped": False, "build_s": dt, "train_bytes": tr["bytes"], "eval_bytes": ev["bytes"]}
 
 

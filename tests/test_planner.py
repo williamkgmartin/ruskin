@@ -520,3 +520,14 @@ def test_precision_rule_planner_wiring():
     assert p_slow.use_f16 is False
     # exact never considers fp16-acc on Ampere+, probe or not
     assert auto_plan(fp, HW_8GB_32RAM, preset="exact", f16_probe=probe(1.0)).use_f16 is False
+
+
+def test_bench_rates_converted_to_gib():
+    from ruskin.planner import bench_rates_gib
+    old = {"bench_version": 3, "pcie_gbs": 13.27, "disk_gbs": 1.0, "disk_odirect_ok": True, "tflops_bf16": 30.0}
+    new = bench_rates_gib(old)
+    assert new["pcie_gbs"] == pytest.approx(13.27e9 / (1 << 30))
+    assert new["disk_gbs"] == pytest.approx(1e9 / (1 << 30))
+    assert new["disk_odirect_ok"] is True and new["tflops_bf16"] == 30.0
+    cur = {"bench_version": 4, "pcie_gbs": 12.0}
+    assert bench_rates_gib(cur) == cur

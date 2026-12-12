@@ -142,7 +142,7 @@ class StreamingExperts(ExpertProvider):
                 if int(err) != 0:
                     self._unpin_all()
                     warnings.warn(
-                        f"cudaHostRegister of {os.path.basename(p)} ({d.nbytes / 1e9:.1f} GB) failed (err={err}); "
+                        f"cudaHostRegister of {os.path.basename(p)} ({d.nbytes / (1 << 30):.1f} GiB) failed (err={err}); "
                         "falling back to unpinned page-cache streaming (common on WSL2 or tight memlock limits).",
                         RuntimeWarning,
                     )

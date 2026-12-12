@@ -22,8 +22,11 @@ from ._env import cache_dir, env_float, read_cgroup_memory_bytes
 from .gguf_file import GGUFModel
 from .precision import choose_f16
 
-GB = 1e9
 GiB = 1 << 30
+# Every byte quantity here is GiB and every rate GiB/s, including the bench.json rates (bench_version >= 4).
+# The fallback spec table below is in vendor GB/s (decimal); _lookup_gpu_fallback converts it.
+GB_PER_GIB = 1e9 / GiB
+BENCH_VERSION = 4  # 4: rates stored in GiB/s (3 and older: GB/s)
 
 # Datacenter GPUs where BF16 with FP32 accumulate runs at full FP16 tensor-core throughput
 # (sm_80 A100/A30, sm_90 H100/H200, sm_100 B100/B200). Ada (L4/L40/L40S/RTX 40xx), sm_86, and sm_120 are 2:1.
@@ -99,6 +102,14 @@ def save_bench_cache(gpu_name: str, data: dict) -> None:
         pass
 
 
+def bench_rates_gib(cached: dict | None) -> dict | None:
+    """A bench.json entry with every ``*_gbs`` rate in GiB/s: entries before bench_version 4 stored GB/s."""
+    if not cached or int(cached.get("bench_version", 1)) >= BENCH_VERSION:
+        return cached
+    return {k: (float(v) * GB_PER_GIB if k.endswith("_gbs") and isinstance(v, (int, float)) and not isinstance(v, bool) else v)
+            for k, v in cached.items()}
+
+
 def load_bench_cache(gpu_name: str) -> dict | None:
     p = bench_cache_path()
     try:
@@ -123,9 +134,9 @@ class HardwareProfile:
     is_consumer_geforce: bool  # True when FP16-accumulate tensor cores beat BF16/FP32-acc (>=1.25x)
     # Measured (via `ruskin bench`) or architecture-derived physical primitives
     tflops_bf16: float = 30.0
-    dram_gbs: float = 226.0
-    pcie_gbs: float = 13.3
-    disk_gbs: float = 1.6
+    dram_gbs: float = 210.0  # GiB/s
+    pcie_gbs: float = 12.4  # GiB/s
+    disk_gbs: float = 1.5  # GiB/s
     tflops_f16: float = 0.0        # 0.0 -> derived from is_consumer_geforce ? 1.85*tflops_bf16 : tflops_bf16
     page_copy_gbs: float = 0.0     # Effective page_cache CPU->ring->H2D throughput (0.0 -> derived)
     launch_us: float = 16.0        # Measured per-kernel Python+CUDA dispatch latency (us)
@@ -150,7 +161,7 @@ class HardwareProfile:
 def _lookup_gpu_fallback(name: str, cc_major: int, cc_minor: int, sm: int, vram_gb: float):
     for pat, bf16_tf, f16_tf, dram, pcie, full_rate in _GPU_SPEC_TABLE:
         if pat.search(name):
-            return bf16_tf, f16_tf, dram, pcie, (not full_rate)
+            return bf16_tf, f16_tf, dram * GB_PER_GIB, pcie * GB_PER_GIB, (not full_rate)
     # Architecture rule: only sm_80 (A100/A30), sm_90 (H100/H200), sm_100 (B100/B200) have full-rate FP32-acc.
     # sm_86 (RTX 30xx/A10/A40), sm_89 (RTX 40xx/L4/L40), sm_120 (RTX 50xx) run FP16-acc at 2x FP32-acc.
     full_rate = (cc_major, cc_minor) in ((8, 0), (9, 0), (10, 0))
@@ -158,7 +169,7 @@ def _lookup_gpu_fallback(name: str, cc_major: int, cc_minor: int, sm: int, vram_
     tflops_f16 = tflops_bf16 if full_rate else tflops_bf16 * 1.85
     dram = 1500.0 if (vram_gb >= 38 and full_rate) else 800.0 if vram_gb >= 22 else 450.0 if vram_gb >= 11 else 226.0
     pcie = 24.0 if vram_gb >= 12 else 13.3
-    return tflops_bf16, tflops_f16, dram, pcie, (not full_rate)
+    return tflops_bf16, tflops_f16, dram * GB_PER_GIB, pcie * GB_PER_GIB, (not full_rate)
 
 
 def detect_hardware(device: int = 0) -> HardwareProfile:
@@ -184,12 +195,13 @@ def detect_hardware(device: int = 0) -> HardwareProfile:
     sm = props.multi_processor_count
     vram_gb = total_b / GiB
     tflops_bf16, tflops_f16, dram, pcie, prefer_f16 = _lookup_gpu_fallback(name, props.major, props.minor, sm, vram_gb)
-    disk = 1.6
+    disk = 1.5  # GiB/s
     page_copy = 0.0
     launch_us = 16.0
     disk_odirect_ok = True
 
     cached = load_bench_cache(name)
+    cached = bench_rates_gib(cached)
     if cached:
         if cached.get("tflops_bf16", 0) > 0:
             tflops_bf16 = float(cached["tflops_bf16"])
@@ -502,7 +514,7 @@ def _dequant_bw_eff(qtype: int) -> float:
 
 
 def _roofline(flops: float, nbytes: float, tflops: float, dram_gbs: float) -> float:
-    return max(flops / max(1e9, tflops * 1e12), nbytes / max(1e9, dram_gbs * 1e9))
+    return max(flops / max(1e9, tflops * 1e12), nbytes / max(1e9, dram_gbs * GiB))
 
 
 def _layer_gpu_times(
@@ -529,7 +541,7 @@ def _layer_gpu_times(
     H = fp.hidden
     I = fp.expert_dim
     S_dim = fp.stream_dim
-    B_v = max(1e9, hw.dram_gbs * 1e9)
+    B_v = max(1e9, hw.dram_gbs * GiB)
     F_bf = max(1.0, hw.tflops_bf16)
     F_eff = max(1.0, hw.effective_tflops_f16 if use_f16 else hw.tflops_bf16)
     # Low-vCPU cloud VMs (e.g., 2-vCPU Colab T4) exhibit higher Python dispatch latency per kernel
@@ -723,16 +735,16 @@ def simulate_step(
     hc_y_bytes = (T * fp.hidden * 2.0) if fp.arch == "qwen4exp" else 0.0
     dense_layer_bytes = (fp.dense_bytes / max(1, fp.n_layers)) if dense_offload else 0.0
 
-    pcie_bw = max(1e9, hw.pcie_gbs * GB)
-    page_bw = max(1e9, hw.effective_page_copy_gbs * GB)
-    disk_bw = max(1e8, hw.disk_gbs * GB)
+    pcie_bw = max(1e9, hw.pcie_gbs * GiB)
+    page_bw = max(1e9, hw.effective_page_copy_gbs * GiB)
+    disk_bw = max(1e8, hw.disk_gbs * GiB)
     h2d_exp_bw = pcie_bw if expert_tier in ("pinned_ram", "nvme") else page_bw
 
     # Two-level LRU cache state: physical layer -> cached expert count
     # HostTier 4K-aligns each of the 3 projections (gate/up/down), adding up to ~12 KiB/slot vs GPU slot_bytes.
     gpu_cap = float(slots)
     host_slot_bytes = max(1, fp.slot_bytes + 3 * 4096)
-    host_cap = (host_cache_gb * GB / host_slot_bytes) if expert_tier == "nvme" else float("inf")
+    host_cap = (host_cache_gb * GiB / host_slot_bytes) if expert_tier == "nvme" else float("inf")
     gpu_lru: collections.OrderedDict[int, float] = collections.OrderedDict()
     host_lru: collections.OrderedDict[int, float] = collections.OrderedDict()
 
@@ -840,7 +852,7 @@ def simulate_step(
         V = dims["vocab"]
         t_head = (
             (6.0 * N_sc * V * fp.hidden) / max(1e9, F_eff * 1e12)
-            + (26.0 * N_sc * V + 2.0 * fp.head_bytes + 4.0 * V * fp.hidden) / max(1e9, hw.dram_gbs * 1e9)
+            + (26.0 * N_sc * V + 2.0 * fp.head_bytes + 4.0 * V * fp.hidden) / max(1e9, hw.dram_gbs * GiB)
         )
         t_gpu = t_fwd_end + t_head
         t_h2d = max(t_h2d, t_fwd_end)
@@ -894,10 +906,10 @@ def simulate_step(
             raw_ple_s += t_ple
 
         # --- EMBED + OPTIMIZER ---
-        t_embed = (T * fp.stream_dim * 4.0) / max(1e9, hw.dram_gbs * 1e9) + 0.02
+        t_embed = (T * fp.stream_dim * 4.0) / max(1e9, hw.dram_gbs * GiB) + 0.02
         active_layers = max(1, fp.n_layers - prefix_cache_layer)
         lora_params = active_layers * (12 * rank * fp.hidden + expert_lora_k * rank * (2 * fp.hidden + 3 * fp.expert_dim))
-        t_opt = (16.0 * lora_params / pcie_bw + 0.04) if opt_cpu else (20.0 * lora_params / max(1e9, hw.dram_gbs * 1e9) + 0.01)
+        t_opt = (16.0 * lora_params / pcie_bw + 0.04) if opt_cpu else (20.0 * lora_params / max(1e9, hw.dram_gbs * GiB) + 0.01)
         step_s = max(0.05, t_embed + t_gpu + t_opt)
 
         # Identify dominant bottleneck for user visibility
@@ -917,8 +929,8 @@ def simulate_step(
             t_head=t_head,
             t_bwd=t_gpu - t_bwd_start,
             t_opt=t_opt,
-            h2d_gb=tot_h2d_bytes / GB,
-            disk_gb=tot_disk_bytes / GB,
+            h2d_gb=tot_h2d_bytes / GiB,
+            disk_gb=tot_disk_bytes / GiB,
             bottleneck=bottleneck,
         )
 
@@ -1421,13 +1433,13 @@ def format_plan(fp: ModelFootprint, hw: HardwareProfile, plan: TrainingPlan) -> 
         f"act={plan.act_device}:{plan.act_quant} (recompute_mids={plan.recompute_mids})"
         + (f" | host_cache={plan.host_cache_gb:.1f} GiB" if plan.host_cache_gb else "")
         + (" | pin_gguf=True" if plan.pin_gguf else "")
-        + (f" | PLE={'RAM' if plan.ple_ram_resident else f'{plan.ple_cache_mb}MB-cache'}" if fp.ple_bytes else ""),
+        + (f" | PLE={'RAM' if plan.ple_ram_resident else f'{plan.ple_cache_mb}MiB-cache'}" if fp.ple_bytes else ""),
         f"  Step   : target ~{plan.tokens_per_step} tok/step (micro={plan.tokens_per_micro}, moe_chunk={plan.moe_chunk})"
         + (f" | prefix_cache=L{plan.prefix_cache_layer}" if plan.prefix_cache_layer else "")
         + (f" | bwd_topk={plan.bwd_topk_mass} fwd_topm={plan.fwd_topm} train_topk={plan.train_topk} sel_bp={plan.sel_bp}"
            if plan.preset != "exact" else ""),
         f"  Est    : ~{plan.est_tok_s:.0f} tok/s (pipeline model; bottleneck={plan.bottleneck}"
-        + (f", ~{plan.est_disk_gb_per_step:.0f} GB/step NVMe)" if plan.est_disk_gb_per_step > 0 else ")"),
+        + (f", ~{plan.est_disk_gb_per_step:.0f} GiB/step NVMe)" if plan.est_disk_gb_per_step > 0 else ")"),
     ]
     return "\n".join(lines)
 
@@ -1443,7 +1455,7 @@ def format_plan_summary(fp: ModelFootprint, hw: HardwareProfile, plans: list[Tra
     lines.append("-" * len(hdr))
     for p in plans:
         prec = _precision_label(hw, p)
-        nvme = f"~{p.est_disk_gb_per_step:.0f} GB" if p.est_disk_gb_per_step > 0 else "0 GB"
+        nvme = f"~{p.est_disk_gb_per_step:.0f} GiB" if p.est_disk_gb_per_step > 0 else "0 GiB"
         notes = []
         if p.preset == "exact":
             notes.append("lossless")
@@ -1472,7 +1484,7 @@ def format_plan_summary(fp: ModelFootprint, hw: HardwareProfile, plans: list[Tra
     p0 = plans[0]
     lines.append(f"Placement : {_tier_summary(p0)}")
     if fp.ple_bytes:
-        ple_note = "RAM-resident" if p0.ple_ram_resident else f"disk-backed ({p0.ple_cache_mb} MB direct-mapped cache)"
+        ple_note = "RAM-resident" if p0.ple_ram_resident else f"disk-backed ({p0.ple_cache_mb} MiB direct-mapped cache)"
         lines.append(f"PLE table : {fp.ple_bytes / GiB:.2f} GiB ({ple_note})")
     lines.append(f"Step size : exact ~{p0.tokens_per_step} tok/step (micro={p0.tokens_per_micro}, act={p0.act_device}:{p0.act_quant})")
     return "\n".join(lines)

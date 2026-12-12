@@ -181,5 +181,5 @@ def export_gguf_lora(
     w.write_tensors_to_file()
     w.close()
     extra = " (sparse .lora_map — requires ruskinfer)" if sparse_experts else ""
-    print(f"exported {out}: {n} adapted tensors, arch={arch}, alpha={args['alpha']}, {out.stat().st_size / 1e6:.1f} MB{extra}")
+    print(f"exported {out}: {n} adapted tensors, arch={arch}, alpha={args['alpha']}, {out.stat().st_size / (1 << 20):.1f} MiB{extra}")
     return out
