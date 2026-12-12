@@ -13,6 +13,7 @@ import torch.nn.functional as F
 from .. import ggml
 from .._env import env_bool, env_int
 from ..gguf_file import GGUFModel
+from ..runtime.pinned import copy_to_pinned
 from ..kernels.hc_triton import GroupedRMSNormFn, HCCombineFn, HCGateMixFn
 from .layers import (
     GatedDeltaNet,
@@ -366,6 +367,7 @@ class Qwen4Layer(nn.Module):
         )
         self.mlp_hc = GatedResidual(g, f"blk.{layer}.hc_ffn", use_combine=True, device=device)
         self.mlp = MoE(g, layer, rank, dtype, device=device)
+        self.host_arena = None  # the training step's PinnedArena while a step runs (model._layer_major_step)
 
     def mix(self, r: torch.Tensor, ids: torch.Tensor | None = None) -> torch.Tensor:
         if self.ple is not None:
@@ -383,7 +385,7 @@ class Qwen4Layer(nn.Module):
         plans = self.mlp.plans
         if plans is not None:
             if not self.mlp.skip_expert_forward:
-                plans["_hc_y"] = y.detach().to("cpu", non_blocking=True)
+                plans["_hc_y"] = copy_to_pinned(y.detach(), self.host_arena)
             elif "_hc_y" in plans:
                 y_val = plans.pop("_hc_y").to(y.device, dtype=y.dtype, non_blocking=True)
                 y = y + (y_val - y.detach())

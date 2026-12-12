@@ -17,6 +17,7 @@ import torch.nn.functional as F
 pytest.importorskip("hypothesis")
 gguf = pytest.importorskip("gguf")
 
+import kernel_harness as kh  # noqa: E402
 from kernel_harness import CFG, Dim, KernelSpec, make_tests, too_big  # noqa: E402
 
 from ruskin import ggml  # noqa: E402
@@ -119,10 +120,49 @@ def _gate_mix_inputs(g):
                 hc_count=HC)
 
 
+class _Sigmoid(torch.autograd.Function):
+    """torch.sigmoid with the derivative evaluated as s(x) s(-x). Autograd's own s (1 - s) is exactly 0 in fp64 once
+    x > ~37 (1 - s cancels), while the true derivative ~exp(-x) stays representable to x ~ 745: an oracle that says 0
+    there would fail a kernel for being right."""
+
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return torch.sigmoid(x)
+
+    @staticmethod
+    def backward(ctx, g):
+        (x,) = ctx.saved_tensors
+        return g * torch.sigmoid(x) * torch.sigmoid(-x)
+
+
+def _sigmoid(x):
+    return _Sigmoid.apply(x)
+
+
+class _Tanh(torch.autograd.Function):
+    """torch.tanh with the derivative evaluated as 1 / cosh(x)^2: autograd's 1 - tanh^2 is exactly 0 in fp64 once
+    |x| > ~19, while the true derivative ~4 exp(-2|x|) stays representable far beyond."""
+
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return torch.tanh(x)
+
+    @staticmethod
+    def backward(ctx, g):
+        (x,) = ctx.saved_tensors
+        return g * torch.cosh(x).reciprocal().square()
+
+
+def _tanh(x):
+    return _Tanh.apply(x)
+
+
 def _gate_mix_ref(rn, gate, hc_count):
     N, W = rn.shape
     D = W // hc_count
-    return (torch.sigmoid(gate.reshape(N, hc_count, D).to(rn.dtype)) * rn.reshape(N, hc_count, D)).mean(1).to(rn.dtype)
+    return (_sigmoid(gate.reshape(N, hc_count, D).to(rn.dtype)) * rn.reshape(N, hc_count, D)).mean(1).to(rn.dtype)
 
 
 def _gate_mix_fn(rn, gate, hc_count):
@@ -140,7 +180,7 @@ def _combine_hc_inputs(g):
 def _combine_hc_ref(r, y, s, hc_count):
     N, W = r.shape
     D = W // hc_count
-    alpha = 2.0 * torch.sigmoid(s.to(r.dtype) / hc_count)
+    alpha = 2.0 * _sigmoid(s.to(r.dtype) / hc_count)
     return (r.reshape(N, hc_count, D) + alpha[..., None] * y.to(r.dtype)[:, None, :]).reshape(N, W).to(r.dtype)
 
 
@@ -194,6 +234,39 @@ def _f16(enabled: bool, fp16_acc: bool | None = None):
         torch.backends.cuda.matmul.allow_fp16_accumulation = prev_acc
 
 
+F16 = torch.float16
+
+
+def _f16_mm_model(a, Wt):
+    """a @ Wt as ruskin.kernels.f16 computes it: each row of ``a`` scaled by a power of two into [1, 2) and rounded to
+    fp16, an fp16 tensor-core GEMM whose result is stored in fp16, then unscaled (``Wt`` holds fp16 values)."""
+    amax = a.abs().amax(-1, keepdim=True)
+    e = torch.where(amax > 0, torch.floor(torch.log2(torch.where(amax > 0, amax, torch.ones_like(amax)))),
+                    torch.zeros_like(amax))
+    s = torch.exp2(-e.clamp(-126, 126))
+    return kh.store(kh.store(a * s, F16) @ Wt, F16) / s
+
+
+class _F16Linear(torch.autograd.Function):
+    """x @ W.t() with RUSKIN_F16 numerics in both directions (mm_scaled forward and backward)."""
+
+    @staticmethod
+    def forward(ctx, x, W):
+        ctx.save_for_backward(W)
+        return _f16_mm_model(x, W.t())
+
+    @staticmethod
+    def backward(ctx, g):
+        (W,) = ctx.saved_tensors
+        return _f16_mm_model(g, W), None
+
+
+_F16_DECISIONS = (
+    "RUSKIN_F16: each left GEMM operand is scaled by a power of two per row and rounded to fp16",
+    "RUSKIN_F16: the GEMM result is stored in fp16 before unscaling",
+)
+
+
 def _mm_scaled_inputs(g):
     M, K, N = g.d["M"], g.d["K"], g.d["N"]
     too_big(max(M * K, N * K, M * N))
@@ -204,7 +277,7 @@ def _mm_scaled_inputs(g):
 
 def _mm_scaled_ref(a, W, trans, dtype, fp16_acc):
     Wt = W.to(a.dtype)
-    out = a @ (Wt.t() if trans else Wt)
+    out = _f16_mm_model(a, Wt.t() if trans else Wt)
     return out if a.dtype == F64 else out.to(dtype)
 
 
@@ -214,8 +287,11 @@ def _mm_scaled_fn(a, W, trans, dtype, fp16_acc):
         return mm_scaled(a, W, trans, dtype)
 
 
-def _mm_scaled_accum(case):
-    return (torch.float16, "K") if case.variant["fp16_acc"] else (F32, "K")
+def _mm_scaled_contract(case):
+    if case.variant["fp16_acc"]:
+        return kh.Contract(accum=F16, decisions=_F16_DECISIONS + (
+            "RUSKIN_F16 with fp16 accumulation: the K-length dot products accumulate in fp16",))
+    return kh.Contract(decisions=_F16_DECISIONS)
 
 
 # ------------------------------------------------------------------------------------------------- activation offload quant
@@ -399,13 +475,16 @@ def _qgemm_fn(x, buf, woff, xoff, max_n, R, K, qtype, trans):
     return qgemm(x, buf, woff, xoff, max_n, R, K, qtype, trans)
 
 
+_DEQ_DECISION = "dequantized weights are rounded to the activation dtype (bf16/fp16) for the tensor-core GEMM"
+
+
 def _qgemm_ref(x, buf, woff, xoff, max_n, R, K, qtype, trans):
     from ruskin.kernels.qgemm import BLOCK_BYTES
     RB = K // 256 * BLOCK_BYTES[qtype]
     out = []
     xo = xoff.tolist()
     for e, off in enumerate(woff.tolist()):
-        W = deq_ref(buf[off: off + R * RB].view(R, RB), qtype, K).to(x.dtype)  # [R, K]
+        W = kh.store(deq_ref(buf[off: off + R * RB].view(R, RB), qtype, K).to(x.dtype), kh.dtype_of(x))  # [R, K]
         xe = x[xo[e]: xo[e + 1]]
         out.append(xe @ W.t() if trans else xe @ W)
     return torch.cat(out) if out else x.new_zeros(0, R if trans else K)
@@ -414,6 +493,15 @@ def _qgemm_ref(x, buf, woff, xoff, max_n, R, K, qtype, trans):
 # ------------------------------------------------------------------------------------------------- LM head loss
 
 _HEAD_Q = ("F32", "F16", "BF16", "Q8_0", "Q4_K", "Q6_K")
+
+
+def _head_contract(case):
+    from ruskin.arch.model import HEAD_BF16
+    if HEAD_BF16 and case.dtype in ("bf16", "fp16"):
+        return kh.Contract(decisions=(
+            "HEAD_BF16: LM-head weights are dequantized to the activation dtype",
+            "HEAD_BF16: the logit gradient is rounded to the activation dtype before the backward GEMM"))
+    return kh.Contract()
 
 
 def _head_inputs(g):
@@ -447,11 +535,17 @@ def _head_fn(h, targets, weights, raw, qtype, chunk, softcap, unpadded_vocab):
 
 
 def _head_ref(h, targets, weights, raw, qtype, chunk, softcap, unpadded_vocab):
+    from ruskin.arch.model import HEAD_BF16
+    lp = HEAD_BF16 and kh.dtype_of(h) in (BF16, F16)
     W = deq_ref(raw, qtype, h.shape[1]).to(h.dtype)
+    if lp:  # HEAD_BF16: weights dequantized to the activation dtype; logit gradients rounded to it in backward
+        W = kh.store(W, kh.dtype_of(h))
     V = unpadded_vocab or W.shape[0]
     z = h @ W[:V].t()
+    if lp:
+        z = kh.store_grad(z, kh.dtype_of(h))
     if softcap > 0:
-        z = torch.tanh(z / softcap) * softcap
+        z = _tanh(z / softcap) * softcap
     lse = torch.logsumexp(z, -1)
     tgt = z.gather(1, targets[:, None])[:, 0]
     tok = lse - tgt
@@ -481,7 +575,7 @@ def _act_value(gu, kind, s):
     if kind == "swiglu":
         return F.silu(g) * u
     a, lim = _SOFTCAP
-    return (a * torch.tanh(g / a) * torch.sigmoid(g)) * (lim * torch.tanh(u / lim))
+    return (a * _tanh(g / a) * _sigmoid(g)) * (lim * _tanh(u / lim))
 
 
 def _act_bwd_ref(gu, p, ws, s, kind, out_dtype):
@@ -545,7 +639,18 @@ def _qlin_fn(x, raw, qtype, f16):
 
 
 def _qlin_ref(x, raw, qtype, f16):
-    return x @ deq_ref(raw, qtype, x.shape[-1]).to(x.dtype).t()
+    W = deq_ref(raw, qtype, x.shape[-1]).to(x.dtype)
+    if f16 and kh.dtype_of(x) != F32:  # _QLinearFn's RUSKIN_F16 path: fp16 weights, mm_scaled both ways
+        return _F16Linear.apply(x, kh.store(W, F16))
+    return x @ kh.store(W, kh.dtype_of(x)).t()
+
+
+def _qlin_contract(case):
+    if case.variant["f16"] and case.dtype != "fp32":
+        return kh.Contract(accum=F16, decisions=_F16_DECISIONS + (
+            "RUSKIN_F16 enables fp16 accumulation in cuBLAS on sm_80+: GEMMs accumulate in fp16",
+            "RUSKIN_F16: frozen weights are dequantized to fp16"))
+    return kh.Contract(decisions=(_DEQ_DECISION,))
 
 
 # ------------------------------------------------------------------------------------------------- specs
@@ -555,24 +660,24 @@ _RES = ("x", "w")
 
 KERNEL_SPECS: list[KernelSpec] = [
     KernelSpec("rmsnorm", _rms_inputs, _rms_fn, _rms_ref, dims={"N": _ROWS, "H": Dim(1, 16384)},
-               mixed={"w": ("fp32", "bf16", "fp16")}, grads=("x",), layout=_RES, accum=(F32, "H"), train=True,
+               mixed={"w": ("fp32", "bf16", "fp16")}, grads=("x",), layout=_RES, train=True,
                notes="w is frozen by design (no gradient)."),
     KernelSpec("grouped_rmsnorm", _grms_inputs, _grms_fn, _grms_ref,
                dims={"N": _ROWS, "G": Dim(1, 8), "D": Dim(1, 4096)}, mixed={"w": ("fp32", "bf16")}, grads=("x",),
-               layout=_RES, accum=(F32, "D"), invalid=_grms_invalid, train=True),
+               layout=_RES, invalid=_grms_invalid, train=True),
     KernelSpec("hc_gate_mix", _gate_mix_inputs, _gate_mix_fn, _gate_mix_ref, dims={"N": _ROWS, "D": Dim(1, 4096)},
                variants={"HC": (1, 2, 3, 4)}, mixed={"gate": ("fp32", "bf16")}, grads=("rn", "gate"),
                layout=("rn", "gate"), train=True),
     KernelSpec("hc_combine", _combine_hc_inputs, _combine_hc_fn, _combine_hc_ref, dims={"N": _ROWS, "D": Dim(1, 4096)},
                variants={"HC": (1, 2, 3, 4)}, mixed={"s": ("fp32", "bf16"), "y": ("fp32", "bf16")},
-               grads=("r", "y", "s"), layout=("r", "y", "s"), accum=(F32, "D"), train=True),
+               grads=("r", "y", "s"), layout=("r", "y", "s"), train=True),
     KernelSpec("moe_combine", _combine_inputs, _combine_fn, _combine_ref, dims={"N": _ROWS, "H": Dim(1, 8192)},
                variants={"k": (1, 2, 4, 8), "weighted": (True, False), "scaled": (False, True), "out": (False, True)},
-               mixed={"w": ("fp32", "bf16")}, layout=("rows", "pos", "w", "scale"), accum=(F32, 8)),
+               mixed={"w": ("fp32", "bf16")}, layout=("rows", "pos", "w", "scale")),
     KernelSpec("f16_mm_scaled", _mm_scaled_inputs, _mm_scaled_fn, _mm_scaled_ref,
                dims={"M": Dim(0, 1024), "K": Dim(1, 4096), "N": Dim(1, 2048)}, dtypes=("bf16", "fp16", "fp32"),
                variants={"trans": (True, False), "out": ("bf16", "fp32"), "fp16_acc": (False, True)},
-               layout=("a",), accum=_mm_scaled_accum),
+               layout=("a",), contract=_mm_scaled_contract),
     KernelSpec("act_quant_fp8", _fp8_inputs, _fp8_fn, _fp8_ref, dims={"N": _ROWS, "H": Dim(1, 8192)},
                layout=("x",), compare=_fp8_compare,
                requires=lambda: None if torch.cuda.get_device_capability() >= (8, 9) else "fp8 Triton path needs sm_89+"),
@@ -584,22 +689,22 @@ KERNEL_SPECS: list[KernelSpec] = [
     KernelSpec("qgemm", _qgemm_inputs, _qgemm_fn, _qgemm_ref,
                dims={"experts": Dim(1, 6), "n": Dim(0, 300), "R": Dim(64, 1024, 64), "K": Dim(256, 2048, 256)},
                variants={"qtype": ("Q4_K", "Q6_K", "IQ4_XS"), "trans": (True, False)}, layout=("x",),
-               strided="either", accum=(F32, "K")),
+               strided="either", contract=kh.Contract(decisions=(_DEQ_DECISION,))),
     KernelSpec("head_loss", _head_inputs, _head_fn, _head_ref,
                dims={"N": Dim(1, 384), "H": Dim(32, 1024, 32), "V": Dim(1, 40000)},
                variants={"qtype": _HEAD_Q, "chunk": (16384, 4093, 61, 1), "softcap": (0.0, 30.0),
                          "unpadded": (0, 7), "weights": ("pos", "signed")},
-               grads=("h",), layout=("h", "targets", "weights"), accum=(F32, "V"),
+               grads=("h",), layout=("h", "targets", "weights"), contract=_head_contract,
                train=True),
     KernelSpec("expert_act_bwd", _act_inputs, _act_bwd_fn, _act_bwd_ref, dims={"N": _ROWS, "I": Dim(1, 4096)},
                variants={"act": ("swiglu", "situ"), "scaled": (False, True), "out_fp32": (False, True)},
-               layout=("gu", "p"), accum=(F32, "I")),
+               layout=("gu", "p")),
     KernelSpec("expert_act_fwd", _act_inputs, _act_fwd_fn, _act_fwd_ref, dims={"N": _ROWS, "I": Dim(1, 4096)},
                variants={"act": ("swiglu", "situ"), "scaled": (False, True), "out_fp32": (False,)}, layout=("gu",)),
     KernelSpec("qlinear", _qlin_inputs, _qlin_fn, _qlin_ref,
                dims={"N": Dim(0, 512), "K": Dim(32, 2048, 32), "R": Dim(1, 1024)},
                variants={"qtype": ("Q8_0", "Q4_K", "Q6_K", "BF16"), "f16": (False, True)}, grads=("x",),
-               layout=("x",), accum=(F32, "K"), train=True),
+               layout=("x",), train=True, contract=_qlin_contract),
 ]
 
 
@@ -683,7 +788,7 @@ if _pref is not None:
         dtypes=("bf16", "fp32"), layout=("h",),
         variants={"beta": (0.1, 1.0, 10.0), "nll": (0.0, 0.5), "split": ("one", "rows", "odd"),
                   "ragged": (False, True), "ref_spread": (0.0, 5.0, 200.0)},
-        magnitudes=("normal", "large", "tiny", "zeros"), accum=(F32, "V")))
+        magnitudes=("normal", "large", "tiny", "zeros")))
 
 
 def _pref_train(case, impl):

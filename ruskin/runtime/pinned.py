@@ -49,11 +49,26 @@ class _Registered:
             pass
 
 
+def _empty_host_cache() -> None:
+    """Free the unused blocks PyTorch's caching host allocator holds (no public API in torch 2.14)."""
+    fn = getattr(torch._C, "_host_emptyCache", None)
+    if fn is not None:
+        fn()
+
+
 def pinned_bytes(nbytes: int) -> torch.Tensor:
     reg = _Registered(nbytes)
     t = reg.view[:nbytes]
     t._ruskin_pin = reg
     return t
+
+
+def copy_to_pinned(t: torch.Tensor, arena: "PinnedArena | None") -> torch.Tensor:
+    """Asynchronous copy of ``t`` into pinned host memory: the step's arena when given, else PyTorch's pinned
+    allocator (which keeps the block, rounded up to a power of two, for the life of the process)."""
+    out = arena.empty(t.shape, t.dtype) if arena is not None else torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+    out.copy_(t, non_blocking=True)
+    return out
 
 
 class PinnedArena:
@@ -63,6 +78,8 @@ class PinnedArena:
         self.buf: torch.Tensor | None = None
         self.cap = self.used = self.high = 0
         self.headroom = headroom
+        self.overflowed = 0  # bytes this step allocated past the arena (from PyTorch's pinned allocator)
+        self.overflows = 0  # steps whose activations outgrew the arena
 
     def reserve(self, nbytes: int):
         self.high = max(self.high, nbytes)
@@ -71,6 +88,13 @@ class PinnedArena:
     def reset(self):
         if self.high > self.cap:
             self.buf = None
+            if self.overflowed:
+                # the step's overflow tensors (freed by now) went to PyTorch's caching host allocator, which keeps them
+                # for good: cudaHostAlloc'd, power-of-two rounded and charged as shmem, outside any RAM budget. The
+                # arena is about to cover these bytes itself, so hand them back instead of holding them twice.
+                _empty_host_cache()
+                self.overflows += 1
+                self.overflowed = 0
             self.cap = int(self.high * (1 + self.headroom)) // 4096 * 4096 + 4096
             self.buf = pinned_bytes(self.cap)
         elif self.buf is not None:
@@ -85,6 +109,7 @@ class PinnedArena:
         self.high = max(self.high, start + n)
         if self.buf is None or start + n > self.cap:
             self.used = start + n
+            self.overflowed += n
             return torch.empty(shape, dtype=dtype, pin_memory=True)
         self.used = start + n
         return self.buf[start:start + n].view(dtype).view(shape)

@@ -1,7 +1,7 @@
 """Standalone GPU/CPU dequantization for ggml quantized tensors.
 
 Uses ruskin's standalone Triton kernels (``ruskin/kernels/dequant.py``) on CUDA — no FreeToken, tvm-ffi, or nvcc
-toolchain required — and ``gguf.quants.dequantize`` on CPU.
+toolchain required — and the vendored ``gguf.quants.dequantize`` (ruskin/third_party/gguf) on CPU.
 """
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ from .kernels.dequant import (
     Q5_K,
     Q6_K,
     Q8_0,
+    Q2_0,
     dequantize_cuda,
 )
 
@@ -38,7 +39,7 @@ __all__ = [
     "F32", "F16", "BF16",
     "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
     "IQ2_XXS", "IQ2_XS", "IQ3_XXS", "IQ4_NL", "IQ3_S", "IQ2_S", "IQ4_XS",
-    "MXFP4", "NVFP4",
+    "MXFP4", "NVFP4", "Q2_0",
     "BLOCK", "row_bytes", "dequantize",
 ]
 
@@ -69,8 +70,9 @@ def dequantize(raw: torch.Tensor, qtype: int, k: int, dtype: torch.dtype = torch
     raw2 = raw.contiguous().reshape(-1, rb)
     rows = raw2.shape[0]
     if not raw2.is_cuda:
-        import gguf
         import numpy as np
+
+        from .third_party import gguf
 
         arr = gguf.quants.dequantize(np.ascontiguousarray(raw2.numpy()), gguf.GGMLQuantizationType(qtype))
         res = torch.from_numpy(arr.reshape(rows, k).astype(np.float32)).to(dtype)

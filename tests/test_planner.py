@@ -432,3 +432,37 @@ def test_bench_disk_read_gbs_temp_and_existing_file(tmp_path):
 
 
 
+
+
+def _qfn_fp() -> ModelFootprint:
+    # Qwen3.8-Flash-Next UD-IQ3_XXS (48 layers, 512 experts top-10, hidden=2560, hc=4 -> stream=10240, 26.8 GiB PLE)
+    return ModelFootprint(
+        arch="qwen4exp",
+        n_layers=48,
+        n_accesses=48,
+        hidden=2560,
+        stream_dim=10240,
+        n_experts=512,
+        top_k=10,
+        expert_dim=640,
+        total_bytes=int(77.9 * GiB),
+        expert_bytes=int(46.84 * GiB),
+        expert_shard_bytes=int(46.84 * GiB),
+        dense_bytes=int(3.24 * GiB),
+        head_bytes=int(0.49 * GiB),
+        ple_bytes=int(26.82 * GiB),
+        slot_bytes=int(46.84 * GiB) // (48 * 512),
+        n_shards=4,
+    )
+
+
+def test_plans_fit_the_ram_budget_or_say_how_many_tokens_would():
+    fp = _qfn_fp()
+    fits = auto_plan(fp, HW_8GB_32RAM, preset="exact", max_ram_gb=18)
+    assert fits.ram_budget_gb == 18 and fits.ram_overcommit_gb() <= 0.25
+    # an explicit step past the budget (activations are stashed for the whole step) is returned flagged, not silently
+    big = auto_plan(fp, HW_8GB_32RAM, preset="exact", max_ram_gb=18, tokens_per_step=65536)
+    assert big.ram_overcommit_gb() > 0.25 and big.est_act_ram_gb > 0
+    fit = big.max_fitting_tokens_per_step()
+    assert 16384 <= fit < 65536
+    assert auto_plan(fp, HW_8GB_32RAM, preset="exact", max_ram_gb=18, tokens_per_step=fit).ram_overcommit_gb() <= 0.25

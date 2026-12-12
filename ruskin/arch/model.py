@@ -19,7 +19,7 @@ from ..kernels.qgemm import tf32_enabled
 from ..kernels.act_quant import FORMATS as ACT_FORMATS, pack_act, unpack_act
 from ..kernels.f16 import check_fp16_range, mm_scaled, rowscale16, unscale
 from ..runtime.dense_offload import DenseOffload
-from ..runtime.pinned import PinnedArena
+from ..runtime.pinned import PinnedArena, copy_to_pinned
 from . import layers as ruskin_layers
 from .inkling2 import Inkling2Layer, depth_attention, depth_normalized
 from .layers import DecoderLayer, ExpertProvider, QWeight, rms_norm
@@ -291,9 +291,10 @@ class HeadLossFn(torch.autograd.Function):
             W = ggml.dequantize(raw[v0:v1], head.qtype, head.k, wdt)
             z_raw = unscale(h16 @ W.t(), inv, torch.float32) if f16 else _head_mm(hf, W, lp)
             if softcap > 0.0:
-                th = torch.tanh(z_raw / softcap)
-                z = th * softcap
-                g32 = _ce_grad(z, lse, targets, weights, v0, torch.float32) * (1.0 - th * th)
+                zs = z_raw / softcap
+                z = torch.tanh(zs) * softcap
+                # 1 - tanh^2 as 1 / cosh^2: no cancellation for saturated logits
+                g32 = _ce_grad(z, lse, targets, weights, v0, torch.float32) * torch.cosh(zs).reciprocal().square()
                 if f16:
                     dh += mm_scaled(g32, W, False, torch.float32)
                 elif lp:
@@ -383,9 +384,7 @@ class Timer:
 
 
 def _copy_pinned(t: torch.Tensor, arena: PinnedArena | None) -> torch.Tensor:
-    out = arena.empty(t.shape, t.dtype) if arena is not None else torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
-    out.copy_(t, non_blocking=True)
-    return out
+    return copy_to_pinned(t, arena)
 
 
 def _to_host(x, act_device, arena: PinnedArena | None = None, act_quant: str = "bf16"):
@@ -930,6 +929,7 @@ def layer_major_step(model: Model, inputs: list, loss_grad, provider=None, act_d
             layer.mlp.skip_expert_forward = False
             layer.mlp.plans = None
             layer.mlp.record_used = None
+            layer.host_arena = None
         ruskin_layers.GRAD_ROW_MASK[0] = None
 
 
@@ -940,6 +940,9 @@ def _layer_major_step(model, inputs, loss_grad, provider, act_device, timer, bat
     dev = model._device
     for layer in L:
         layer.mlp.plans = {} if batched_ffn else None
+        # host copies a layer keeps for its backward (Qwen4's _hc_y) go in the step's arena: exact-size, budgeted, and
+        # reset with the step (the finally above clears this, so eval forwards never bump the arena)
+        layer.host_arena = model.act_arena
     acts, mids, used, last, bwd_used = _forward_phase(model, inputs, provider, act_device, timer, True, batched_ffn, masks,
                                                       keep_mids=not (batched_ffn and recompute_mids), keep_from=stop_layer,
                                                       act_quant=act_quant)

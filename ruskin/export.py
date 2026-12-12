@@ -13,7 +13,9 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from gguf import GGUFReader, GGUFWriter, Keys
+from gguf import GGUFWriter, Keys
+
+from .third_party.gguf import GGUFReader  # reads every ggml type the base may use (PyPI gguf lags: no Q2_0)
 from safetensors.torch import load_file as load_safetensors, save_file as save_safetensors
 
 from .gguf_file import ARCH_ALIASES
@@ -141,7 +143,8 @@ def export_gguf_lora(
     m = re.fullmatch(r"(.*)-(\d{5})-of-(\d{5})\.gguf", base_path.name)
     if m:
         shard_paths = [base_path.with_name(f"{m[1]}-{k:05d}-of-{m[3]}.gguf") for k in range(1, int(m[3]) + 1)]
-        readers = [GGUFReader(str(p)) for p in shard_paths if p.exists()]
+        # shard 1 is ``base``: parse it once (its metadata holds the vocab, the bulk of a reader's memory)
+        readers = [base if p == base_path else GGUFReader(str(p)) for p in shard_paths if p.exists()]
     else:
         readers = [base]
     shapes = {t.name: [int(x) for x in t.shape] for r in readers for t in r.tensors}
