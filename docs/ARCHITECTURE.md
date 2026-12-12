@@ -42,15 +42,22 @@ Dense weights (`DenseOffload`) and AdamW optimizer moments (`OffloadAdamW`) can 
 
 ---
 
-## 4. Consumer GeForce FP16-Accumulate GEMMs (`ruskin/kernels/f16.py`)
+## 4. Precision: QLoRA on GGUF weights, BF16 or FP16 compute (`ruskin/kernels/f16.py`, `ruskin/precision.py`)
 
-Consumer GeForce GPUs (RTX 30/40/50 series) run BF16/FP16 with FP32 accumulation at half the tensor-core rate of FP16 accumulation. When `use_f16=True` (enabled automatically when `ruskin bench` measures `> 1.25×` FP16-acc speedup—typical on consumer GeForce GPUs, disabled on A100/H100/B200 and power-capped 72W datacenter Ada cards like the NVIDIA L4, where measured BF16 is **71.9 TFLOPS** vs. **81.7 TFLOPS** FP16-acc, only `1.14×`), `ruskin` scales each row of the activation operand by an exact power of two into `[1, 2)` via a fused Triton kernel (`rowscale16`), executes the frozen-weight matmul with FP16 accumulation, and unscales the output—giving **~1.7–1.9× GEMM throughput** with overflow guards (`check_fp16_range`).
+`ruskin` is a QLoRA engine. The frozen base weights stay in their GGUF quantization (e.g. 3-bit `IQ3_XXS`, 4-bit `IQ4_XS`) and are dequantized on the GPU only for the matmul; only the LoRA adapters are trained, in FP32 master weights. "BF16" or "FP16" in `ruskin` output names the **compute** precision of those matmuls, never the precision of the base weights.
+
+Two compute modes exist:
+
+- **BF16 with FP32 accumulation** (default).
+- **FP16 with FP16 accumulation** (`--f16`). Consumer GeForce GPUs (RTX 30/40/50) run FP16-accumulate tensor-core GEMMs at up to twice the BF16/FP32-accumulate rate. `ruskin` scales each row of the activation operand by an exact power of two into `[1, 2)` (`rowscale16`), runs the frozen-weight matmul in FP16, and unscales the output, with overflow guards (`check_fp16_range`). Turing (`sm_75`) has no BF16 tensor cores and always uses this path with FP32 accumulation.
+
+FP16 accumulation is less accurate, so a faster step does not imply a better run. The planner picks FP16 only when its measured speedup `s` beats the extra tokens `k` it needs to reach BF16's eval loss, with a bias toward BF16: **FP16 iff `s > 1.1·k`** (`RUSKIN_F16_MARGIN` sets the 1.1). `k` comes from `ruskin precision-probe`, which trains two short arms (BF16 and FP16) on the same data, fits `loss = a − b·ln(tokens)` to each eval curve, and reads off the token multiplier at the planned run length. Without a probe for the model and preset, the planner uses BF16. `RUSKIN_F16_ACC=0` keeps FP16 operands but accumulates in FP32 on Ampere and newer too. It is a diagnostic, not a setting: on Qwen4-35B (`fast`, RTX 4060 Laptop) it ran 7% slower than BF16 and reached the same loss, while FP16-acc ran 6% faster than BF16. End-to-end gains are far below the 2× GEMM ratio, so the frozen-weight GEMMs are only a modest share of each step on this setup.
 
 ---
 
 ## 5. Activation Offload Compression (`ruskin/kernels/act_quant.py`)
 
-Forward computation always runs in exact BF16 on the GPU. Only layer-boundary activations copied to pinned host RAM are optionally compressed:
+Forward computation runs on the GPU in the compute precision above (BF16 by default) on the dequantized weights. Only layer-boundary activations copied to pinned host RAM are optionally compressed:
 - `bf16` (2.00 B/elem): lossless identity.
 - `fp8` (1.001 B/elem): per-row absmax `float8_e4m3fn` + FP32 scale.
 - `int4` (0.531 B/elem): 64-point orthonormal Walsh-Hadamard transform (FWHT) + symmetric signed INT4 + FP16 group scale (`3.76×` RAM savings, critical for Qwen4's `stream_dim=8192` and 397B's 60-layer activation stack).

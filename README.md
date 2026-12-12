@@ -5,7 +5,7 @@
 
 **Fine-tune a 397B parameter MoE model on your laptop, fast.**
 
-**Ruskin** (`ruskin`) is a LoRA fine-tuning engine that trains Qwen4-35B-A3B, Inkling 2 Mini, Qwen3.8-Flash-Next, and **Qwen3.5-397B-A17B** on a **6–8 GB VRAM laptop GPU** or **free-tier Colab T4**, direct from GGUF and fast enough for practical use. Ruskin inspects your GGUF and hardware (VRAM, system/cgroup RAM, GPU architecture, cached disk/PCIe benchmarks), automatically places experts across **GPU VRAM → pinned RAM → page cache → NVMe (`io_uring` `O_DIRECT`)**, saves safe `adapter.safetensors` weights, and auto-exports GGUF LoRA adapters (`adapter.gguf`) ready to serve immediately in **RuskInfer** (`ruskinfer`) (and `llama.cpp` / Ollama for supported architectures).
+**Ruskin** (`ruskin`) is a QLoRA fine-tuning engine that trains Qwen4-35B-A3B, Inkling 2 Mini, Qwen3.8-Flash-Next, and **Qwen3.5-397B-A17B** on a **6–8 GB VRAM laptop GPU** or **free-tier Colab T4**, direct from GGUF and fast enough for practical use. The base weights stay frozen in their GGUF quantization (e.g. 3–4-bit `IQ3_XXS` / `IQ4_XS`) and are dequantized on the GPU only for the matmul; the computation runs in BF16 (or FP16 where it measurably pays off), and only the LoRA adapters are trained, so every run is QLoRA-style training on quantized weights, not BF16 full-precision training. Ruskin inspects your GGUF and hardware (VRAM, system/cgroup RAM, GPU architecture, cached disk/PCIe benchmarks), automatically places experts across **GPU VRAM → pinned RAM → page cache → NVMe (`io_uring` `O_DIRECT`)**, saves safe `adapter.safetensors` weights, and auto-exports GGUF LoRA adapters (`adapter.gguf`) ready to serve immediately in **RuskInfer** (`ruskinfer`) (and `llama.cpp` / Ollama for supported architectures).
 
 ---
 
@@ -150,9 +150,9 @@ For mainline architectures (`qwen35moe`, `qwen3moe`, `qwen3next`), `adapter.gguf
 - **Zero-dependency standalone Triton dequantization**: Bit-exact (`max_abs_err == 0.0` vs `gguf.quants`) GPU dequantization for all 19 GGML quant formats (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ4_NL`, `IQ3_S`, `IQ2_S`, `IQ4_XS`, `MXFP4`, `NVFP4`).
 - **Hardware-aware auto-planner (`ruskin plan` + `ruskin bench`)**: Measures your actual GPU TFLOPS (BF16 vs FP16-acc), PCIe H2D bandwidth, and disk read speed, respects Linux cgroup container memory limits, and picks safe, high-throughput tiers automatically.
 - **Three quality/speed presets**:
-  - `--preset exact` — mathematically lossless full-depth training.
+  - `--preset exact` — full-depth training with no approximations beyond the quantized base itself (every routed expert, every layer, full backprop).
   - `--preset fast` — full-depth near-lossless training (cuts PCIe/NVMe traffic 60–70% with `< +0.01` eval loss delta).
-  - `--preset turbo` — prefix-cached upper-half suffix training for rapid multi-epoch iteration.
+  - `--preset turbo` — prefix-cached upper-half suffix training: the highest tok/s, but only the upper half of the layers learns (see the fixed-time comparison below).
 
 ---
 
@@ -177,6 +177,12 @@ For mainline architectures (`qwen35moe`, `qwen3moe`, `qwen3next`), `adapter.gguf
 |---|---|---:|---:|---:|---:|---|
 | **Qwen4-35B-A3B** (`UD-IQ4_XS`, 30 GiB incl. PLE) | RAM page cache + disk PLE | **450 tok/s** | **680–720 tok/s** | **1,770–2,118 tok/s** | 4.2–6.1 GiB | **Measured** |
 | **Qwen3.5-397B-A17B** (`UD-IQ3_S`, 138 GB experts) | NVMe `io_uring` `O_DIRECT` | **156 tok/s** | **161–220 tok/s** | **256–339 tok/s** | 5.9–6.5 GiB | **Measured** |
+| **Qwen3.8-Flash-Next** (`UD-IQ3_XXS`, 77.9 GiB incl. 26.8 GiB PLE) | NVMe `io_uring` `O_DIRECT` + 4.5–7.9 GiB HostTier | **197 tok/s** | **468 tok/s** | **923 tok/s**² | 5.2–6.7 GiB | **Measured** |
+
+² *Qwen3.8-Flash-Next: gsm8k, ~16.3k tokens/step, `--max-len 512`, BF16 compute, mean of steps 5–12. Read these numbers with three caveats:*
+- *The frozen weights are the 3-bit `IQ3_XXS` GGUF, dequantized on the fly; only the computation is BF16. This is QLoRA-style training on quantized weights, not BF16 training. Of the 77.9 GiB, 26.8 GiB is the per-layer-embedding table, which is looked up per token, not streamed.*
+- *`exact` reads ~92 GB per step from NVMe (drive-bound at ~1.4 GB/s); `fast` reads 17.5 GB; `turbo` reads none after step 2 once its working set is in the host cache.*
+- *`turbo`'s tok/s excludes the one-time prefix-cache pass over layers 0–23 (113 s for 359 examples; it scales with the dataset). Each turbo step also backpropagates through only about half the tokens (`sel_bp=0.5`), 6 of the 10 routed experts per token (`train_topk=6`), and the upper 24 of 48 layers. The prefix cache is tied to the dataset: training on a different dataset rebuilds it.*
 
 Reproducing the **Qwen3.5-397B-A17B (156 tok/s on 8 GB VRAM)** run:
 ```bash
@@ -189,6 +195,22 @@ ruskin train \
   --out runs/qwen397b_exact
 ```
 *(NVMe streaming reads ~130–200 GB per step; note that SSD **reads** do not consume flash write endurance / TBW, though sustained reads will warm the drive — `ruskin` prints live NVMe temperature and read GB per step.)*
+
+### Preset quality at fixed wall time (Qwen4-35B-A3B, RTX 4060 Laptop)
+
+20 minutes per preset on gsm8k (7,473 examples), BF16 compute, eval loss on 128 held-out test problems with full routing; the 20 minutes include model load and turbo's prefix-cache build. Each adapter was then served on the full model by RuskInfer and scored on 300 other held-out problems.
+
+| Preset | tok/s | Tokens in 20 min | Final eval loss | gsm8k accuracy | `#### N` answer format |
+|---|---:|---:|---:|---:|---:|
+| *(base model)* | | | 0.747 | 91.7% | 0% |
+| `exact` | 473 | 574k | 0.337 | 92.3% | 99.7% |
+| `fast` | 766 | 905k | **0.335** | 90.3% | 99.7% |
+| `turbo` (first run: 11 min prefix build) | 1,671 | 872k | 0.379 | 90.3% | 99.0% |
+| `turbo` (prefix cache reused) | 1,663 | 1.97M | 0.357 | 93.3% | 100% |
+
+- `fast` reaches the lowest loss and leads at every point in time. `turbo` sees 2.2× more tokens with a reused cache and still trails: training only the upper layers flattens its curve near 0.36.
+- All adapters, turbo's included, work on the full model in inference: they learn the answer format, and their accuracy differences are not significant (paired McNemar, every p > 0.06). The base model already solves ~92% of gsm8k, so this task measures format learning more than reasoning gains.
+- With the GPU's BF16 rate at half its FP16-acc rate (RTX 40 GeForce), FP16-acc compute ran 6% faster than BF16 on `fast` and reached a similar final loss (0.332 vs 0.335). FP16 storage with FP32 accumulation ran 7% slower than BF16 at the same loss, so it is not offered as a setting.
 
 ### Google Colab L4 — 22.0 GiB VRAM, 53.0 GiB RAM, 12 vCPUs, Ada `sm_89` 72W
 
@@ -203,7 +225,7 @@ ruskin train \
 ¹ *On 22.0 GiB L4 VRAM, `Inkling-2-Mini-UD-Q4_K_XL` used `--reserve-gb 4.5` (`exact`) and `--reserve-gb 6.0` (`fast`). All three models converged cleanly on held-out eval (`Qwen4 fast`: loss `2.582 → 2.059`, acc `55.1% → 59.3%`; `Inkling 2 fast`: loss `2.294 → 1.954`, acc `57.4% → 60.1%`; `Qwen3.5-397B turbo`: loss `2.756 → 2.138`, acc `53.1% → 58.4%`).*
 
 > **L4 Hardware, Cloud Disk & Serving Takeaways:**
-> - **Native BF16 under 72W TDP**: `ruskin bench` measured **71.9 TFLOPS** BF16 vs. **81.7 TFLOPS** FP16-acc (`1.14×` ratio due to L4's 72W power cap), so the planner automatically keeps `auto_f16=False` (native BF16) while enabling fused `flash-linear-attention` (`fla`) via L4's 99 KiB shared memory.
+> - **BF16 compute under 72W TDP**: `ruskin bench` measured **71.9 TFLOPS** BF16 vs. **81.7 TFLOPS** FP16-acc (`1.14×` ratio due to L4's 72W power cap), so the planner keeps BF16 compute (no FP16-acc) while enabling fused `flash-linear-attention` (`fla`) via L4's 99 KiB shared memory.
 > - **Local NVMe vs. Colab Cloud SSD**: On `Qwen3.5-397B` `exact`/`fast`, the 8 GB RTX 4060 Laptop (156 / 161–220 tok/s) still outperforms Colab L4 (40.8 / 76.7 tok/s) because local consumer NVMe sustains **1.6 GB/s**, whereas Colab's `/content` disk drops from ~3.6–5.0 GB/s hypervisor-cached bursts to a **~0.38–0.46 GB/s** GCP Persistent Disk ceiling on sustained 107 GiB cold reads.
 > - **End-to-end LoRA serving on L4 (`ruskinfer`)**: `Inkling-2-Mini` (`UD-Q4_K_XL`, `fused` 100% GPU) served at **41.9–42.0 tok/s** decode (zero LoRA overhead) and **1,611–1,980 tok/s** prefill on ~1.8k-token prompts; `Qwen4-35B-A3B` (`UD-IQ4_XS`, `--moe-strategy hybrid --moe-cache-auto --moe-prefill-hit-d2d`) served at **49.4–57.0 tok/s** decode and **723–2,347 tok/s** prefill.
 
@@ -228,7 +250,7 @@ ruskin train \
 | **15 GB VRAM + 13 GB RAM** (Colab Free T4, `sm_75`) | Cloud SSD `O_DIRECT` (`turbo`: 100% GPU pool) | Cloud SSD `O_DIRECT` + 2 GB HostTier | Cloud SSD `O_DIRECT` streaming (BF16+FP16-TC) | **Measured** |
 | **16 GB VRAM + 64 GB RAM** | Pinned-RAM experts + RAM-resident PLE | Pinned-RAM experts (zero-copy H2D) | NVMe + large GPU/host cache | *Planned / extrapolated* |
 | **22–32 GB VRAM + 53–64+ GB RAM** (Colab L4 / RTX 4090) | **100% GPU-resident** (`exact`/`turbo`) · pinned RAM + RAM PLE (`fast`) | Pinned-RAM experts (`60–66%` GPU pool on 22G L4; 100% on 24–32G) | Cloud SSD / NVMe + 17–24 GB HostTier + GPU pool | **Measured (L4)** |
-| **80–96+ GB H100/A100/Blackwell + 256 GB RAM** | 100% GPU-resident, native BF16 | 100% GPU-resident, native BF16 | Pinned-RAM full GGUF, native BF16 | *Planned (Blackwell queued)* |
+| **80–96+ GB H100/A100/Blackwell + 256 GB RAM** | 100% GPU-resident, BF16 compute | 100% GPU-resident, BF16 compute | Pinned-RAM full GGUF, BF16 compute | *Planned (Blackwell queued)* |
 
 ---
 
