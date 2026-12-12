@@ -118,6 +118,22 @@ def _open_direct(path: str) -> int:
 
 
 class HostTier:
+    @staticmethod
+    def compute_slot_bytes(g: GGUFModel, layers) -> int:
+        """Pure-metadata calculation of the 4K-aligned host slot size (avoids opening fds or allocating pinned RAM)."""
+        region = [0, 0, 0]
+        for l in layers:
+            merged_gu = g.has(f"blk.{l}.ffn_gate_up_exps")
+            for j, proj in enumerate(("gate", "up", "down")):
+                if merged_gu and proj in ("gate", "up"):
+                    t = g.tensors[f"blk.{l}.ffn_gate_up_exps.weight"]
+                    per = (int(t.n_bytes) // int(t.shape[2])) // 2
+                else:
+                    t = g.tensors[f"blk.{l}.ffn_{proj}_exps.weight"]
+                    per = int(t.n_bytes) // int(t.shape[2])
+                region[j] = max(region[j], (per + 2 * ALIGN - 1) // ALIGN * ALIGN)
+        return sum(region)
+
     def __init__(self, g: GGUFModel, layers, n_slots: int, threads: int = 8):
         self.path = g.path
         self.fds = {p: _open_direct(p) for p in g.shards}

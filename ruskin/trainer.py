@@ -472,6 +472,17 @@ def run_train(cfg: TrainConfig) -> dict:
     torch.cuda.set_device(dev_idx)
     dev = torch.device("cuda", dev_idx)
 
+    # Optional hard CUDA allocator cap (e.g. RUSKIN_ENFORCE_VRAM_CAP=1 with --max-vram-gb 6.0)
+    # for simulating smaller GPUs under a real physical OOM ceiling.
+    from ._env import env_bool, env_float
+    if env_bool("ENFORCE_VRAM_CAP", False):
+        cap_gb = cfg.max_vram_gb if cfg.max_vram_gb > 0 else env_float("MAX_VRAM_GB", 0.0)
+        if cap_gb > 0:
+            _, total_b = torch.cuda.mem_get_info(dev_idx)
+            frac = max(0.1, min(1.0, (cap_gb * (1 << 30)) / max(1, total_b)))
+            torch.cuda.set_per_process_memory_fraction(frac, dev_idx)
+            print(f"note: enforcing hard CUDA VRAM cap of {cap_gb:.2f} GiB ({frac:.1%} of {total_b / (1 << 30):.2f} GiB)", flush=True)
+
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     out = Path(cfg.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
@@ -547,9 +558,14 @@ def run_train(cfg: TrainConfig) -> dict:
     target_tps = cfg.tokens_per_step or plan.tokens_per_step
     examples_per_step = cfg.examples or max(1, min(len(train), round(target_tps / max(1.0, mean_len))))
     sorted_lens = sorted((len(t[0]) for t in train), reverse=True)
+    # Prevent random long-sequence batches from spiking far past planned tokens_per_step (which overflows
+    # PinnedArena and triggers CUDA expandable_segments retries) when the user did not fix --examples or --max-step-tokens.
+    effective_max_step_tokens = cfg.max_step_tokens
+    if effective_max_step_tokens <= 0 and cfg.examples <= 0 and target_tps > 0:
+        effective_max_step_tokens = max(target_tps, int(round(target_tps * 1.15)))
     worst_step_tokens = sum(sorted_lens[:examples_per_step])
-    if cfg.max_step_tokens > 0:
-        worst_step_tokens = min(worst_step_tokens, max(cfg.max_step_tokens, sorted_lens[0]))
+    if effective_max_step_tokens > 0:
+        worst_step_tokens = min(worst_step_tokens, max(effective_max_step_tokens, sorted_lens[0]))
     extra_step_res_gb = _extra_step_reserve_gb(
         worst_step_tokens, plan.tokens_per_step, g.config.stream_dim, g.config.hidden, hw.vram_total_gb
     )
@@ -704,11 +720,9 @@ def run_train(cfg: TrainConfig) -> dict:
 
     host = None
     if host_cache_gb > 0:
-        h0 = HostTier(g, layers, n_slots=1, threads=cfg.disk_threads)
-        hsb = h0.slot_bytes
-        h0.close()
-        host = HostTier(g, layers, n_slots=max(c.top_k * 2, int(host_cache_gb * 1e9 // hsb)), threads=cfg.disk_threads)
-        print(f"host tier: {host.n_slots} slots ({host.nbytes / 1e9:.1f} GB pinned, "
+        hsb = HostTier.compute_slot_bytes(g, layers)
+        host = HostTier(g, layers, n_slots=max(c.top_k * 2, int(host_cache_gb * (1 << 30) // max(1, hsb))), threads=cfg.disk_threads)
+        print(f"host tier: {host.n_slots} slots ({host.nbytes / (1 << 30):.1f} GiB pinned, "
               f"{host.n_slots / c.n_experts:.1f} layers)", flush=True)
 
     provider = StreamingExperts(g, layers, n_slots=n_slots, device=dev, host=host, pin_gguf=pin_gguf)
@@ -765,10 +779,13 @@ def run_train(cfg: TrainConfig) -> dict:
         per_layer = 1 if recompute_mids else 2
         bpe = {"bf16": 2.0, "fp8": 1.005, "int4": 0.54}[act_quant]
         n_act_layers = len(g.config.schedule()) if g.config.arch == "inkling2_loop" else len(layers)
-        step_tok = examples_per_step * mean_len
-        # measured on Qwen3.8-Flash-Next (16.5k tok/step): the unpadded estimate is within 3% of the arena's high-water
-        # mark, so pad 5% (PinnedArena adds 10% headroom; a longer step grows it and the overflow is released)
+        # Pre-size from the capped worst-case step tokens so variable-length steps do not overflow mid-run.
+        step_tok = max(examples_per_step * mean_len, float(worst_step_tokens)) if effective_max_step_tokens > 0 else examples_per_step * mean_len
         est = int((per_layer * n_act_layers + 2) * c.stream_dim * bpe * 1.05 * step_tok) if act_device == "cpu" else 0
+        if g.config.arch == "inkling2_loop" and act_device == "cpu":
+            # Looped Inkling 2 also stashes depth-attention block tensors in the step arena.
+            n_depth_blks = len(layers) // 6 + 3
+            est += int(n_depth_blks * c.hidden * bpe * 1.05 * step_tok)
         if g.config.arch == "qwen4exp":  # each layer keeps its MoE output [T, hidden] bf16 on host for backward (_hc_y)
             est += int(len(layers) * c.hidden * 2 * 1.05 * step_tok)
         if est > 0:
@@ -853,7 +870,7 @@ def run_train(cfg: TrainConfig) -> dict:
     last_rec = {}
     try:
         for step in range(start, total_steps + 1):
-            batch_indices, pos = _select_step_batch(train, order, pos, examples_per_step, cfg.max_step_tokens)
+            batch_indices, pos = _select_step_batch(train, order, pos, examples_per_step, effective_max_step_tokens)
             batch = [train[i] for i in batch_indices]
 
             max_oom_retries = 3
