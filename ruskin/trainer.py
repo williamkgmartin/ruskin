@@ -246,13 +246,16 @@ def _extra_step_reserve_gb(
     stream_dim: int,
     hidden: int,
     vram_total_gb: float,
+    sel_bp: float = 0.5,
 ) -> float:
     """Extra VRAM cushion when variable-length dataset batches can exceed ``planned_tokens_per_step``."""
     extra_toks = max(0, worst_step_tokens - planned_tokens_per_step)
     if extra_toks <= 0:
         return 0.0
-    # Live layer-boundary activations/grads + MoE/allocator drift proportional to tail token excess
-    extra_bytes = extra_toks * (10 * stream_dim + 4 * hidden) * 1.25
+    # Live layer-boundary activations/grads + MoE/allocator drift proportional to tail token excess. Peak VRAM
+    # grows ~1.6x faster per token under full backprop (Qwen4 exact vs fast: 2.15 vs 1.38 GiB per 16k tokens).
+    bwd_scale = 1.0 + 0.6 * max(0.0, min(1.0, sel_bp) - 0.5)
+    extra_bytes = extra_toks * (10 * stream_dim + 4 * hidden) * 1.25 * bwd_scale
     extra_gb = extra_bytes / (1 << 30)
     if vram_total_gb > 0 and vram_total_gb <= 10.0:
         # On 8 GB cards, allocator fragmentation amplifies tail-batch spikes; add a small floor.
@@ -576,7 +579,8 @@ def run_train(cfg: TrainConfig) -> dict:
     if effective_max_step_tokens > 0:
         worst_step_tokens = min(worst_step_tokens, max(effective_max_step_tokens, sorted_lens[0]))
     extra_step_res_gb = _extra_step_reserve_gb(
-        worst_step_tokens, plan.tokens_per_step, g.config.stream_dim, g.config.hidden, hw.vram_total_gb
+        worst_step_tokens, plan.tokens_per_step, g.config.stream_dim, g.config.hidden, hw.vram_total_gb,
+        sel_bp=sel_bp if sel_bp > 0 else 1.0,
     )
     if cfg.steps > 0:
         total_steps = cfg.steps
@@ -601,15 +605,25 @@ def run_train(cfg: TrainConfig) -> dict:
             + (f"use --tokens-per-step {fit} or less" if fit >= 1024 else "no tokens-per-step fits: raise --max-ram-gb")
             + " (it would be OOM-killed mid-run)"
         )
+    budget_run = cfg.time_budget_min > 0 and cfg.steps <= 0
+    if budget_run:
+        # the step count is open-ended: scale the estimate to the steps that fit in the budget
+        per_step_s = est_s / max(1, total_steps)
+        fit_steps = max(1, int(cfg.time_budget_min * 60.0 / max(1e-6, per_step_s)))
+        est_disk_gb = est_disk_gb / max(1, total_steps) * fit_steps
+        est_s = cfg.time_budget_min * 60.0
+        steps_str = f"until {cfg.time_budget_min:g} min (~{fit_steps} steps est)"
+    else:
+        steps_str = f"{total_steps} steps"
     print(f"Dataset  : {len(train)} train (mean {mean_len:.0f} tok, loss_on={cfg.loss_on}), {len(test)} eval | "
-          f"{examples_per_step} ex/step (~{examples_per_step * mean_len:.0f} tok/step) x {total_steps} steps", flush=True)
-    if est_disk_gb >= 1000.0:
-        disk_msg = f" | est SSD reads ~{est_disk_gb / 1000.0:.2f} TB (NVMe streaming; reads do not consume flash write endurance)"
+          f"{examples_per_step} ex/step (~{examples_per_step * mean_len:.0f} tok/step) x {steps_str}", flush=True)
+    if est_disk_gb >= 1024.0:
+        disk_msg = f" | est SSD reads ~{est_disk_gb / 1024.0:.2f} TiB (NVMe streaming; reads do not consume flash write endurance)"
     elif est_disk_gb >= 1.0:
         disk_msg = f" | est SSD reads ~{est_disk_gb:.0f} GiB"
     else:
         disk_msg = ""
-    print(f"Estimate : ~{format_duration(est_s)} wall time{disk_msg}", flush=True)
+    print(f"Estimate : ~{format_duration(est_s)} wall time{' (time budget)' if budget_run else ''}{disk_msg}", flush=True)
 
     run_t0 = time.perf_counter()
     saved_args = {
@@ -912,7 +926,7 @@ def run_train(cfg: TrainConfig) -> dict:
             batch_indices, pos = _select_step_batch(train, order, pos, examples_per_step, effective_max_step_tokens)
             batch = [train[i] for i in batch_indices]
 
-            max_oom_retries = 3
+            max_oom_retries = 4
             for oom_attempt in range(max_oom_retries + 1):
                 micros, micro_ex_ids = make_indexed_step(batch, batch_indices, tokens_per_micro, pad, cfg.token_mean, cfg.micro_cost)
                 step_inputs = ([train_cache.load_microbatch(ex_ids) for ex_ids in micro_ex_ids]
@@ -1010,7 +1024,26 @@ def run_train(cfg: TrainConfig) -> dict:
                     gc.collect()
                     torch.cuda.empty_cache()
                     max_micro_rows = max(mb.ids.shape[0] for mb in micros)
-                    if max_micro_rows > 1 and tokens_per_micro > 1:
+                    step_tok = sum(len(ex[0]) for ex in batch)
+                    if oom_attempt >= 1 and len(batch) > 1 and target_tps > 0 and step_tok > target_tps:
+                        # Step-wide tensors ([step tokens, stream]) don't shrink with tokens_per_micro: after one
+                        # micro halving, drop this step's longest examples down to the planned step size.
+                        order_by_len = sorted(range(len(batch)), key=lambda j: len(batch[j][0]))
+                        keep, tot = [], 0
+                        for j in order_by_len:
+                            if keep and tot + len(batch[j][0]) > target_tps:
+                                continue
+                            keep.append(j)
+                            tot += len(batch[j][0])
+                        keep.sort()
+                        print(
+                            f"WARNING: step {step} hit CUDA OOM ({exc}); retrying with {len(keep)}/{len(batch)} "
+                            f"examples ({step_tok} -> {tot} tokens, planned {target_tps})",
+                            flush=True,
+                        )
+                        batch_indices = [batch_indices[j] for j in keep]
+                        batch = [batch[j] for j in keep]
+                    elif max_micro_rows > 1 and tokens_per_micro > 1:
                         new_tpm = max(1, tokens_per_micro // 2)
                         print(
                             f"WARNING: step {step} hit CUDA OOM ({exc}); retrying with "
@@ -1094,7 +1127,7 @@ def run_train(cfg: TrainConfig) -> dict:
                 disk_str += f" ({host_read_gbs:.2f}GiB/s)"
             temp_str = f" nvme {rec['nvme_c']:.0f}C" if math.isfinite(rec["nvme_c"]) else ""
             print(
-                f"step {step}/{total_steps} loss {rec['loss']:.4f} tok {ntok} {dt:.1f}s {rec['tok_s']:.0f} tok/s "
+                f"step {step}{'' if budget_s > 0 and cfg.steps <= 0 else f'/{total_steps}'} loss {rec['loss']:.4f} tok {ntok} {dt:.1f}s {rec['tok_s']:.0f} tok/s "
                 f"h2d {rec['h2d_gb']:.1f}GiB hit {rec['hit_rate']:.2f} "
                 f"vram {rec['peak_vram_gb']:.2f}GiB anon {rec['rss_anon_gb']:.1f}GiB"
                 + (f" act {rec['act_host_gb']:.1f}/{rec['act_arena_gb']:.1f}GiB" if rec["act_arena_gb"] > 0 else "")

@@ -947,14 +947,23 @@ def _estimate_reserve_gb(
     dense_offload: bool,
     vram_budget: float,
     cc_major: int = 8,
+    sel_bp: float = 1.0,
 ) -> float:
-    """Estimate transient GPU workspace + allocator cushion needed beyond fixed weights, pool, and saved acts."""
+    """Estimate transient GPU workspace + allocator cushion needed beyond fixed weights, pool, and saved acts.
+
+    ``sel_bp`` is the fraction of tokens that backpropagate: full backprop (exact) keeps more step-wide
+    gradient tensors live than fast/turbo's sel_bp=0.5."""
     H = fp.hidden
     S_dim = fp.stream_dim
     I = fp.expert_dim
 
     # 1. Live layer-boundary activations/grads across all M microbatches (cur, grads, hs, X, G)
     live_step_b = 5.0 * tokens_per_step * S_dim * 2.0
+    # 1b. Full backprop runs the FFN/hyper-connection backward over the whole step (model.py full-G path): more
+    #     step-wide [T, stream] grads live at once than under sel_bp=0.5. Calibrated on Qwen4-35B, RTX 4060 Laptop,
+    #     16k tok/step: exact OOMed at 3.20 GiB total reserve on an 18.2k-token step, ran at 3.96 (peak 6.53 GiB)
+    #     and at 4.54 (peak 5.95 GiB); this term puts it at ~3.9.
+    live_step_b += 4.6 * max(0.0, sel_bp - 0.5) * tokens_per_step * S_dim * 2.0
     # 2. Single-microbatch autograd scratch (GDN/Attn q,k,v,z,o + intermediates)
     inner_dim = max(H, dims["n_v_heads"] * dims["v_hd"], dims["n_heads"] * dims["head_dim"])
     micro_scratch_b = 14.0 * tokens_per_micro * inner_dim * 2.0
@@ -982,7 +991,8 @@ def _estimate_reserve_gb(
     min_floor = 1.55 if vram_budget <= 6.5 else 2.0 if vram_budget <= 9.0 else 2.5 if vram_budget <= 17.0 else 3.0
     if H >= 3072:
         min_floor = max(min_floor, 3.2 if vram_budget > 6.5 else 2.4)
-    return round(max(min_floor, min(reserve, vram_budget * 0.45)), 2)
+    # the cap keeps room for the expert pool; at 0.45 it cut exact's full-backprop reserve below what it needs
+    return round(max(min_floor, min(reserve, vram_budget * 0.55)), 2)
 
 
 def auto_plan(
@@ -1125,7 +1135,8 @@ def auto_plan(
 
     for T in t_candidates:
         for dense_offload in (False, True):
-            reserve_gb = _estimate_reserve_gb(fp, dims, T, tokens_per_micro, dense_offload, vram_budget, cc_major=hw.cc_major)
+            reserve_gb = _estimate_reserve_gb(fp, dims, T, tokens_per_micro, dense_offload, vram_budget, cc_major=hw.cc_major,
+                                              sel_bp=sel_bp)
             opt_cpu = lora_state_gb > max(0.8, 0.25 * (vram_budget - reserve_gb))
             vram_used_fixed = head_gb + (0.0 if dense_offload else dense_gb) + (lora_state_gb * 0.5 if opt_cpu else lora_state_gb)
             free_for_pool_and_act_gb = vram_budget - reserve_gb - vram_used_fixed
@@ -1337,7 +1348,7 @@ def auto_plan(
         # Extreme fallback (e.g., tiny synthetic VRAM cap): force dense_offload + cpu:int4/bf16
         T = t_candidates[-1]
         use_f16_fb = f16_candidates[0]
-        reserve_gb = _estimate_reserve_gb(fp, dims, T, tokens_per_micro, True, vram_budget)
+        reserve_gb = _estimate_reserve_gb(fp, dims, T, tokens_per_micro, True, vram_budget, sel_bp=sel_bp)
         opt_cpu = lora_state_gb > max(0.8, 0.25 * max(1.0, vram_budget - reserve_gb))
         vram_used_fixed = head_gb + (lora_state_gb * 0.5 if opt_cpu else lora_state_gb)
         free_for_slots_gb = max(0.5, vram_budget - reserve_gb - vram_used_fixed)
