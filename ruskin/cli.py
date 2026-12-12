@@ -20,7 +20,7 @@ def _cmd_plan(args) -> None:
     from .doctor import parse_device
     from .gguf_file import GGUFModel
     from .hf_hub import resolve_model_path
-    from .planner import auto_plan, detect_hardware, format_plan, inspect_gguf
+    from .planner import auto_plan, detect_hardware, format_plan_summary, inspect_gguf
 
     dev_idx = parse_device(args.device)
     model_path = resolve_model_path(args.model)
@@ -29,24 +29,20 @@ def _cmd_plan(args) -> None:
     layers = list(range(args.layers)) if args.layers else None
     fp = inspect_gguf(g, layers)
     presets = ("exact", "fast", "turbo") if args.preset == "all" else (args.preset,)
+    plans = [
+        auto_plan(fp, hw, preset=p, max_ram_gb=args.max_ram_gb, max_vram_gb=args.max_vram_gb,
+                  tokens_per_step=args.tokens_per_step, rank=args.rank, expert_lora_k=args.expert_lora_k)
+        for p in presets
+    ]
     if args.json:
         out = {
             "hardware": hw.__dict__,
             "model": fp.__dict__,
-            "plans": {
-                p: auto_plan(fp, hw, preset=p, max_ram_gb=args.max_ram_gb, max_vram_gb=args.max_vram_gb,
-                             tokens_per_step=args.tokens_per_step, rank=args.rank, expert_lora_k=args.expert_lora_k).to_dict()
-                for p in presets
-            },
+            "plans": {p: pl.to_dict() for p, pl in zip(presets, plans)},
         }
         print(json.dumps(out, indent=2))
         return
-    for idx, p in enumerate(presets):
-        plan = auto_plan(fp, hw, preset=p, max_ram_gb=args.max_ram_gb, max_vram_gb=args.max_vram_gb,
-                         tokens_per_step=args.tokens_per_step, rank=args.rank, expert_lora_k=args.expert_lora_k)
-        if idx > 0:
-            print()
-        print(format_plan(fp, hw, plan))
+    print(format_plan_summary(fp, hw, plans))
     st = Style()
     chosen_preset = "exact" if args.preset == "all" else args.preset
     print()
@@ -603,34 +599,38 @@ def _cmd_bench(args) -> None:
     page_copy_gbs = min(h2d_gbs, (src_np.nbytes / dt_cp) / 1e9)
     src_np = ring_t = None
 
-    # 4. FP32-acc (BF16 on sm_80+, FP16 on Turing sm_75) vs FP16-acc GEMM TFLOPS
+    # 4. FP32-acc (BF16 on sm_80+, FP16 on Turing sm_75) vs FP16-acc GEMM TFLOPS (4096x4096 for steady-state)
     if not as_json:
         print_status("Benchmarking GPU GEMM & kernel launch overhead...")
     has_bf16 = (hw.cc_major, hw.cc_minor) >= (8, 0)
     base_dt = torch.bfloat16 if has_bf16 else torch.float16
-    prev = getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
+    gemm_n, gemm_iters = 4096, 20
+    prev_f16 = getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
+    prev_bf16_red = getattr(torch.backends.cuda.matmul, "allow_bf16_reduced_precision_reduction", True)
     torch.backends.cuda.matmul.allow_fp16_accumulation = False
-    a = torch.randn(2048, 2048, dtype=base_dt, device=dev)
-    b = torch.randn(2048, 2048, dtype=base_dt, device=dev)
-    for _ in range(5):
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    a = torch.randn(gemm_n, gemm_n, dtype=base_dt, device=dev)
+    b = torch.randn(gemm_n, gemm_n, dtype=base_dt, device=dev)
+    for _ in range(10):
         _ = a @ b
     torch.cuda.synchronize(dev)
     t0 = time.perf_counter()
-    for _ in range(40):
+    for _ in range(gemm_iters):
         _ = a @ b
     torch.cuda.synchronize(dev)
-    bf16_tf = (40 * 2 * 2048**3) / max(1e-6, time.perf_counter() - t0) / 1e12
+    bf16_tf = (gemm_iters * 2 * gemm_n**3) / max(1e-6, time.perf_counter() - t0) / 1e12
     torch.backends.cuda.matmul.allow_fp16_accumulation = True
     a16, b16 = (a.half(), b.half()) if has_bf16 else (a, b)
-    for _ in range(5):
+    for _ in range(10):
         _ = a16 @ b16
     torch.cuda.synchronize(dev)
     t0 = time.perf_counter()
-    for _ in range(40):
+    for _ in range(gemm_iters):
         _ = a16 @ b16
     torch.cuda.synchronize(dev)
-    f16_tf = (40 * 2 * 2048**3) / max(1e-6, time.perf_counter() - t0) / 1e12
-    torch.backends.cuda.matmul.allow_fp16_accumulation = prev
+    f16_tf = (gemm_iters * 2 * gemm_n**3) / max(1e-6, time.perf_counter() - t0) / 1e12
+    torch.backends.cuda.matmul.allow_fp16_accumulation = prev_f16
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = prev_bf16_red
     del a, b, a16, b16
 
     # 5. Per-kernel Python + CUDA launch floor (captures host CPU speed in MoE dispatch loops)
@@ -690,7 +690,8 @@ def _cmd_bench(args) -> None:
     print(st.kv("VRAM copy", f"{dram_gbs:.1f} GB/s", status="info"))
     print(st.kv("Pinned H2D", f"{h2d_gbs:.2f} GB/s · Page-cache copy: {page_copy_gbs:.2f} GB/s", status="info"))
     print(st.kv("BF16 GEMM" if has_bf16 else "FP16-fp32", f"{bf16_tf:.1f} TFLOPS", status="info"))
-    print(st.kv("FP16-acc", f"{f16_tf:.1f} TFLOPS ({ratio:.2f}x -> auto_f16={use_f16})", status="info"))
+    f16_note = "fast/turbo eligible when >=1.20x e2e" if use_f16 else "bf16 default"
+    print(st.kv("FP16-acc", f"{f16_tf:.1f} TFLOPS ({ratio:.2f}x -> {f16_note})", status="info"))
     print(st.kv("Launch", f"{launch_us:.1f} us/kernel", status="info"))
     print()
     print(st.hint("Saved:", f"{bench_cache_path()} (used automatically by `ruskin plan` / `ruskin train`)"))

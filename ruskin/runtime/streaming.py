@@ -182,13 +182,21 @@ class StreamingExperts(ExpertProvider):
         ring_chunks = ring_chunks or env_int("RING_CHUNKS", 4)
         chunk_experts = chunk_experts or env_int("CHUNK_EXPERTS", 8)
         self.chunk_bytes = chunk_experts * self.slot_bytes
-        self.ring = [torch.empty(self.chunk_bytes, dtype=torch.uint8, pin_memory=True) for _ in range(ring_chunks)]
-        self.ring_np = [r.numpy() for r in self.ring]
-        self.ring_done: list[torch.cuda.Event | None] = [None] * ring_chunks
+        # Only allocate the pinned staging ring and CPU copy pool when streaming from unpinned page_cache.
+        # gpu-resident, pinned_ram (cudaHostRegister), and nvme (HostTier) tiers never touch self.ring.
+        need_page_ring = (host is None) and (not self.pinned_ptrs)
+        if need_page_ring:
+            self.ring = [torch.empty(self.chunk_bytes, dtype=torch.uint8, pin_memory=True) for _ in range(ring_chunks)]
+            self.ring_np = [r.numpy() for r in self.ring]
+            self.ring_done: list[torch.cuda.Event | None] = [None] * ring_chunks
+        else:
+            self.ring = []
+            self.ring_np = []
+            self.ring_done = []
         self.q: queue.Queue = queue.Queue()
         self.copy_pool = None
         self.parallel_copy = True
-        if COPY_THREADS > 1 and host is None:
+        if COPY_THREADS > 1 and need_page_ring:
             from concurrent.futures import ThreadPoolExecutor
             self.copy_pool = ThreadPoolExecutor(COPY_THREADS, thread_name_prefix="ruskin-copy")
         self.error: BaseException | None = None

@@ -86,7 +86,7 @@ def test_qwen4_scales_from_8gb_to_32gb():
     fp = _qwen4_35b_fp()
 
     p8 = auto_plan(fp, HW_8GB_32RAM, preset="exact")
-    assert p8.use_f16 is True
+    assert p8.use_f16 is False  # exact preset uses lossless native BF16 on sm_80+
     assert p8.expert_tier in ("pinned_ram", "page_cache")
     assert p8.ple_ram_resident is False
     assert p8.act_device == "cpu"
@@ -173,7 +173,7 @@ def test_colab_l4_scaling():
 
     p_q4 = auto_plan(_qwen4_35b_fp(), hw_l4, preset="exact")
     assert p_q4.expert_tier == "gpu"
-    assert p_q4.use_f16 is True
+    assert p_q4.use_f16 is False  # exact preset keeps lossless native BF16 on sm_89
     assert p_q4.ple_ram_resident is True
     assert p_q4.est_vram_gb <= hw_l4.vram_total_gb
 
@@ -466,3 +466,35 @@ def test_plans_fit_the_ram_budget_or_say_how_many_tokens_would():
     fit = big.max_fitting_tokens_per_step()
     assert 16384 <= fit < 65536
     assert auto_plan(fp, HW_8GB_32RAM, preset="exact", max_ram_gb=18, tokens_per_step=fit).ram_overcommit_gb() <= 0.25
+
+
+def test_6gb_vram_and_inkling2_micro_and_page_cache_ux():
+    from ruskin.planner import format_plan_summary
+
+    # 6 GB VRAM cap selects micro=1024, moe_chunk=4096, and fits within 6.05 GiB
+    p6_q4 = auto_plan(_qwen4_35b_fp(), HW_8GB_32RAM, preset="exact", max_vram_gb=6.0)
+    assert p6_q4.tokens_per_micro == 1024
+    assert p6_q4.moe_chunk == 4096
+    assert p6_q4.est_vram_gb <= 6.05
+    assert p6_q4.use_f16 is False
+
+    # Inkling 2 Mini on 8 GB card defaults to micro=2048 (prevents O(T^2) SDPA OOM)
+    p8_ink = auto_plan(_inkling2_mini_fp(), HW_8GB_32RAM, preset="exact")
+    assert p8_ink.tokens_per_micro == 2048
+
+    # Tight RAM automatically steps down tokens_per_step instead of crashing when unset
+    p_tight_qfn = auto_plan(_qfn_fp(), HW_8GB_32RAM, preset="exact", max_ram_gb=10.0)
+    assert p_tight_qfn.ram_overcommit_gb() <= 0.25
+    assert p_tight_qfn.tokens_per_step in (4096, 8192)
+
+    # page_cache tier separately tracks reclaimable OS page cache
+    p_pgc = auto_plan(_qwen4_35b_fp(), HW_8GB_32RAM, preset="exact", max_ram_gb=22.0)
+    if p_pgc.expert_tier == "page_cache":
+        assert p_pgc.est_page_cache_gb > 10.0
+
+    # format_plan_summary prints header once and includes all 3 presets
+    plans = [auto_plan(_qwen4_35b_fp(), HW_8GB_32RAM, preset=pr) for pr in ("exact", "fast", "turbo")]
+    summary = format_plan_summary(_qwen4_35b_fp(), HW_8GB_32RAM, plans)
+    assert summary.count("Hardware :") == 1
+    assert "exact" in summary and "fast" in summary and "turbo" in summary
+    assert "Placement :" in summary

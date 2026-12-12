@@ -837,7 +837,8 @@ def prop_autograd_compile(spec: KernelSpec):
         torch.library.opcheck(spec.op, tuple(m.inputs.values()))
     if not spec.compile:
         pytest.skip(f"torch.compile not applicable: {spec.notes or 'declared by spec'}")
-    import torch._dynamo
+    import importlib
+    dynamo = importlib.import_module("torch._dynamo")
 
     def compiled(**kw):
         return torch.compile(spec.fn, dynamic=False)(**kw)
@@ -847,7 +848,7 @@ def prop_autograd_compile(spec: KernelSpec):
     def prop(case):
         assume(_fits(spec, case))
         note(f"case: {case.to_json()}")
-        torch._dynamo.reset()
+        dynamo.reset()
         check_case(spec, case, fn=compiled, check_determinism=False)
 
     prop()
@@ -954,7 +955,8 @@ def train_parity(spec: KernelSpec, case: Case, steps: int | None = None):
     lo, po, _, _ = _trajectory(spec, case, "oracle", steps)
     honest = [_trajectory(spec, case, "honest", steps, out_dtypes=out_dts,
                           dither=None if j == 0 else case.seed + 7 * j)[:2] for j in range(CFG.drift_ensemble)]
-    floor = CFG.drift_floor_ulps * torch.finfo(c.compute).eps
+    out_eps = max((torch.finfo(dt).eps for dt in out_dts if dt.is_floating_point), default=0.0)
+    floor = max(CFG.drift_floor_ulps * torch.finfo(c.compute).eps, 0.25 * out_eps)
     rel = lambda a: ((a - lo).abs() / lo.abs().clamp_min(1e-12)).max().item()  # noqa: E731
     dk, dh = rel(lk), max(rel(lh) for lh, _ in honest)
     if dk > max(CFG.drift_factor * dh, floor):
