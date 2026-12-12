@@ -29,8 +29,8 @@ _FP4_KV_HI = tl.constexpr(-794609369730842880)
 @functools.cache
 def _tables(device_str: str) -> dict[str, torch.Tensor]:
     """Lazily build and cache compact GPU constant tables derived directly from ``gguf.quants``."""
-    import gguf
-    import gguf.quants as q
+    from ..third_party import gguf
+    from ..third_party.gguf import quants as q
 
     dev = torch.device(device_str)
     # Trigger lazy grid construction in gguf.quants
@@ -197,6 +197,21 @@ def _deq_q8_0(RAW, OUT, n_blocks, BPB: tl.constexpr):
     d = _f16_le(base, bm)
     x = tl.load(base + 2 + l, mask=bm, other=0).to(tl.int8, bitcast=True).to(tl.float32)
     tl.store(OUT + b * 32 + l, (x * d).to(OUT.dtype.element_ty), mask=bm)
+
+
+@triton.jit
+def _deq_q2_0(RAW, OUT, n_blocks, BPB: tl.constexpr):
+    # 64 values: f16 d, then 16 bytes of 2-bit codes, element j in byte j // 4 at bits 2 * (j % 4); value (code - 1) * d
+    pid = tl.program_id(0).to(tl.int64)
+    b = pid * BPB + tl.arange(0, BPB)[:, None]
+    bm = b < n_blocks
+    l = tl.arange(0, 16)[None, :]
+    base = RAW + b * 18
+    d = _f16_le(base, bm)
+    qb = tl.load(base + 2 + l, mask=bm, other=0).to(tl.int32)
+    for s in tl.static_range(4):
+        v = (((qb >> (2 * s)) & 3) - 1).to(tl.float32) * d
+        tl.store(OUT + b * 64 + l * 4 + s, v.to(OUT.dtype.element_ty), mask=bm)
 
 
 @triton.jit
@@ -528,7 +543,7 @@ F32, F16, BF16 = 0, 1, 30
 Q4_0, Q4_1, Q5_0, Q5_1 = 2, 3, 6, 7
 Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K = 8, 10, 11, 12, 13, 14
 IQ2_XXS, IQ2_XS, IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS = 16, 17, 18, 20, 21, 22, 23
-MXFP4, NVFP4 = 39, 40
+MXFP4, NVFP4, Q2_0 = 39, 40, 42
 
 BLOCK: dict[int, tuple[int, int]] = {
     F32: (1, 4),
@@ -553,6 +568,7 @@ BLOCK: dict[int, tuple[int, int]] = {
     IQ4_XS: (256, 136),
     MXFP4: (32, 17),
     NVFP4: (64, 36),
+    Q2_0: (64, 18),
 }
 
 
@@ -581,6 +597,9 @@ def dequantize_cuda(raw_flat: torch.Tensor, qtype: int, n_blocks: int, out_flat:
     elif qtype == IQ4_NL:
         bpb, nw = (32, 8) if n_blocks >= 4096 else (8, 2)
         _deq_iq4_nl[(triton.cdiv(n_blocks, bpb),)](raw_flat, out_flat, n_blocks, BPB=bpb, num_warps=nw)
+    elif qtype == Q2_0:
+        bpb, nw = (32, 8) if n_blocks >= 4096 else (8, 2)
+        _deq_q2_0[(triton.cdiv(n_blocks, bpb),)](raw_flat, out_flat, n_blocks, BPB=bpb, num_warps=nw)
     elif qtype == MXFP4:
         bpb, nw = (32, 8) if n_blocks >= 4096 else (8, 2)
         _deq_mxfp4[(triton.cdiv(n_blocks, bpb),)](raw_flat, out_flat, n_blocks, BPB=bpb, num_warps=nw)

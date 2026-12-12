@@ -395,6 +395,20 @@ class TrainingPlan:
     est_tok_s: float = 0.0
     est_disk_gb_per_step: float = 0.0
     bottleneck: str = "gpu"
+    # RAM fit: the budget planned against, and the RAM the step's stashed activations take (they scale with
+    # tokens_per_step: a step runs layer-major over all its tokens so each expert streams once)
+    ram_budget_gb: float = 0.0
+    est_act_ram_gb: float = 0.0
+
+    def ram_overcommit_gb(self) -> float:
+        return max(0.0, self.est_ram_gb - self.ram_budget_gb) if self.ram_budget_gb > 0 else 0.0
+
+    def max_fitting_tokens_per_step(self) -> int:
+        """Tokens per step that would bring est_ram_gb within ram_budget_gb (activations scale linearly), 0 = none."""
+        if self.est_act_ram_gb <= 0 or self.ram_budget_gb <= 0:
+            return 0
+        room = self.ram_budget_gb - (self.est_ram_gb - self.est_act_ram_gb)
+        return max(0, int(self.tokens_per_step * room / self.est_act_ram_gb) // 1024 * 1024)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -461,6 +475,12 @@ def _resolved_arch_dims(fp: ModelFootprint) -> dict:
         "loop_end": loop_end,
         "loop_count": loop_count,
     }
+
+
+def _hc_y_ram_gb(fp: ModelFootprint, T: int) -> float:
+    """Host RAM for Qwen4's straight-through MoE outputs: every layer keeps y [T, hidden] bf16 for its backward
+    (qwen4.py ``_hc_y``), whatever the activation device. It goes in the step's pinned arena with the activations."""
+    return (fp.n_accesses * fp.hidden * 2.0 * T * 1.15) / GiB if fp.arch == "qwen4exp" else 0.0
 
 
 def _dequant_bw_eff(qtype: int) -> float:
@@ -1069,6 +1089,7 @@ def auto_plan(
             if dense_offload and (vram_budget - reserve_gb - (head_gb + dense_gb + lora_state_gb)) >= pool_all_gb:
                 continue
 
+            hc_y_ram_gb = _hc_y_ram_gb(fp, T)
             for act_device, act_quant, recompute_mids in act_candidates:
                 bpe = {"bf16": 2.0, "fp8": 1.005, "int4": 0.54}[act_quant]
                 per_layer_acts = 1.0 if recompute_mids else 2.0
@@ -1094,6 +1115,7 @@ def auto_plan(
                 slots = max(fp.top_k * 2, min(total_active_experts, max_fit_slots))
                 gpu_pool_gb = (slots * fp.slot_bytes) / GiB
 
+                act_ram_gb += hc_y_ram_gb
                 base_ram_gb = 2.5 + act_ram_gb + (dense_gb if dense_offload else 0.0) + (lora_state_gb * 0.5 if opt_cpu else 0.0)
                 if base_ram_gb > ram_budget - 1.0 and act_quant != "int4" and fp.stream_dim % 64 == 0:
                     continue
@@ -1203,6 +1225,8 @@ def auto_plan(
                     est_tok_s=sim.tok_s,
                     est_disk_gb_per_step=round(sim.disk_gb, 1),
                     bottleneck=sim.bottleneck,
+                    ram_budget_gb=round(ram_budget, 2),
+                    est_act_ram_gb=round(act_ram_gb, 2),
                 )
                 candidates.append((expert_tier != "nvme", score, plan))
 
@@ -1210,6 +1234,10 @@ def auto_plan(
     # among feasible plans in that tier class, pick the one maximizing pipeline throughput.
     best_plan: TrainingPlan | None = None
     if candidates:
+        # a plan past the RAM budget is OOM-killed (or reclaim-throttled) mid-run: only when nothing fits is one returned,
+        # and then the trainer refuses it (TrainingPlan.ram_overcommit_gb)
+        fitting = [c for c in candidates if c[2].ram_overcommit_gb() <= 0.25]
+        candidates = fitting or candidates
         non_disk = [c for c in candidates if c[0]]
         pool = non_disk if non_disk else candidates
         best_plan = max(pool, key=lambda c: c[1])[2]
@@ -1224,6 +1252,7 @@ def auto_plan(
         slots = max(fp.top_k * 2, min(total_active_experts, int((free_for_slots_gb * GiB) // max(1, fp.slot_bytes))))
         act_quant = "int4" if fp.stream_dim % 64 == 0 else "bf16"
         act_ram_gb = (active_accesses * fp.stream_dim * (0.54 if act_quant == "int4" else 2.0) * T * 1.15) / GiB
+        act_ram_gb += _hc_y_ram_gb(fp, T)
         base_ram_gb = 2.5 + act_ram_gb + dense_gb + (lora_state_gb * 0.5 if opt_cpu else 0.0)
         avail_expert_ram_gb = max(0.0, ram_budget - base_ram_gb)
         host_cache_gb = round(min(active_expert_bytes / GB, max(0.5, avail_expert_ram_gb * 0.85)), 1)
@@ -1244,6 +1273,7 @@ def auto_plan(
             est_vram_gb=round(vram_used_fixed + (slots * fp.slot_bytes) / GiB + reserve_gb * 0.70, 2),
             est_ram_gb=round(base_ram_gb + host_cache_gb, 2),
             est_tok_s=sim.tok_s, est_disk_gb_per_step=round(sim.disk_gb, 1), bottleneck=sim.bottleneck,
+            ram_budget_gb=round(ram_budget, 2), est_act_ram_gb=round(act_ram_gb, 2),
         )
 
     return best_plan

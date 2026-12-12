@@ -13,7 +13,7 @@ import os
 import re
 from dataclasses import dataclass, field
 
-import gguf
+from .third_party import gguf
 import numpy as np
 import torch
 

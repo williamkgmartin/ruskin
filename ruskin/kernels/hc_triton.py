@@ -4,6 +4,38 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
+
+from .rmsnorm import _dot2, _fma_rn, _mul_rn, _two_sum, rms_bwd
+
+
+@triton.jit
+def _sig2(x):
+    """(sigmoid(x), sigmoid(-x)) to ~1 ulp over the whole range: exp of -|x| only (no overflow, no 1 - s cancellation),
+    accurate exp and correctly rounded division (tl.sigmoid is an approximation)."""
+    z = libdevice.exp(-tl.abs(x))
+    hi = tl.div_rn(1.0, 1.0 + z)
+    lo = tl.div_rn(z, 1.0 + z)
+    pos = x >= 0
+    return tl.where(pos, hi, lo), tl.where(pos, lo, hi)
+
+
+@triton.jit
+def _hc_alpha(S, A, n, HC: tl.constexpr, BLOCK: tl.constexpr):
+    """Per (row, c) scalar: alpha = 2 sigmoid(s / HC) in fp64, stored as an fp32 pair (A[0] hi, A[1] lo) plus the
+    derivative factor d alpha / d s (A[2]). alpha multiplies whole rows whose sums can cancel, so even its 1-ulp fp32
+    rounding shows in the result; fp64 is affordable here (one value per (row, c), not per element)."""
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = i < n
+    x = tl.load(S + i, mask=m, other=0.0).to(tl.float64) / HC
+    z = libdevice.exp(-tl.abs(x))
+    hi = 1.0 / (1.0 + z)
+    lo = z / (1.0 + z)
+    a64 = 2.0 * tl.where(x >= 0, hi, lo)
+    a_hi = a64.to(tl.float32)
+    tl.store(A + i, a_hi, mask=m)
+    tl.store(A + n + i, (a64 - a_hi.to(tl.float64)).to(tl.float32), mask=m)
+    tl.store(A + 2 * n + i, (2.0 / HC * hi * lo).to(tl.float32), mask=m)  # (2/HC) sig(x) sig(-x)
 
 
 @triton.jit
@@ -23,7 +55,7 @@ def _group_rms_fwd(X, W, Y, R, D, G: tl.constexpr, eps, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _group_rms_bwd(X, W, R, GY, DX, D, G: tl.constexpr, BLOCK: tl.constexpr):
+def _group_rms_bwd(X, W, R, GY, DX, D, G: tl.constexpr, eps, BLOCK: tl.constexpr):
     pid = tl.program_id(0).to(tl.int64)
     row = pid // G
     grp = pid % G
@@ -34,8 +66,7 @@ def _group_rms_bwd(X, W, R, GY, DX, D, G: tl.constexpr, BLOCK: tl.constexpr):
     x = tl.load(X + off_x, mask=m, other=0.0).to(tl.float32)
     w = tl.load(W + off_w, mask=m, other=0.0).to(tl.float32)
     g = tl.load(GY + off_x, mask=m, other=0.0).to(tl.float32) * w
-    r = tl.load(R + pid)
-    dx = r * (g - x * (r * r) * (tl.sum(g * x, axis=0) / D))
+    dx = rms_bwd(x, g, D, eps)
     tl.store(DX + off_x, dx.to(DX.dtype.element_ty), mask=m)
 
 
@@ -44,14 +75,18 @@ def _hc_gate_mix_fwd(RN, GATE, OUT, D, HC: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     m = cols < D
-    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    # compensated sum of exact products: the HC terms can cancel (rows of mixed sign / outliers)
+    hi = tl.zeros([BLOCK], dtype=tl.float32)
+    lo = tl.zeros([BLOCK], dtype=tl.float32)
     base = row * (HC * D)
     for c in tl.static_range(HC):
         off = base + c * D + cols
         r_val = tl.load(RN + off, mask=m, other=0.0).to(tl.float32)
         g_val = tl.load(GATE + off, mask=m, other=0.0).to(tl.float32)
-        acc += tl.sigmoid(g_val) * r_val
-    tl.store(OUT + row * D + cols, (acc / HC).to(OUT.dtype.element_ty), mask=m)
+        sg, _ = _sig2(g_val)
+        p = _mul_rn(sg, r_val)
+        hi, lo = _two_sum(hi, lo, p, _fma_rn(sg, r_val, -p))
+    tl.store(OUT + row * D + cols, tl.div_rn(hi + lo, HC * 1.0).to(OUT.dtype.element_ty), mask=m)
 
 
 @triton.jit
@@ -59,21 +94,21 @@ def _hc_gate_mix_bwd(RN, GATE, GX, DRN, DGATE, D, HC: tl.constexpr, BLOCK: tl.co
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     m = cols < D
-    g = tl.load(GX + row * D + cols, mask=m, other=0.0).to(tl.float32) / HC
+    g = tl.div_rn(tl.load(GX + row * D + cols, mask=m, other=0.0).to(tl.float32), HC * 1.0)
     base = row * (HC * D)
     for c in tl.static_range(HC):
         off = base + c * D + cols
         r_val = tl.load(RN + off, mask=m, other=0.0).to(tl.float32)
         gate_val = tl.load(GATE + off, mask=m, other=0.0).to(tl.float32)
-        sig = tl.sigmoid(gate_val)
+        sig, sig_neg = _sig2(gate_val)
         drn = g * sig
-        dgate = drn * r_val * (1.0 - sig)
+        dgate = drn * r_val * sig_neg
         tl.store(DRN + off, drn.to(DRN.dtype.element_ty), mask=m)
         tl.store(DGATE + off, dgate.to(DGATE.dtype.element_ty), mask=m)
 
 
 @triton.jit
-def _hc_combine_fwd(R, Y, S, OUT, D, HC: tl.constexpr, BLOCK: tl.constexpr):
+def _hc_combine_fwd(R, Y, A, OUT, D, n, HC: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     m = cols < D
@@ -81,33 +116,35 @@ def _hc_combine_fwd(R, Y, S, OUT, D, HC: tl.constexpr, BLOCK: tl.constexpr):
     base = row * (HC * D)
     s_base = row * HC
     for c in tl.static_range(HC):
-        sc = tl.load(S + s_base + c).to(tl.float32)
-        alpha = 2.0 * tl.sigmoid(sc / HC)
+        a_hi = tl.load(A + s_base + c)
+        a_lo = tl.load(A + n + s_base + c)
         off = base + c * D + cols
         r_val = tl.load(R + off, mask=m, other=0.0).to(tl.float32)
-        tl.store(OUT + off, (r_val + alpha * y_val).to(OUT.dtype.element_ty), mask=m)
+        out = _fma_rn(a_hi, y_val, _fma_rn(a_lo, y_val, r_val))
+        tl.store(OUT + off, out.to(OUT.dtype.element_ty), mask=m)
 
 
 @triton.jit
-def _hc_combine_bwd(Y, S, GOUT, DY, DS, D, HC: tl.constexpr, BLOCK: tl.constexpr):
+def _hc_combine_bwd(Y, A, GOUT, DY, DS, D, n, HC: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     m = cols < D
     y_val = tl.load(Y + row * D + cols, mask=m, other=0.0).to(tl.float32)
     dy = tl.zeros([BLOCK], dtype=tl.float32)
+    dy_lo = tl.zeros([BLOCK], dtype=tl.float32)  # compensated: the HC terms can cancel
     base = row * (HC * D)
     s_base = row * HC
     for c in tl.static_range(HC):
-        sc = tl.load(S + s_base + c).to(tl.float32)
-        sig = tl.sigmoid(sc / HC)
-        alpha = 2.0 * sig
+        a_hi = tl.load(A + s_base + c)
+        a_lo = tl.load(A + n + s_base + c)
         off = base + c * D + cols
         go = tl.load(GOUT + off, mask=m, other=0.0).to(tl.float32)
-        dy += alpha * go
-        dot = tl.sum(go * y_val, axis=0)
-        ds_c = (2.0 / HC) * sig * (1.0 - sig) * dot
+        p = _mul_rn(a_hi, go)
+        dy, dy_lo = _two_sum(dy, dy_lo, p, _fma_rn(a_hi, go, -p) + a_lo * go)
+        d_hi, d_lo = _dot2(go, y_val)  # compensated: the D products can cancel
+        ds_c = tl.load(A + 2 * n + s_base + c) * (d_hi + d_lo)
         tl.store(DS + s_base + c, ds_c.to(DS.dtype.element_ty))
-    tl.store(DY + row * D + cols, dy.to(DY.dtype.element_ty), mask=m)
+    tl.store(DY + row * D + cols, (dy + dy_lo).to(DY.dtype.element_ty), mask=m)
 
 
 def _check_split(W: int, n: int, what: str) -> int:
@@ -138,6 +175,7 @@ class GroupedRMSNormFn(torch.autograd.Function):
             _group_rms_fwd[(rows * num_groups,)](xc, wc, y, r, D, num_groups, eps, BLOCK=block, num_warps=nw)
         ctx.save_for_backward(xc, wc, r)
         ctx.num_groups = num_groups
+        ctx.eps = eps
         return y
 
     @staticmethod
@@ -151,7 +189,7 @@ class GroupedRMSNormFn(torch.autograd.Function):
         dx = torch.empty_like(xc)
         block, nw = _cfg(D)
         if rows:
-            _group_rms_bwd[(rows * num_groups,)](xc, wc, r, gyc, dx, D, num_groups, BLOCK=block, num_warps=nw)
+            _group_rms_bwd[(rows * num_groups,)](xc, wc, r, gyc, dx, D, num_groups, ctx.eps, BLOCK=block, num_warps=nw)
         return dx, None, None, None
 
 
@@ -202,16 +240,19 @@ class HCCombineFn(torch.autograd.Function):
             raise ValueError(f"HCCombine: y {tuple(yc.shape)} / s {tuple(sc.shape)} do not match r {tuple(rc.shape)} "
                              f"with hc_count={hc_count}")
         out = torch.empty_like(rc)
+        n = rows * hc_count
+        alpha = torch.empty(3 * n, device=rc.device, dtype=torch.float32)
         block, nw = _cfg(D)
         if rows:
-            _hc_combine_fwd[(rows,)](rc, yc, sc, out, D, hc_count, BLOCK=block, num_warps=nw)
-        ctx.save_for_backward(yc, sc)
+            _hc_alpha[(triton.cdiv(n, 1024),)](sc, alpha, n, hc_count, BLOCK=1024, num_warps=4)
+            _hc_combine_fwd[(rows,)](rc, yc, alpha, out, D, n, hc_count, BLOCK=block, num_warps=nw)
+        ctx.save_for_backward(yc, sc, alpha)
         ctx.hc_count = hc_count
         return out
 
     @staticmethod
     def backward(ctx, gout: torch.Tensor):
-        yc, sc = ctx.saved_tensors
+        yc, sc, alpha = ctx.saved_tensors
         hc_count = ctx.hc_count
         goc = gout.contiguous()
         W = goc.shape[-1]
@@ -221,5 +262,6 @@ class HCCombineFn(torch.autograd.Function):
         ds = torch.empty_like(sc)
         block, nw = _cfg(D)
         if rows:
-            _hc_combine_bwd[(rows,)](yc, sc, goc, dy, ds, D, hc_count, BLOCK=block, num_warps=nw)
+            _hc_combine_bwd[(rows,)](yc, alpha, goc, dy, ds, D, rows * hc_count, hc_count, BLOCK=block,
+                                     num_warps=nw)
         return gout, dy, ds, None

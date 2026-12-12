@@ -68,6 +68,7 @@ def _cmd_train(args) -> None:
         epochs=args.epochs,
         examples=args.examples,
         tokens_per_step=args.tokens_per_step,
+        max_step_tokens=args.max_step_tokens,
         tokens_per_micro=args.tokens_per_micro,
         max_examples=args.max_examples,
         max_len=args.max_len,
@@ -783,6 +784,8 @@ def main(argv: list[str] | None = None) -> None:
     g_tr.add_argument("--epochs", type=float, default=0.0, help="Number of epochs (ignored if --steps > 0)")
     g_tr.add_argument("--examples", type=int, default=0, help="Examples per step (0 = auto from --tokens-per-step)")
     g_tr.add_argument("--tokens-per-step", type=int, default=0, help="Target tokens per optimizer step (0 = auto)")
+    g_tr.add_argument("--max-step-tokens", type=int, default=0,
+                      help="Hard token cap per optimizer step to avoid VRAM spikes on long-sequence batches (0 = unlimited)")
     g_tr.add_argument("--tokens-per-micro", type=int, default=0, help="Max padded tokens per microbatch (0 = auto)")
     g_tr.add_argument("--lr", type=float, default=2e-4, help="Peak learning rate (default: 2e-4)")
     g_tr.add_argument("--warmup", type=int, default=10, help="Linear warmup steps (default: 10)")

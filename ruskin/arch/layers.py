@@ -62,17 +62,21 @@ class QWeight:
 
 
 class _fp32_split_k:
-    """cuBLAS may reduce split-K partial sums of an fp16 GEMM in fp16 (torch's default
-    ``allow_fp16_reduced_precision_reduction=True``): with ~1e4 outlier activations the partials overflow and a
-    representable output (e.g. -10326) comes back NaN. Force fp32 reduction for the call (no measurable cost)."""
+    """cuBLAS may reduce split-K partial sums of an fp16/bf16 GEMM in that dtype (torch's defaults
+    ``allow_{fp16,bf16}_reduced_precision_reduction=True``). fp16 partials overflow with ~1e4 outlier activations (a
+    representable output, e.g. -10326, comes back NaN); bf16 partials keep 8 bits, which costs up to ~13x the error of
+    an fp32-accumulated GEMM. Force fp32 reduction for the call (0-6% on most shapes, up to ~13% on some mid-size
+    ones on an RTX 4060)."""
 
     def __enter__(self):
         m = torch.backends.cuda.matmul
-        self.prev = m.allow_fp16_reduced_precision_reduction
+        self.prev = (m.allow_fp16_reduced_precision_reduction, m.allow_bf16_reduced_precision_reduction)
         m.allow_fp16_reduced_precision_reduction = False
+        m.allow_bf16_reduced_precision_reduction = False
 
     def __exit__(self, *exc):
-        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = self.prev
+        m = torch.backends.cuda.matmul
+        m.allow_fp16_reduced_precision_reduction, m.allow_bf16_reduced_precision_reduction = self.prev
 
 
 class _QLinearFn(torch.autograd.Function):
@@ -427,17 +431,36 @@ def _group_by_count(idx: torch.Tensor, n_experts: int):
     return order, segs
 
 
+_SIG_TAIL = 64.0
+_E_TAIL = math.exp(-_SIG_TAIL)
+
+
+def _sig_split(g):
+    """sigmoid(g) as ``sh * sc`` with ``sh`` never subnormal. For g < -64, sigmoid(g) = e^g / (1 + e^g) equals
+    e^(g + 64) * e^-64 to within e^g (< 2e-28) relative; ``sc = e^-64`` there, else 1. Callers multiply by ``sc``
+    last, so only a final result below the smallest normal can underflow -- not sigmoid(g) itself, whose flushed
+    subnormal values (g < -87) a later |g * u| factor would otherwise turn into whole normal-range outputs of 0."""
+    tail = g < -_SIG_TAIL
+    sh = torch.where(tail, torch.exp(torch.where(tail, g + _SIG_TAIL, 0.0)), torch.sigmoid(g))
+    return sh, torch.where(tail, _E_TAIL, 1.0)
+
+
 @torch.compile(dynamic=True)
 def _swiglu(gu):
+    # fp32 math, one rounding to gu's dtype: silu(g) * u evaluated in bf16 rounds twice (silu, then the product)
     I = gu.shape[1] // 2
-    return F.silu(gu[:, :I]) * gu[:, I:]
+    g, u = gu[:, :I].float(), gu[:, I:].float()
+    sh, sc = _sig_split(g)
+    return (g * sh * u * sc).to(gu.dtype)
 
 
 @torch.compile(dynamic=True)
 def _swiglu_scaled(gu, s):
     I = gu.shape[1] // 2
     sf = s[:, None]
-    return F.silu(gu[:, :I].float() * sf) * (gu[:, I:].float() * sf)
+    g, u = gu[:, :I].float() * sf, gu[:, I:].float() * sf
+    sh, sc = _sig_split(g)
+    return g * sh * u * sc
 
 
 @torch.compile(dynamic=True)
@@ -447,11 +470,12 @@ def _swiglu_backward(gu, p, ws, s=None, out_dtype=None):
     if s is not None:
         g, u = g * s[:, None], u * s[:, None]
     pf = p.float()
-    sg = torch.sigmoid(g)
-    a = g * sg
-    dws = (pf * a * u).sum(-1)
+    sh, sc = _sig_split(g)
+    gsh = g * sh  # silu(g) / sc
+    dws = (pf * gsh * u * sc).sum(-1)
     dh = pf * ws[:, None]
-    dgu = torch.cat([dh * u * (sg * (1 + g * (1 - sg))), dh * a], -1).to(out_dtype or gu.dtype)
+    # 1 - sigmoid(g) as sigmoid(-g): no cancellation for large g
+    dgu = torch.cat([dh * u * (sh * (1 + g * torch.sigmoid(-g))) * sc, dh * gsh * sc], -1).to(out_dtype or gu.dtype)
     return dgu, dws
 
 
@@ -459,7 +483,8 @@ def _situ(gu, alpha: float, limit: float):
     """Inkling 2 softcapped SwiGLU (SiTU): ``alpha*tanh(g/alpha) * sigmoid(g) * limit*tanh(u/limit)``."""
     I = gu.shape[1] // 2
     g, u = gu[:, :I].float(), gu[:, I:].float()
-    h = (alpha * torch.tanh(g / alpha) * torch.sigmoid(g)) * (limit * torch.tanh(u / limit))
+    sh, sc = _sig_split(g)
+    h = (alpha * torch.tanh(g / alpha) * sh) * (limit * torch.tanh(u / limit)) * sc
     return h.to(gu.dtype)
 
 
@@ -467,7 +492,13 @@ def _situ_scaled(gu, s, alpha: float, limit: float):
     I = gu.shape[1] // 2
     sf = s[:, None]
     g, u = gu[:, :I].float() * sf, gu[:, I:].float() * sf
-    return (alpha * torch.tanh(g / alpha) * torch.sigmoid(g)) * (limit * torch.tanh(u / limit))
+    sh, sc = _sig_split(g)
+    return (alpha * torch.tanh(g / alpha) * sh) * (limit * torch.tanh(u / limit)) * sc
+
+
+def _sech2(z):
+    """1 - tanh(z)^2 without cancellation."""
+    return torch.cosh(z).reciprocal().square()
 
 
 def _situ_backward(gu, p, ws, alpha: float, limit: float, s=None, out_dtype=None):
@@ -480,13 +511,14 @@ def _situ_backward(gu, p, ws, alpha: float, limit: float, s=None, out_dtype=None
     tu = torch.tanh(u / limit)
     sg = alpha * tg
     su = limit * tu
-    sig = torch.sigmoid(g)
-    a = sg * sig
-    dws = (pf * a * su).sum(-1)
+    sh, sc = _sig_split(g)  # sigmoid(g) = sh * sc
+    ash = sg * sh  # a / sc, a = sg * sigmoid(g)
+    dws = (pf * ash * su * sc).sum(-1)
     dh = pf * ws[:, None]
-    # d(alpha*tanh(g/alpha)*sigmoid(g))/dg = (1 - tg^2)*sig + sg*sig*(1 - sig)
-    dg = dh * su * ((1.0 - tg * tg) * sig + a * (1.0 - sig))
-    du = dh * a * (1.0 - tu * tu)
+    # d(alpha*tanh(g/alpha)*sigmoid(g))/dg = (1 - tg^2)*sig + sg*sig*(1 - sig). Evaluated as sech^2 and sigmoid(-g):
+    # 1 - tanh^2 and 1 - sigmoid cancel to nothing in fp32 well before the true values stop mattering.
+    dg = dh * su * (sh * (_sech2(g / alpha) + sg * torch.sigmoid(-g))) * sc
+    du = dh * ash * _sech2(u / limit) * sc
     dgu = torch.cat([dg, du], -1).to(out_dtype or gu.dtype)
     return dgu, dws
 

@@ -615,6 +615,20 @@ class StreamingExperts(ExpertProvider):
     def release_many(self, layer, experts, slots):
         self._release(layer, experts, slots)
 
+    def release_all_pending(self) -> None:
+        """Unpin any slots left in ``self.pending`` after an aborted step (e.g. CUDA OOM).
+
+        Call after ``torch.cuda.synchronize()`` so every in-flight kernel reading the pool
+        has finished. Returns resident pending keys to ``self.cold`` and drops stale demands.
+        """
+        with self.lock:
+            for key in list(self.pending):
+                if key in self.lru:
+                    self.cold[key] = None
+                    self.cold.move_to_end(key)
+            self.pending.clear()
+            self.want.clear()
+
     def get(self, layer, e, dtype, part):
         key = (layer, e)
         with self.lock:

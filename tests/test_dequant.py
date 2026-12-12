@@ -1,14 +1,36 @@
 """Bit-exactness and edge-case tests for ruskin's standalone Triton GPU dequantization kernels."""
 from __future__ import annotations
 
-import gguf
 import numpy as np
 import pytest
 import torch
 
 from ruskin import ggml
+from ruskin.third_party import gguf
 
 pytestmark = pytest.mark.gpu
+
+
+def _q2_0_scalar(raw: np.ndarray) -> np.ndarray:
+    """ggml-quants.c dequantize_row_q2_0, transcribed element by element."""
+    out = []
+    for blk in raw.reshape(-1, 18):
+        d = np.float32(blk[:2].view(np.float16)[0])
+        out += [np.float32(((int(blk[2 + j // 4]) >> (2 * (j % 4))) & 3) - 1) * d for j in range(64)]
+    return np.array(out, dtype=np.float32)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"))])
+def test_q2_0_matches_ggml_reference(device: str):
+    rng = np.random.default_rng(7)
+    raw = rng.integers(0, 256, size=(6, 18), dtype=np.uint8)
+    raw[:, :2] = rng.uniform(-2, 2, size=(6, 1)).astype(np.float16).view(np.uint8)
+    got = ggml.dequantize(torch.from_numpy(raw.reshape(3, 36)).to(device), ggml.Q2_0, 128, torch.float32)
+    assert torch.equal(got.cpu().reshape(-1), torch.from_numpy(_q2_0_scalar(raw)))
+    # and the vendored quantizer round-trips through it
+    x = rng.standard_normal((2, 128)).astype(np.float32)
+    q = gguf.quants.quantize(x, gguf.GGMLQuantizationType.Q2_0)
+    assert np.array_equal(gguf.quants.dequantize(q, gguf.GGMLQuantizationType.Q2_0).reshape(-1), _q2_0_scalar(q))
 
 ALL_QUANT_TYPES = [
     ("Q4_0", ggml.Q4_0),
@@ -30,6 +52,7 @@ ALL_QUANT_TYPES = [
     ("IQ4_XS", ggml.IQ4_XS),
     ("MXFP4", ggml.MXFP4),
     ("NVFP4", ggml.NVFP4),
+    ("Q2_0", ggml.Q2_0),
 ]
 
 
@@ -46,7 +69,7 @@ def _make_valid_blocks(qtype: int, n_blocks: int, seed: int) -> np.ndarray:
     if n_blocks > 2:
         scales[2] = np.float16(1e-6)  # subnormal fp16
     sbytes = scales.view(np.uint8)
-    if qtype in (ggml.Q4_0, ggml.Q5_0, ggml.Q8_0, ggml.IQ4_NL, ggml.IQ4_XS, ggml.IQ3_S, ggml.IQ2_S, ggml.IQ3_XXS, ggml.IQ2_XS, ggml.IQ2_XXS):
+    if qtype in (ggml.Q2_0, ggml.Q4_0, ggml.Q5_0, ggml.Q8_0, ggml.IQ4_NL, ggml.IQ4_XS, ggml.IQ3_S, ggml.IQ2_S, ggml.IQ3_XXS, ggml.IQ2_XS, ggml.IQ2_XXS):
         raw[:, 0:2] = sbytes[:, 0:2]
     elif qtype in (ggml.Q4_1, ggml.Q5_1, ggml.Q4_K, ggml.Q5_K):
         raw[:, 0:4] = sbytes[:, 0:4]
