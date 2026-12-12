@@ -1,11 +1,11 @@
-# ruskin
+# Ruskin
 
 [![Open L4 in Colab](https://img.shields.io/badge/Colab-L4%20(22%20GB)-F9AB00?logo=googlecolab&logoColor=white)](https://colab.research.google.com/github/williamkgmartin/ruskin/blob/main/notebooks/colab_l4_benchmark.ipynb)
 [![Open T4 in Colab](https://img.shields.io/badge/Colab-T4%20(Free%20Tier)-F9AB00?logo=googlecolab&logoColor=white)](https://colab.research.google.com/github/williamkgmartin/ruskin/blob/main/notebooks/colab_t4_benchmark.ipynb)
 
 **Fine-tune a 397B parameter MoE model on your laptop, fast.**
 
-`ruskin` is a LoRA fine-tuning engine that trains Qwen4-35B-A3B, Inkling 2 Mini, and **Qwen3.5-397B-A17B** on an **8 GB VRAM laptop GPU** or **free-tier Colab T4,** direct from GGUF and fast enough for practical uses. It inspects your GGUF and hardware (VRAM, system/cgroup RAM, GPU architecture, cached disk/PCIe benchmarks), automatically places experts across **GPU VRAM → pinned RAM → page cache → NVMe (`io_uring` `O_DIRECT`)**, saves safe `adapter.safetensors` weights, and auto-exports GGUF LoRA adapters (`adapter.gguf`) ready to serve immediately in **`ruskin-infer`** (and **`llama.cpp` / Ollama** for supported architectures).
+**Ruskin** (`ruskin`) is a LoRA fine-tuning engine that trains Qwen4-35B-A3B, Inkling 2 Mini, Qwen3.8-Flash-Next, and **Qwen3.5-397B-A17B** on a **6–8 GB VRAM laptop GPU** or **free-tier Colab T4**, direct from GGUF and fast enough for practical use. Ruskin inspects your GGUF and hardware (VRAM, system/cgroup RAM, GPU architecture, cached disk/PCIe benchmarks), automatically places experts across **GPU VRAM → pinned RAM → page cache → NVMe (`io_uring` `O_DIRECT`)**, saves safe `adapter.safetensors` weights, and auto-exports GGUF LoRA adapters (`adapter.gguf`) ready to serve immediately in **RuskInfer** (`ruskinfer`) (and `llama.cpp` / Ollama for supported architectures).
 
 ---
 
@@ -87,7 +87,7 @@ ruskin plan unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS
 
 ### 3. Prepare training data
 
-`ruskin` accepts **JSONL**, **Parquet**, or **`hf:<dataset>`** and automatically normalizes standard formats:
+Ruskin accepts **JSONL**, **Parquet**, or **`hf:<dataset>`** and automatically normalizes standard formats:
 
 ```json
 {"messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]}
@@ -126,10 +126,10 @@ ruskin train \
 # Instant before/after sanity check (works on every architecture with zero extra installs)
 ruskin sample runs/qwen4_sft "Explain Mixture-of-Experts routing in two sentences." --compare
 
-# Serve immediately with ruskin-infer (OpenAI-compatible API, routes by model name)
+# Serve immediately with RuskInfer (OpenAI-compatible API, routes by model name)
 ruskin serve --model /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --lora qwen4-sft=runs/qwen4_sft/adapter.gguf
 
-# Optional: re-export compact sparse expert LoRA (for --expert-lora-k with ruskin-infer)
+# Optional: re-export compact sparse expert LoRA (for --expert-lora-k with RuskInfer)
 ruskin export runs/inkling2_sft --sparse-experts
 
 # Optional: publish adapter + auto-generated model card to Hugging Face Hub
@@ -158,14 +158,14 @@ For mainline architectures (`qwen35moe`, `qwen3moe`, `qwen3next`), `adapter.gguf
 
 ## Serving Compatibility Matrix
 
-| Architecture | Models | `ruskin-infer` (`ruskin serve`) | Mainline `llama.cpp` / Ollama | `ruskin sample --compare` |
+| Architecture | Models | **RuskInfer** (`ruskin serve`) | Mainline `llama.cpp` / Ollama | `ruskin sample --compare` |
 |---|---|---|---|---|
-| `qwen4exp` (`qwen4`) | Qwen4-35B-A3B | **Yes** (dense + `--sparse-experts`) | Fork only (`llama.cpp` PR #33626) | **Yes** |
+| `qwen4exp` (`qwen4`) | Qwen4-35B-A3B, Qwen3.8-Flash-Next | **Yes** (dense + `--sparse-experts`) | Fork only (`llama.cpp` PR #33626) | **Yes** |
 | `inkling2_loop` | Inkling 2 Mini | **Yes** (dense + `--sparse-experts`) | No | **Yes** |
 | `qwen35moe` | Qwen3.5 / 3.6 (35B, 122B, 397B) | **Yes** | **Yes** (dense `adapter.gguf`) | **Yes** |
 | `qwen3next` / `qwen3moe` | Qwen3-Next-80B, Qwen3-30B-A3B | **Yes** | **Yes** (dense `adapter.gguf`) | **Yes** |
 
-> **Routed-expert LoRA trade-off (`--expert-lora-k`)**: Adapting routed experts gives extra task capacity, and `--sparse-experts` keeps the exported adapter tiny (using `.lora_map`, supported by `ruskin-infer`). Note that in `ruskin-infer`, routed-expert LoRA forces the offload serving path rather than hybrid GPU/CPU serving, which reduces serving throughput compared to attention/shared-only LoRA.
+> **Routed-expert LoRA trade-off (`--expert-lora-k`)**: Adapting routed experts gives extra task capacity, and `--sparse-experts` keeps the exported adapter tiny (using `.lora_map`, supported by RuskInfer). Note that in RuskInfer, routed-expert LoRA forces the offload serving path rather than hybrid GPU/CPU serving, which reduces serving throughput compared to attention/shared-only LoRA.
 
 ---
 
@@ -205,7 +205,7 @@ ruskin train \
 > **L4 Hardware, Cloud Disk & Serving Takeaways:**
 > - **Native BF16 under 72W TDP**: `ruskin bench` measured **71.9 TFLOPS** BF16 vs. **81.7 TFLOPS** FP16-acc (`1.14×` ratio due to L4's 72W power cap), so the planner automatically keeps `auto_f16=False` (native BF16) while enabling fused `flash-linear-attention` (`fla`) via L4's 99 KiB shared memory.
 > - **Local NVMe vs. Colab Cloud SSD**: On `Qwen3.5-397B` `exact`/`fast`, the 8 GB RTX 4060 Laptop (156 / 161–220 tok/s) still outperforms Colab L4 (40.8 / 76.7 tok/s) because local consumer NVMe sustains **1.6 GB/s**, whereas Colab's `/content` disk drops from ~3.6–5.0 GB/s hypervisor-cached bursts to a **~0.38–0.46 GB/s** GCP Persistent Disk ceiling on sustained 107 GiB cold reads.
-> - **End-to-end LoRA serving on L4 (`ruskin-infer`)**: `Inkling-2-Mini` (`UD-Q4_K_XL`, `fused` 100% GPU) served at **41.9–42.0 tok/s** decode (zero LoRA overhead) and **1,611–1,980 tok/s** prefill on ~1.8k-token prompts; `Qwen4-35B-A3B` (`UD-IQ4_XS`, `--moe-strategy hybrid --moe-cache-auto --moe-prefill-hit-d2d`) served at **49.4–57.0 tok/s** decode and **723–2,347 tok/s** prefill.
+> - **End-to-end LoRA serving on L4 (`ruskinfer`)**: `Inkling-2-Mini` (`UD-Q4_K_XL`, `fused` 100% GPU) served at **41.9–42.0 tok/s** decode (zero LoRA overhead) and **1,611–1,980 tok/s** prefill on ~1.8k-token prompts; `Qwen4-35B-A3B` (`UD-IQ4_XS`, `--moe-strategy hybrid --moe-cache-auto --moe-prefill-hit-d2d`) served at **49.4–57.0 tok/s** decode and **723–2,347 tok/s** prefill.
 
 ### Google Colab Free-Tier Tesla T4 — 14.6 GiB VRAM, 12.7 GiB RAM, 2 vCPUs, 2.8 GB/s Cloud SSD
 
@@ -242,7 +242,7 @@ ruskin train \
 | `ruskin train --model ... --data ... --out ...` | Run LoRA fine-tuning (auto-checkpoints every 25 steps, auto-exports `adapter.gguf`) |
 | `ruskin sample <run_dir> "<prompt>" [--compare]` | Generate greedy completions from a trained adapter (optionally vs. base model) |
 | `ruskin export <run_dir>` | Re-export `adapter.safetensors` (or `--ckpt`) to GGUF LoRA (`--sparse-experts` optional) |
-| `ruskin serve --model ... [--lora ...]` | Serve a GGUF model + LoRA adapter via `ruskin-infer` (`ruskin-serve`) |
+| `ruskin serve --model ... [--lora ...]` | Serve a GGUF model + LoRA adapter via RuskInfer (`ruskin-serve`) |
 | `ruskin push <run_dir> <hf-repo>` | Upload adapter + auto-generated model card to Hugging Face Hub |
 
 Key `ruskin train` flags:
@@ -282,8 +282,8 @@ Key `ruskin train` flags:
 
 ## Prior Work & Acknowledgements
 
-`ruskin` builds on ideas and tooling from the open-source MoE and GGUF ecosystem:
-- **[FreeToken](https://github.com/FlashML-org/FreeToken)** — foundation for `ruskin-infer`'s high-throughput low-VRAM MoE serving engine.
+Ruskin builds on ideas and tooling from the open-source MoE and GGUF ecosystem:
+- **[FreeToken](https://github.com/FlashML-org/FreeToken)** — foundation for RuskInfer's high-throughput low-VRAM MoE serving engine.
 - **[experts4bit-qlora](https://github.com/pjordanandrsn/experts4bit-qlora)** — an earlier 4-bit MoE expert offloading system for QLoRA.
 - **[llama.cpp / ggml](https://github.com/ggml-org/llama.cpp)** — GGUF container format, quantization layouts, and LoRA adapter specification.
 

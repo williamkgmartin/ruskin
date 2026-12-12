@@ -176,17 +176,17 @@ def _exec_serve(rest: list[str]) -> None:
         if rest in (["-h"], ["--help"]):
             print(
                 "usage: ruskin serve --model <model.gguf> [--lora name=adapter.gguf] [ruskin-serve options...]\n\n"
-                "Forwards all arguments to `ruskin-serve` (from the companion `ruskin-infer` package).\n"
-                "Install `ruskin-infer` in this environment:\n"
-                '  RUSKIN_NATIVE_ARCH=1 uv pip install --no-build-isolation "ruskin-infer[accel] @ git+https://github.com/williamkgmartin/ruskin-infer.git"'
+                "Forwards all arguments to `ruskin-serve` (from the companion RuskInfer / `ruskinfer` package).\n"
+                "Install RuskInfer (`ruskinfer`) in this environment:\n"
+                '  RUSKIN_NATIVE_ARCH=1 uv pip install --no-build-isolation "ruskinfer[accel] @ git+https://github.com/williamkgmartin/ruskinfer.git"'
             )
             return
         st = Style(stream=sys.stderr)
         print(
-            st.error_line("ruskin-serve (from `ruskin-infer`) was not found on PATH.")
-            + "\n\nInstall `ruskin-infer` in this environment:\n"
-            + '  RUSKIN_NATIVE_ARCH=1 uv pip install --no-build-isolation "ruskin-infer[accel] @ git+https://github.com/williamkgmartin/ruskin-infer.git"\n'
-            + "\nSee https://github.com/williamkgmartin/ruskin-infer for CUDA 12 / manual install instructions.",
+            st.error_line("ruskin-serve (from RuskInfer / `ruskinfer`) was not found on PATH.")
+            + "\n\nInstall RuskInfer (`ruskinfer`) in this environment:\n"
+            + '  RUSKIN_NATIVE_ARCH=1 uv pip install --no-build-isolation "ruskinfer[accel] @ git+https://github.com/williamkgmartin/ruskinfer.git"\n'
+            + "\nSee https://github.com/williamkgmartin/ruskinfer for CUDA 12 / manual install instructions.",
             file=sys.stderr,
         )
         raise SystemExit(1)
@@ -706,7 +706,7 @@ def _print_overview() -> None:
         return f"  {st.bold_cyan(f'{cmd:<10}')} {desc}"
 
     lines = [
-        f"{st.bold('ruskin')} {st.dim(f'v{__version__}')} | The premier hardware-constrained MoE LoRA fine-tuning engine",
+        f"{st.bold('Ruskin')} {st.dim(f'v{__version__}')} | Hardware-constrained MoE LoRA fine-tuning straight from GGUF",
         "",
         f"{st.section('Usage')}",
         "  ruskin <command> [options]",
@@ -715,8 +715,8 @@ def _print_overview() -> None:
         _row("plan", "Inspect a GGUF and show auto-tuned training plans for this machine"),
         _row("train", "Fine-tune a GGUF MoE model with LoRA"),
         _row("sample", "Generate a quick completion from a trained adapter (--compare for base)"),
-        _row("export", "Export adapter.safetensors to GGUF LoRA for ruskin-infer / llama.cpp"),
-        _row("serve", "Serve a GGUF model + LoRA adapter via ruskin-infer (`ruskin-serve`)"),
+        _row("export", "Export adapter.safetensors to GGUF LoRA for RuskInfer / llama.cpp"),
+        _row("serve", "Serve a GGUF model + LoRA adapter via RuskInfer (`ruskin-serve`)"),
         _row("push", "Upload trained adapter and model card to Hugging Face Hub"),
         "",
         f"{st.section('Diagnostics')}",
@@ -847,12 +847,12 @@ def main(argv: list[str] | None = None) -> None:
     p_tr.set_defaults(func=_cmd_train)
 
     # export
-    p_ex = sub.add_parser("export", help="Export trained adapter.safetensors to GGUF LoRA for ruskin-infer / llama.cpp")
+    p_ex = sub.add_parser("export", help="Export trained adapter.safetensors to GGUF LoRA for RuskInfer / llama.cpp")
     p_ex.add_argument("run", help="Training output directory")
     p_ex.add_argument("--model", "--gguf", dest="model", default="", help="Base GGUF path (default: from args.json)")
     p_ex.add_argument("--out", default="", help="Output .gguf path")
     p_ex.add_argument("--ckpt", action="store_true", help="Export from ckpt.pt instead of adapter.safetensors")
-    p_ex.add_argument("--sparse-experts", action="store_true", help="Compact sparse expert LoRA (with .lora_map for ruskin-infer)")
+    p_ex.add_argument("--sparse-experts", action="store_true", help="Compact sparse expert LoRA (with .lora_map for RuskInfer)")
     p_ex.set_defaults(func=_cmd_export)
 
     # sample
@@ -897,7 +897,7 @@ def main(argv: list[str] | None = None) -> None:
     p_push.set_defaults(func=_cmd_push)
 
     # serve (listed for --help; handled directly above so all ruskin-serve flags pass through verbatim)
-    sub.add_parser("serve", add_help=False, help="Serve a GGUF model + LoRA adapter via ruskin-infer (`ruskin-serve`)")
+    sub.add_parser("serve", add_help=False, help="Serve a GGUF model + LoRA adapter via RuskInfer (`ruskin-serve`)")
 
     args = ap.parse_args(raw)
     if not getattr(args, "cmd", None):

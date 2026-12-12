@@ -1,6 +1,6 @@
-"""Precision contracts: a computed error bound for every element of a kernel's output (shared by ruskin and ruskin-infer).
+"""Precision contracts: a computed error bound for every element of a kernel's output (shared by ruskin and ruskinfer).
 
-VENDORED with kernel_harness.py: kept byte-identical in ``ruskin/tests/harness/`` and ``ruskin-infer/tests/harness/``.
+VENDORED with kernel_harness.py: kept byte-identical in ``ruskin/tests/harness/`` and ``ruskinfer/tests/harness/``.
 
 A :class:`Contract` states how a kernel is allowed to compute: the dtype of its elementwise arithmetic (``compute``),
 the dtype its sums and dot products accumulate in (``accum``), the precision matmul operands are rounded to before

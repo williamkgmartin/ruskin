@@ -1,4 +1,4 @@
-"""Export a trained ruskin LoRA adapter (``adapter.safetensors``, ``lora.pt``, or ``ckpt.pt``) to llama.cpp / ruskin-infer GGUF LoRA format.
+"""Export a trained ruskin LoRA adapter (``adapter.safetensors``, ``lora.pt``, or ``ckpt.pt``) to llama.cpp / ruskinfer GGUF LoRA format.
 
 Supports all ruskin architectures:
 - ``qwen4exp`` (GDN, QSA, PLE, shared MoE, routed experts)
@@ -180,6 +180,6 @@ def export_gguf_lora(
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
     w.close()
-    extra = " (sparse .lora_map — requires ruskin-infer)" if sparse_experts else ""
+    extra = " (sparse .lora_map — requires ruskinfer)" if sparse_experts else ""
     print(f"exported {out}: {n} adapted tensors, arch={arch}, alpha={args['alpha']}, {out.stat().st_size / 1e6:.1f} MB{extra}")
     return out

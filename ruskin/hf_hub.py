@@ -136,7 +136,7 @@ def push_adapter(
     if arch:
         tags.append(arch)
     tag_yaml = "\n".join(f"  - {t}" for t in tags)
-    trained_line = f"Trained with **[ruskin](https://github.com/williamkgmartin/ruskin)** on `{gpu_name}`"
+    trained_line = f"Trained with **[Ruskin](https://github.com/williamkgmartin/ruskin)** on `{gpu_name}`"
     if elapsed_str:
         trained_line += f" in {elapsed_str}"
     trained_line += "."
@@ -160,7 +160,7 @@ library_name: ruskin
 
 ## Usage
 
-Serve directly with `ruskin-infer`:
+Serve directly with **RuskInfer** (`ruskinfer`):
 
 ```bash
 ruskin serve --model /path/to/base.gguf --lora my-adapter={gguf_file.name}
