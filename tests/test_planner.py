@@ -109,8 +109,10 @@ def test_qwen4_scales_from_8gb_to_32gb():
     p32 = auto_plan(fp, HW_32GB_128RAM, preset="exact")
     assert p32.expert_tier == "gpu"
     assert p32.slots == fp.n_layers * fp.n_experts
-    assert p32.act_device == "cuda"
-    assert p32.act_quant == "bf16"
+    # exact's full-backprop reserve pushes its activations to pinned RAM on 32 GB; fast keeps them on the GPU
+    p32_fast = auto_plan(fp, HW_32GB_128RAM, preset="fast")
+    assert p32_fast.act_device == "cuda"
+    assert p32_fast.act_quant == "bf16"
     assert p32.est_tok_s > p24.est_tok_s > p8.est_tok_s
 
 
@@ -531,3 +533,13 @@ def test_bench_rates_converted_to_gib():
     assert new["disk_odirect_ok"] is True and new["tflops_bf16"] == 30.0
     cur = {"bench_version": 4, "pcie_gbs": 12.0}
     assert bench_rates_gib(cur) == cur
+
+
+def test_exact_reserves_more_vram_than_fast_on_8gb():
+    """Full backprop (exact, sel_bp=1) OOMed on Qwen4 at 16k tokens with fast's
+    reserve; the planner must reserve more for exact and give it fewer expert slots."""
+    fp = _qwen4_35b_fp()
+    exact = auto_plan(fp, HW_8GB_32RAM, preset="exact", tokens_per_step=16384)
+    fast = auto_plan(fp, HW_8GB_32RAM, preset="fast", tokens_per_step=16384)
+    assert exact.reserve_gb >= fast.reserve_gb + 0.5
+    assert exact.slots < fast.slots

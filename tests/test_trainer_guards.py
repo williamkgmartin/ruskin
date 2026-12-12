@@ -151,3 +151,9 @@ def test_cli_parses_max_step_tokens(monkeypatch):
     monkeypatch.setattr(ruskin_cli, "_cmd_train", lambda ns: seen.setdefault("ns", ns))
     ruskin_cli.main(["train", "--model", "m.gguf", "--data", "d.jsonl", "--out", "o", "--max-step-tokens", "14000"])
     assert seen["ns"].max_step_tokens == 14000
+
+
+def test_extra_step_reserve_scales_with_full_backprop():
+    half = _extra_step_reserve_gb(18800, 16384, stream_dim=8192, hidden=2048, vram_total_gb=8.0, sel_bp=0.5)
+    full = _extra_step_reserve_gb(18800, 16384, stream_dim=8192, hidden=2048, vram_total_gb=8.0, sel_bp=1.0)
+    assert full > half
