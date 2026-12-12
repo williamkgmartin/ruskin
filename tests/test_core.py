@@ -272,6 +272,75 @@ def test_streaming_acquire_many_cold_hit_no_self_eviction(tmp_path: Path):
         se.close()
 
 
+def _write_merged_moe_gguf(path: Path, n_layers: int, E: int, seed: int) -> GGUFModel:
+    w = GGUFWriter(str(path), "qwen3moe")
+    H, I = 128, 64
+    w.add_uint32("qwen3moe.block_count", n_layers)
+    w.add_uint32("qwen3moe.embedding_length", H)
+    w.add_uint32("qwen3moe.attention.head_count", 2)
+    w.add_uint32("qwen3moe.attention.head_count_kv", 2)
+    w.add_uint32("qwen3moe.attention.key_length", 64)
+    w.add_uint32("qwen3moe.rope.dimension_count", 64)
+    w.add_float32("qwen3moe.rope.freq_base", 10000.0)
+    w.add_uint32("qwen3moe.expert_count", E)
+    w.add_uint32("qwen3moe.expert_used_count", 2)
+    w.add_uint32("qwen3moe.expert_feed_forward_length", I)
+    w.add_float32("qwen3moe.attention.layer_norm_rms_epsilon", 1e-6)
+    w.add_string(Keys.Tokenizer.MODEL, "gpt2")
+    w.add_token_list([f"t{i}" for i in range(64)])
+    rng = np.random.default_rng(seed)
+    w.add_tensor("token_embd.weight", rng.standard_normal((64, H)).astype(np.float32) * 0.1)
+    for l in range(n_layers):
+        gu = rng.standard_normal((E, 2 * I, H)).astype(np.float32) * 0.1
+        dn = rng.standard_normal((E, H, I)).astype(np.float32) * 0.1
+        w.add_tensor(f"blk.{l}.ffn_gate_up_exps.weight", quantize(gu, GGMLQuantizationType.Q8_0), raw_dtype=GGMLQuantizationType.Q8_0)
+        w.add_tensor(f"blk.{l}.ffn_down_exps.weight", quantize(dn, GGMLQuantizationType.Q8_0), raw_dtype=GGMLQuantizationType.Q8_0)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return GGUFModel(path)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("use_working_set", [False, True])
+def test_host_tier_stale_entries_do_not_pin_slots(tmp_path: Path, use_working_set: bool):
+    """Regression: after an unmasked pass (step 1 / eval) fills the host tier with experts outside the fwd_topm
+    working set, those stale entries must be evicted first. Before the fix, eviction always preferred
+    GPU-duplicated entries, so stale host-only entries pinned slots forever and the working set (which fits in
+    host + GPU capacity) was re-read from disk every step."""
+    L, E = 4, 16
+    g = _write_merged_moe_gguf(tmp_path / "ws.gguf", L, E, seed=5)
+    ws = {l: [0, 1, 2, 3] for l in range(L)}  # 16 working-set experts
+    host = HostTier(g, list(range(L)), n_slots=20, threads=2)  # host alone holds the whole working set
+    se = StreamingExperts(g, list(range(L)), n_slots=4, host=host)
+
+    def sweep(layers, experts_of):
+        for l in layers:
+            for e in experts_of(l):
+                slots = se.acquire_many(l, [e])
+                se.release_many(l, [e], slots)
+
+    try:
+        sweep(range(L), lambda l: range(E))  # unmasked pass: fills host with mostly-stale experts
+        if use_working_set:
+            host.set_working_set(ws)
+        steady_reads = []
+        for _ in range(4):  # fwd then bwd scan of the working set, like a training step
+            host.stats.reset()
+            sweep(range(L), ws.__getitem__)
+            sweep(reversed(range(L)), ws.__getitem__)
+            steady_reads.append(host.stats.reads)
+        if use_working_set:
+            assert steady_reads[-2:] == [0, 0], steady_reads
+            res = host.residency(ws)
+            assert res["resident_allowed"] == res["working_set"] == 16, res
+        else:
+            assert steady_reads[-1] > 0, "control: without a working set the old policy should keep re-reading"
+    finally:
+        se.close()
+
+
 def test_guards_check_cpu_and_select_edge_cases():
     from ruskin import guards
 

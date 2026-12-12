@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import sys
@@ -29,9 +30,11 @@ def _cmd_plan(args) -> None:
     layers = list(range(args.layers)) if args.layers else None
     fp = inspect_gguf(g, layers)
     presets = ("exact", "fast", "turbo") if args.preset == "all" else (args.preset,)
+    from .precision import load_probe, probe_key
     plans = [
         auto_plan(fp, hw, preset=p, max_ram_gb=args.max_ram_gb, max_vram_gb=args.max_vram_gb,
-                  tokens_per_step=args.tokens_per_step, rank=args.rank, expert_lora_k=args.expert_lora_k)
+                  tokens_per_step=args.tokens_per_step, rank=args.rank, expert_lora_k=args.expert_lora_k,
+                  f16_probe=load_probe(probe_key(model_path, p)))
         for p in presets
     ]
     if args.json:
@@ -493,6 +496,79 @@ def _bench_disk_read_gbs(target_dir: Path, size_mb: int = 512, disk_file: Path |
                 pass
 
 
+def _cmd_precision_probe(args) -> None:
+    """Measure k (FP16-acc token multiplier vs BF16) with two short identical runs and cache it for the planner."""
+    import shlex
+    import statistics
+    import subprocess
+
+    from ._env import cache_dir
+    from .hf_hub import resolve_model_path
+    from .precision import choose_f16, eval_curve, f16_margin, fit_log_curve, k_at, probe_key, save_probe
+
+    model_path = resolve_model_path(args.model)
+    key = probe_key(model_path, args.preset)
+    out = Path(args.out) if args.out else cache_dir() / "precision_probe" / key.replace("|", "__")
+    out.mkdir(parents=True, exist_ok=True)
+    extra = shlex.split(args.train_args) if args.train_args else []
+    common = [
+        "--model", str(model_path), "--data", args.data, "--preset", args.preset,
+        "--steps", str(args.steps), "--eval-every", str(args.eval_every), "--eval-n", str(args.eval_n),
+        "--seed", str(args.seed), "--max-len", str(args.max_len), "--prefix-cache-dir", str(out / "prefix_cache"),
+        "--force",
+    ]
+    if args.eval_data:
+        common += ["--eval-data", args.eval_data]
+    if args.max_examples:
+        common += ["--max-examples", str(args.max_examples)]
+    if args.truncate:
+        common.append("--truncate")
+    arms = {"bf16": "--no-f16", "f16": "--f16"}
+    curves, tok_s = {}, {}
+    for arm, flag in arms.items():
+        run_dir = out / arm
+        cmd = [sys.executable, "-m", "ruskin", "train", *common, flag, "--out", str(run_dir), *extra]
+        print(f"[precision-probe] {arm}: {shlex.join(cmd)}", flush=True)
+        subprocess.run(cmd, check=True)
+        log = run_dir / "log.jsonl"
+        curves[arm] = eval_curve(log)
+        steps = [json.loads(l) for l in log.read_text().splitlines() if l.strip()]
+        rates = [r["tok_s"] for r in steps if "tok_s" in r and r.get("step", 0) >= 2]
+        tok_s[arm] = statistics.median(rates) if rates else float("nan")
+
+    fits = {arm: fit_log_curve(pts) for arm, pts in curves.items()}
+    horizon = curves["bf16"][-1][0]
+    k = k_at(fits["bf16"], fits["f16"], horizon)
+    s = tok_s["f16"] / tok_s["bf16"] if tok_s["bf16"] > 0 else float("nan")
+    probe = {
+        "bf16": fits["bf16"], "f16": fits["f16"], "horizon_tokens": horizon,
+        "points": {arm: pts for arm, pts in curves.items()},
+        "measured_tok_s": tok_s, "measured_speedup": s,
+        "data": args.data, "steps": args.steps, "seed": args.seed, "train_args": extra,
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    save_probe(key, probe)
+    use, _ = choose_f16(s, probe, horizon)
+    noise = max(fits["bf16"]["rmse"], fits["f16"]["rmse"])
+    gap = (fits["f16"]["a"] - fits["f16"]["b"] * math.log(horizon)) - (fits["bf16"]["a"] - fits["bf16"]["b"] * math.log(horizon))
+    print()
+    print(f"precision probe [{key}] over {horizon} train tokens:")
+    for arm in arms:
+        pts = ", ".join(f"{t}:{l:.4f}" for t, l in curves[arm])
+        print(f"  {arm:5s} eval loss (tokens:loss) {pts} | {tok_s[arm]:.0f} tok/s")
+    print(f"  fitted loss gap at horizon (f16 - bf16): {gap:+.4f} (fit rmse ~{noise:.4f}"
+          + ("; within noise -> treated as a tie" if abs(gap) <= noise else "") + ")")
+    print(f"  k = {k:.3f} (tokens FP16-acc needs per BF16 token), measured s = {s:.3f}, margin = {f16_margin():.2f}")
+    print(f"  -> {'FP16-acc' if use else 'BF16'} for runs like this one (rule: s > margin * k); "
+          f"the planner re-evaluates k at each run's own horizon with its simulated s.")
+    print(f"  saved to {precision_cache_path_str()}")
+
+
+def precision_cache_path_str() -> str:
+    from .precision import precision_cache_path
+    return str(precision_cache_path())
+
+
 def _cmd_bench(args) -> None:
     from concurrent.futures import ThreadPoolExecutor
     import numpy as np
@@ -690,7 +766,8 @@ def _cmd_bench(args) -> None:
     print(st.kv("VRAM copy", f"{dram_gbs:.1f} GB/s", status="info"))
     print(st.kv("Pinned H2D", f"{h2d_gbs:.2f} GB/s · Page-cache copy: {page_copy_gbs:.2f} GB/s", status="info"))
     print(st.kv("BF16 GEMM" if has_bf16 else "FP16-fp32", f"{bf16_tf:.1f} TFLOPS", status="info"))
-    f16_note = "fast/turbo eligible when >=1.20x e2e" if use_f16 else "bf16 default"
+    f16_note = ("fast/turbo eligible: used when e2e speedup s > 1.1 x measured k (`ruskin precision-probe`)"
+                if use_f16 else "bf16 default")
     print(st.kv("FP16-acc", f"{f16_tf:.1f} TFLOPS ({ratio:.2f}x -> {f16_note})", status="info"))
     print(st.kv("Launch", f"{launch_us:.1f} us/kernel", status="info"))
     print()
@@ -869,6 +946,27 @@ def main(argv: list[str] | None = None) -> None:
     p_sm.add_argument("--max-vram-gb", type=float, default=0.0,
                       help="Cap planner GPU VRAM budget in GiB (0 = auto; env: RUSKIN_MAX_VRAM_GB)")
     p_sm.set_defaults(func=_cmd_sample)
+
+    # precision-probe
+    p_pp = sub.add_parser("precision-probe",
+                          help="Measure BF16 vs FP16-acc loss per token (k) with two short runs; cached for the planner")
+    p_pp.add_argument("--model", "--gguf", dest="model", required=True, help="Path to GGUF (shard 1) or hf:<repo>:<quant>")
+    p_pp.add_argument("--data", required=True, help="Training JSONL/Parquet or hf:<dataset>")
+    p_pp.add_argument("--eval-data", default="", help="Held-out eval set (recommended)")
+    p_pp.add_argument("--preset", default="turbo", choices=["fast", "turbo"],
+                      help="Preset to probe (k is cached per model + preset; exact always uses BF16)")
+    p_pp.add_argument("--steps", type=int, default=30, help="Steps per arm (default: 30)")
+    p_pp.add_argument("--eval-every", type=int, default=5, help="Eval interval; needs >= 2 evals after step 0 (default: 5)")
+    p_pp.add_argument("--eval-n", type=int, default=64)
+    p_pp.add_argument("--max-examples", type=int, default=0)
+    p_pp.add_argument("--max-len", type=int, default=1024)
+    p_pp.add_argument("--truncate", action="store_true")
+    p_pp.add_argument("--seed", type=int, default=0)
+    p_pp.add_argument("--out", default="", help="Probe run directory (default: under the ruskin cache dir)")
+    p_pp.add_argument("--train-args", default="",
+                      help="Extra `ruskin train` flags applied identically to both arms, as one quoted string "
+                           "(e.g. \"--slots 1399 --no-pin-gguf\")")
+    p_pp.set_defaults(func=_cmd_precision_probe)
 
     # bench
     p_bn = sub.add_parser("bench", help="Benchmark GPU compute, PCIe H2D, and disk read speed (cached for planner)")

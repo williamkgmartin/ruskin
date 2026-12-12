@@ -20,6 +20,7 @@ import torch
 
 from ._env import cache_dir, env_float, read_cgroup_memory_bytes
 from .gguf_file import GGUFModel
+from .precision import choose_f16
 
 GB = 1e9
 GiB = 1 << 30
@@ -403,6 +404,10 @@ class TrainingPlan:
     est_act_ram_gb: float = 0.0
     # Reclaimable OS page cache (non-zero in page_cache tier where experts live in Linux file cache, not pinned anon RAM)
     est_page_cache_gb: float = 0.0
+    # Precision decision (fast/turbo on consumer GPUs): simulated FP16-acc speedup s and measured token
+    # multiplier k (0.0 = no `ruskin precision-probe` result, so BF16 is kept). FP16-acc iff s > margin * k.
+    f16_speedup: float = 0.0
+    f16_k: float = 0.0
 
     def ram_overcommit_gb(self) -> float:
         return max(0.0, self.est_ram_gb - self.ram_budget_gb) if self.ram_budget_gb > 0 else 0.0
@@ -978,8 +983,14 @@ def auto_plan(
     tokens_per_step: int = 0,
     rank: int = 16,
     expert_lora_k: int = 0,
+    f16_probe: dict | None = None,
+    horizon_tokens: float = 0.0,
 ) -> TrainingPlan:
-    """Compute an optimal, OOM-safe training plan by evaluating feasible candidates with ``simulate_step``."""
+    """Compute an optimal, OOM-safe training plan by evaluating feasible candidates with ``simulate_step``.
+
+    ``f16_probe`` is the cached ``ruskin precision-probe`` result for this model + preset (see ``precision.py``);
+    ``horizon_tokens`` is the planned run length in train tokens, used to read the probe's k at the right point.
+    """
     assert preset in ("exact", "fast", "turbo"), f"unknown preset {preset!r}"
     dims = _resolved_arch_dims(fp)
 
@@ -1196,8 +1207,11 @@ def auto_plan(
                 )
 
                 # Evaluate precision candidates (BF16 vs FP16-acc on consumer GPUs in fast/turbo).
-                # Require >= 1.20x end-to-end speedup to trade FP32-acc BF16 for FP16-acc.
+                # FP16-acc only when its simulated speedup s beats margin * k, where k is the measured token
+                # multiplier FP16-acc needs to match BF16's loss (precision.choose_f16). No probe -> BF16.
                 chosen_f16 = f16_candidates[0]
+                f16_speedup = 0.0
+                f16_k = 0.0
                 sim = simulate_step(
                     fp, hw,
                     expert_tier=expert_tier,
@@ -1245,7 +1259,10 @@ def auto_plan(
                         rank=rank,
                         expert_lora_k=expert_lora_k,
                     )
-                    if sim_f16.tok_s >= sim.tok_s * 1.20:
+                    f16_speedup = sim_f16.tok_s / max(1e-9, sim.tok_s)
+                    use_it, k = choose_f16(f16_speedup, f16_probe, horizon_tokens)
+                    f16_k = k if k is not None else 0.0
+                    if use_it:
                         chosen_f16 = True
                         sim = sim_f16
 
@@ -1287,6 +1304,8 @@ def auto_plan(
                     ram_budget_gb=round(ram_budget, 2),
                     est_act_ram_gb=round(act_ram_gb, 2),
                     est_page_cache_gb=est_page_cache_gb,
+                    f16_speedup=round(f16_speedup, 3),
+                    f16_k=round(f16_k, 3) if f16_k != float("inf") else f16_k,
                 )
                 candidates.append((expert_tier != "nvme", score, plan))
 
@@ -1432,6 +1451,11 @@ def format_plan_summary(fp: ModelFootprint, hw: HardwareProfile, plans: list[Tra
             notes.append("full-depth, near-lossless")
         elif p.preset == "turbo":
             notes.append(f"suffix from L{p.prefix_cache_layer}" if p.prefix_cache_layer else "looped (same as fast)")
+        if p.f16_speedup > 0:
+            if p.f16_k <= 0:
+                notes.append(f"fp16-acc {p.f16_speedup:.2f}x, k unmeasured -> bf16 (run `ruskin precision-probe`)")
+            else:
+                notes.append(f"fp16-acc s={p.f16_speedup:.2f}x vs 1.1*k={1.1 * p.f16_k:.2f}")
         if p.est_page_cache_gb > 0:
             notes.append(f"+{p.est_page_cache_gb:.1f}G page cache")
         if p.host_cache_gb > 0:
