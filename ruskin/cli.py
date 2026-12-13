@@ -877,7 +877,7 @@ def main(argv: list[str] | None = None) -> None:
 
     g_tr = p_tr.add_argument_group("Training")
     g_tr.add_argument("--preset", default="exact", choices=["exact", "fast"],
-                      help="exact (lossless QLoRA), fast (full-depth near-lossless, ~1.5-2.4x faster)")
+                      help="exact (lossless QLoRA), fast (near-lossless, ~1.5-2.4x faster)")
     g_tr.add_argument("--steps", type=int, default=0, help="Optimizer steps (default: 1 epoch unless --epochs set)")
     g_tr.add_argument("--time-budget-min", type=float, default=0.0,
                       help="Stop after N minutes of wall time (load and prefix build count, eval does not); "
