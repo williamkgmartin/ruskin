@@ -991,7 +991,7 @@ def _estimate_reserve_gb(
     # Add PyTorch caching allocator fragmentation factor + CUDA context headroom
     reserve = ws_gb * 1.15 + 0.45
     # Clamp sensibly so small 6-8 GB laptops stay within tested OOM-safe floors while larger cards stay conservative
-    min_floor = 1.55 if vram_budget <= 6.5 else 2.0 if vram_budget <= 9.0 else 2.5 if vram_budget <= 17.0 else 3.0
+    min_floor = 1.55 if vram_budget <= 6.5 else 2.0 if vram_budget <= 9.0 else 2.5 if vram_budget <= 17.0 else (3.4 if sel_bp > 0.5 else 3.0)
     if H >= 3072:
         min_floor = max(min_floor, 3.2 if vram_budget > 6.5 else 2.4)
     # the cap keeps room for the expert pool; at 0.45 it cut exact's full-backprop reserve below what it needs
@@ -1135,12 +1135,14 @@ def auto_plan(
     act_candidates.append(("cpu", "bf16", True))
 
     pool_all_gb = (total_active_experts * fp.slot_bytes) / GiB if fp.slot_bytes > 0 else (active_expert_bytes / GiB)
+    active_working_slots = active_layers * (min(fp.n_experts, fwd_topm) if fwd_topm > 0 else fp.n_experts)
     min_gpu_pool_gb = min(pool_all_gb, max(1.0, 1.5 * layer_expert_bytes / GiB))
     candidates: list[tuple[bool, float, TrainingPlan]] = []  # (is_non_disk, score, plan)
 
     for T in t_candidates:
+        micro_t = min(tokens_per_micro, T)
         for dense_offload in (False, True):
-            reserve_gb = _estimate_reserve_gb(fp, dims, T, tokens_per_micro, dense_offload, vram_budget, cc_major=hw.cc_major,
+            reserve_gb = _estimate_reserve_gb(fp, dims, T, micro_t, dense_offload, vram_budget, cc_major=hw.cc_major,
                                               sel_bp=sel_bp)
             opt_cpu = lora_state_gb > max(0.8, 0.25 * (vram_budget - reserve_gb))
             vram_used_fixed = head_gb + (0.0 if dense_offload else dense_gb) + (lora_state_gb * 0.5 if opt_cpu else lora_state_gb)
@@ -1191,6 +1193,11 @@ def auto_plan(
                 est_page_cache_gb = 0.0
                 if slots >= total_active_experts:
                     expert_tier = "gpu"
+                elif slots >= int(active_working_slots * 0.95):
+                    # Active training working set fits on GPU (0 steady-state expert misses);
+                    # avoid cudaHostRegister pinning a 20-30 GiB GGUF for negligible H2D traffic.
+                    expert_tier = "page_cache"
+                    est_page_cache_gb = round(max(0.0, (total_active_experts - slots) * fp.slot_bytes) / GiB, 2)
                 elif (fp.expert_shard_bytes / GiB) <= avail_expert_ram_gb - 2.0 and fp.expert_shard_bytes > 0:
                     expert_tier = "pinned_ram"
                     pin_gguf = True
@@ -1207,7 +1214,7 @@ def auto_plan(
                 if ple_gb > 0 and prefix_cache_layer == 0:
                     expert_ram_used = (
                         fp.expert_shard_bytes / GiB if pin_gguf
-                        else active_expert_bytes / GiB if expert_tier == "page_cache"
+                        else est_page_cache_gb if expert_tier == "page_cache"
                         else host_cache_gb if expert_tier == "nvme"
                         else 0.0
                     )
@@ -1252,7 +1259,7 @@ def auto_plan(
                     recompute_mids=recompute_mids,
                     opt_cpu=opt_cpu,
                     tokens_per_step=T,
-                    tokens_per_micro=tokens_per_micro,
+                    tokens_per_micro=micro_t,
                     ple_ram_resident=ple_ram_resident,
                     ple_cache_mb=ple_cache_mb,
                     prefix_cache_layer=prefix_cache_layer,
@@ -1276,7 +1283,7 @@ def auto_plan(
                         recompute_mids=recompute_mids,
                         opt_cpu=opt_cpu,
                         tokens_per_step=T,
-                        tokens_per_micro=tokens_per_micro,
+                        tokens_per_micro=micro_t,
                         ple_ram_resident=ple_ram_resident,
                         ple_cache_mb=ple_cache_mb,
                         prefix_cache_layer=prefix_cache_layer,
@@ -1314,7 +1321,7 @@ def auto_plan(
                     act_quant=act_quant,
                     recompute_mids=recompute_mids,
                     tokens_per_step=T,
-                    tokens_per_micro=tokens_per_micro,
+                    tokens_per_micro=micro_t,
                     moe_chunk=moe_chunk,
                     ple_ram_resident=ple_ram_resident,
                     ple_cache_mb=ple_cache_mb,
@@ -1352,8 +1359,9 @@ def auto_plan(
     if best_plan is None:
         # Extreme fallback (e.g., tiny synthetic VRAM cap): force dense_offload + cpu:int4/bf16
         T = t_candidates[-1]
+        micro_t = min(tokens_per_micro, T)
         use_f16_fb = f16_candidates[0]
-        reserve_gb = _estimate_reserve_gb(fp, dims, T, tokens_per_micro, True, vram_budget, sel_bp=sel_bp)
+        reserve_gb = _estimate_reserve_gb(fp, dims, T, micro_t, True, vram_budget, sel_bp=sel_bp)
         opt_cpu = lora_state_gb > max(0.8, 0.25 * max(1.0, vram_budget - reserve_gb))
         vram_used_fixed = head_gb + (lora_state_gb * 0.5 if opt_cpu else lora_state_gb)
         free_for_slots_gb = max(0.5, vram_budget - reserve_gb - vram_used_fixed)
@@ -1367,7 +1375,7 @@ def auto_plan(
         sim = simulate_step(
             fp, hw, expert_tier="nvme", slots=slots, host_cache_gb=host_cache_gb, dense_offload=True,
             use_f16=use_f16_fb, act_device="cpu", act_quant=act_quant, recompute_mids=True, opt_cpu=opt_cpu,
-            tokens_per_step=T, tokens_per_micro=tokens_per_micro, prefix_cache_layer=prefix_cache_layer,
+            tokens_per_step=T, tokens_per_micro=micro_t, prefix_cache_layer=prefix_cache_layer,
             fwd_topm=fwd_topm, bwd_topk_mass=bwd_topk_mass, train_topk=train_topk, sel_bp=sel_bp,
             rank=rank, expert_lora_k=expert_lora_k,
         )
@@ -1375,7 +1383,7 @@ def auto_plan(
             preset=preset, expert_tier="nvme", use_f16=use_f16_fb, dense_offload=True, opt_cpu=opt_cpu,
             pin_gguf=False, host_cache_gb=host_cache_gb, slots=slots, reserve_gb=reserve_gb,
             act_device="cpu", act_quant=act_quant, recompute_mids=True, tokens_per_step=T,
-            tokens_per_micro=tokens_per_micro, moe_chunk=moe_chunk, ple_ram_resident=False, ple_cache_mb=192,
+            tokens_per_micro=micro_t, moe_chunk=moe_chunk, ple_ram_resident=False, ple_cache_mb=192,
             bwd_topk_mass=bwd_topk_mass, fwd_topm=fwd_topm, train_topk=train_topk, sel_bp=sel_bp,
             sel_mode=sel_mode, prefix_cache_layer=prefix_cache_layer,
             est_vram_gb=round(vram_used_fixed + (slots * fp.slot_bytes) / GiB + reserve_gb * 0.70, 2),

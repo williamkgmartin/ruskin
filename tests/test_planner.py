@@ -546,3 +546,30 @@ def test_exact_reserves_more_vram_than_fast_on_8gb():
     fast = auto_plan(fp, HW_8GB_32RAM, preset="fast", tokens_per_step=16384)
     assert exact.reserve_gb >= fast.reserve_gb + 0.5
     assert exact.slots < fast.slots
+
+
+def test_colab_l4_qwen4_fast_avoids_unnecessary_pin_gguf_and_clamps_micro():
+    """On a 22 GiB L4, fast's active working set (40*128=5120 experts) fits inside its ~10k GPU slots:
+    it must NOT enable pin_gguf (which stalls startup 5+ min pinning a 30 GiB cloud GGUF for ~0 misses),
+    and tokens_per_micro must never exceed tokens_per_step."""
+    hw_l4 = HardwareProfile(
+        "NVIDIA L4", 22.0, 21.8, 53.0, 48.8, 8, 9, False,
+        tflops_bf16=71.9, tflops_f16=81.7, dram_gbs=214.0, pcie_gbs=11.4, disk_gbs=0.45, cpu_count=12,
+    )
+    fp = ModelFootprint(
+        arch="qwen4exp", n_layers=40, n_accesses=40, hidden=2048, stream_dim=8192,
+        n_experts=256, top_k=8, expert_dim=512,
+        total_bytes=int(29.84 * GiB), expert_bytes=int(16.25 * GiB),
+        expert_shard_bytes=int(20.0 * GiB), dense_bytes=int(1.58 * GiB),
+        head_bytes=int(0.39 * GiB), ple_bytes=int(10.73 * GiB),
+        slot_bytes=int(16.25 * GiB // 10240), n_shards=2, expert_qtype=23,
+    )
+    p_exact = auto_plan(fp, hw_l4, preset="exact")
+    p_fast = auto_plan(fp, hw_l4, preset="fast")
+    assert p_exact.tokens_per_micro <= p_exact.tokens_per_step
+    assert p_exact.expert_tier == "gpu"
+    assert p_exact.pin_gguf is False
+    assert p_fast.tokens_per_micro <= p_fast.tokens_per_step
+    assert p_fast.pin_gguf is False
+    assert p_fast.ple_ram_resident is True
+    assert p_fast.est_tok_s > p_exact.est_tok_s
