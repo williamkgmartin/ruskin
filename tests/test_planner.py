@@ -121,11 +121,10 @@ def test_inkling2_mini_presets_and_scaling():
 
     p8_exact = auto_plan(fp, HW_8GB_32RAM, preset="exact")
     p8_fast = auto_plan(fp, HW_8GB_32RAM, preset="fast")
-    p8_turbo = auto_plan(fp, HW_8GB_32RAM, preset="turbo")
     assert p8_exact.bwd_topk_mass == 0 and p8_exact.fwd_topm == 0
     assert p8_fast.bwd_topk_mass == 48 and p8_fast.fwd_topm == 80 and p8_fast.train_topk == 6
-    assert p8_turbo.prefix_cache_layer == 0  # Looped architecture never enables prefix cache
-    assert p8_turbo.sel_bp == 1.0  # Looped architecture keeps sel_bp=1.0
+    assert p8_fast.prefix_cache_layer == 0
+    assert p8_fast.sel_bp == 1.0  # Looped architecture keeps sel_bp=1.0
     assert p8_fast.est_tok_s > p8_exact.est_tok_s
 
     p24 = auto_plan(fp, HW_24GB_64RAM, preset="exact")
@@ -142,10 +141,9 @@ def test_qwen35_397b_nvme_tier_and_datacenter_gpu():
     assert p8.host_cache_gb > 0
     assert p8.tokens_per_step == 16384  # Amortizes NVMe passes
 
-    p8_turbo = auto_plan(fp, HW_8GB_32RAM, preset="turbo")
-    assert p8_turbo.prefix_cache_layer == 30
-    assert p8_turbo.sel_bp == 0.5
-    assert p8_turbo.est_tok_s > p8.est_tok_s
+    p8_fast = auto_plan(fp, HW_8GB_32RAM, preset="fast")
+    assert p8_fast.prefix_cache_layer == 0
+    assert p8_fast.est_tok_s > p8.est_tok_s
 
     p80 = auto_plan(fp, HW_80GB_H100, preset="exact")
     assert p80.use_f16 is False  # Datacenter H100 has full-speed bf16
@@ -155,7 +153,7 @@ def test_qwen35_397b_nvme_tier_and_datacenter_gpu():
     assert p80.slots > p8.slots * 10
 
 
-@pytest.mark.parametrize("preset", ["exact", "fast", "turbo"])
+@pytest.mark.parametrize("preset", ["exact", "fast"])
 def test_format_plan_smoke(preset):
     fp = _qwen4_35b_fp()
     plan = auto_plan(fp, HW_8GB_32RAM, preset=preset)
@@ -163,6 +161,12 @@ def test_format_plan_smoke(preset):
     assert f"Plan [{preset}]" in txt
     assert "PLE=" in txt
     assert "Est" in txt
+
+
+def test_turbo_preset_retired_with_actionable_error():
+    fp = _qwen4_35b_fp()
+    with pytest.raises(ValueError, match="--preset fast"):
+        auto_plan(fp, HW_8GB_32RAM, preset="turbo")
 
 
 def test_colab_l4_scaling():
@@ -261,17 +265,16 @@ def test_colab_t4_turing_plan():
     assert p_ink.est_vram_gb <= hw_t4_hi.vram_total_gb
 
     hw_t4_std = HardwareProfile("Tesla T4", 14.6, 14.4, 12.7, 10.8, 7, 5, False, t4_f32, t4_dram, t4_pcie, 1.6, tflops_f16=t4_f16, cpu_count=2)
-    p_q4_std = auto_plan(_qwen4_35b_fp(), hw_t4_std, preset="turbo")
-    assert p_q4_std.expert_tier == "gpu"
+    p_q4_std = auto_plan(_qwen4_35b_fp(), hw_t4_std, preset="fast")
     assert p_q4_std.est_vram_gb <= hw_t4_std.vram_total_gb
 
     # Verify Turing FP32 GDN fallback and 2-vCPU streaming penalties lower predicted tok/s vs 8-vCPU sm_89 at equal raw specs
     hw_t4_8cpu = HardwareProfile("Tesla T4", 14.6, 14.4, 12.7, 10.8, 7, 5, False, t4_f32, t4_dram, t4_pcie, 2.5, tflops_f16=t4_f16, cpu_count=8)
     hw_t4_2cpu = HardwareProfile("Tesla T4", 14.6, 14.4, 12.7, 10.8, 7, 5, False, t4_f32, t4_dram, t4_pcie, 2.5, tflops_f16=t4_f16, cpu_count=2)
     hw_ada_8cpu = HardwareProfile("Ada-ref", 14.6, 14.4, 12.7, 10.8, 8, 9, False, t4_f32, t4_dram, t4_pcie, 2.5, tflops_f16=t4_f16, cpu_count=8)
-    p_turing_turbo = auto_plan(_qwen4_35b_fp(), hw_t4_8cpu, preset="turbo")
-    p_ada_turbo = auto_plan(_qwen4_35b_fp(), hw_ada_8cpu, preset="turbo")
-    assert p_turing_turbo.est_tok_s < p_ada_turbo.est_tok_s * 0.65
+    p_turing_fast = auto_plan(_qwen4_35b_fp(), hw_t4_8cpu, preset="fast")
+    p_ada_fast = auto_plan(_qwen4_35b_fp(), hw_ada_8cpu, preset="fast")
+    assert p_turing_fast.est_tok_s < p_ada_fast.est_tok_s * 0.75
     p_2cpu_nvme = auto_plan(_qwen4_35b_fp(), hw_t4_2cpu, preset="exact", tokens_per_step=8192)
     p_8cpu_nvme = auto_plan(_qwen4_35b_fp(), hw_t4_8cpu, preset="exact", tokens_per_step=8192)
     assert p_2cpu_nvme.est_tok_s < p_8cpu_nvme.est_tok_s * 0.85
@@ -495,19 +498,19 @@ def test_6gb_vram_and_inkling2_micro_and_page_cache_ux():
     if p_pgc.expert_tier == "page_cache":
         assert p_pgc.est_page_cache_gb > 10.0
 
-    # format_plan_summary prints header once and includes all 3 presets
-    plans = [auto_plan(_qwen4_35b_fp(), HW_8GB_32RAM, preset=pr) for pr in ("exact", "fast", "turbo")]
+    # format_plan_summary prints header once and includes both active presets
+    plans = [auto_plan(_qwen4_35b_fp(), HW_8GB_32RAM, preset=pr) for pr in ("exact", "fast")]
     summary = format_plan_summary(_qwen4_35b_fp(), HW_8GB_32RAM, plans)
     assert summary.count("Hardware :") == 1
-    assert "exact" in summary and "fast" in summary and "turbo" in summary
+    assert "exact" in summary and "fast" in summary and "turbo" not in summary
     assert "Placement :" in summary
 
 
 def test_precision_rule_planner_wiring():
-    """fast/turbo on a consumer GPU: BF16 without a probe; FP16-acc only when simulated s > 1.1 * k."""
+    """fast on a consumer GPU: BF16 without a probe; FP16-acc only when simulated s > 1.1 * k."""
     import math
     fp = _qwen4_35b_fp()
-    p_none = auto_plan(fp, HW_8GB_32RAM, preset="turbo")
+    p_none = auto_plan(fp, HW_8GB_32RAM, preset="fast")
     assert p_none.use_f16 is False and p_none.f16_k == 0.0
     s = p_none.f16_speedup
     assert s > 1.0, "consumer GeForce should simulate an fp16-acc speedup"
@@ -515,10 +518,10 @@ def test_precision_rule_planner_wiring():
     def probe(k):
         return {"bf16": {"a": 3.0, "b": 0.15}, "f16": {"a": 3.0 + 0.15 * math.log(k), "b": 0.15}, "horizon_tokens": 1e5}
 
-    p_fast = auto_plan(fp, HW_8GB_32RAM, preset="turbo", f16_probe=probe(1.0))
+    p_fast = auto_plan(fp, HW_8GB_32RAM, preset="fast", f16_probe=probe(1.0))
     assert p_fast.f16_k == pytest.approx(1.0)
     assert p_fast.use_f16 is (s > 1.1)
-    p_slow = auto_plan(fp, HW_8GB_32RAM, preset="turbo", f16_probe=probe(s))  # wall-clock tie -> BF16
+    p_slow = auto_plan(fp, HW_8GB_32RAM, preset="fast", f16_probe=probe(s))  # wall-clock tie -> BF16
     assert p_slow.use_f16 is False
     # exact never considers fp16-acc on Ampere+, probe or not
     assert auto_plan(fp, HW_8GB_32RAM, preset="exact", f16_probe=probe(1.0)).use_f16 is False

@@ -115,6 +115,10 @@ def push_adapter(
         raise ImportError("Pushing adapters requires `huggingface-hub` (`pip install huggingface-hub`).") from exc
 
     run = Path(run_dir).expanduser()
+    if not run.exists():
+        raise FileNotFoundError(f"Run directory not found: {run}")
+    if not (run / "args.json").exists():
+        raise FileNotFoundError(f"Not a valid Ruskin run directory (missing args.json): {run}")
     clean_repo = _strip_hf_prefix(repo_id)
 
     gguf_name = "adapter_sparse.gguf" if sparse_experts else "adapter.gguf"

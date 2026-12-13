@@ -422,12 +422,12 @@ class StreamingExperts(ExpertProvider):
             self.parallel_copy = self.stats.stall_s > STALL_FRACTION * step_s
 
     def close(self):
-        if self.copy_pool is not None:
-            self.copy_pool.shutdown(wait=False)
         if self.ra_q is not None:
             self.ra_q.put(None)
         self.q.put(None)
         self.worker.join()
+        if self.copy_pool is not None:
+            self.copy_pool.shutdown(wait=True)
         if self.host is not None:
             self.host.close()
         if self.pinned_ptrs:

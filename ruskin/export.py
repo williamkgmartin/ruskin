@@ -133,8 +133,15 @@ def export_gguf_lora(
     sparse_experts: bool = False,
 ) -> Path:
     run = Path(run_dir).expanduser()
-    args = json.loads((run / "args.json").read_text())
+    if not run.exists():
+        raise FileNotFoundError(f"Run directory not found: {run}")
+    args_path = run / "args.json"
+    if not args_path.exists():
+        raise FileNotFoundError(f"Not a valid Ruskin run directory (missing args.json): {run}")
+    args = json.loads(args_path.read_text())
     base_spec = str(gguf_path or args.get("model") or args.get("gguf") or "")
+    if not base_spec:
+        raise ValueError(f"Base model path not found in {args_path}; pass --model")
     base_path = Path(resolve_model_path(base_spec)).expanduser()
     sd = load_adapter_weights(run, from_ckpt=from_ckpt)
 

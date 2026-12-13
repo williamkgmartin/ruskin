@@ -698,7 +698,11 @@ KERNEL_SPECS: list[KernelSpec] = [
                train=True),
     KernelSpec("expert_act_bwd", _act_inputs, _act_bwd_fn, _act_bwd_ref, dims={"N": _ROWS, "I": Dim(1, 4096)},
                variants={"act": ("swiglu", "situ"), "scaled": (False, True), "out_fp32": (False, True)},
-               layout=("gu", "p")),
+               layout=("gu", "p"),
+               contract=lambda case: kh.Contract(
+                   fn_ulps=4.0,
+                   decisions=("torch.compile lowers split-sigmoid + cosh-reciprocal in situ backward (~3-4 ULP)",),
+               ) if case.variant["act"] == "situ" else kh.Contract()),
     KernelSpec("expert_act_fwd", _act_inputs, _act_fwd_fn, _act_fwd_ref, dims={"N": _ROWS, "I": Dim(1, 4096)},
                variants={"act": ("swiglu", "situ"), "scaled": (False, True), "out_fp32": (False,)}, layout=("gu",)),
     KernelSpec("qlinear", _qlin_inputs, _qlin_fn, _qlin_ref,

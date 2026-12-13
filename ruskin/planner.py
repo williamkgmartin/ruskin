@@ -189,6 +189,9 @@ def detect_hardware(device: int = 0) -> HardwareProfile:
     cuda_ok, _ = cuda_available_quiet()
     if not cuda_ok:
         return HardwareProfile("CPU", 0.0, 0.0, ram_tot, ram_avail, 0, 0, False)
+    count = torch.cuda.device_count()
+    if device < 0 or device >= count:
+        raise RuntimeError(f"Requested CUDA device {device}, but only {count} CUDA device(s) are visible.")
     props = torch.cuda.get_device_properties(device)
     free_b, total_b = torch.cuda.mem_get_info(device)
     name = props.name
@@ -1013,7 +1016,14 @@ def auto_plan(
     ``f16_probe`` is the cached ``ruskin precision-probe`` result for this model + preset (see ``precision.py``);
     ``horizon_tokens`` is the planned run length in train tokens, used to read the probe's k at the right point.
     """
-    assert preset in ("exact", "fast", "turbo"), f"unknown preset {preset!r}"
+    if preset == "turbo":
+        raise ValueError(
+            "Preset 'turbo' (upper-half suffix-only training) was retired because full-depth '--preset fast' "
+            "reaches lower loss faster in wall-clock time. Use '--preset fast' instead "
+            "(or pass '--preset fast --prefix-cache-layer <N>' to explicitly freeze lower layers)."
+        )
+    if preset not in ("exact", "fast"):
+        raise ValueError(f"Unknown preset {preset!r}; expected 'exact' or 'fast'.")
     dims = _resolved_arch_dims(fp)
 
     # 1. Preset approximation knobs
@@ -1024,7 +1034,7 @@ def auto_plan(
     sel_mode = "sample"
     prefix_cache_layer = 0
 
-    if preset in ("fast", "turbo"):
+    if preset == "fast":
         if fp.arch == "qwen4exp":
             bwd_topk_mass = min(64, fp.n_experts)
             fwd_topm = min(128, fp.n_experts)
@@ -1037,11 +1047,6 @@ def auto_plan(
         else:
             bwd_topk_mass = min(96 if fp.n_experts >= 512 else 64, fp.n_experts)
             fwd_topm = min(256 if fp.n_experts >= 512 else 128, fp.n_experts)
-            if preset == "turbo":
-                sel_bp = 0.5
-
-    if preset == "turbo" and fp.arch != "inkling2_loop" and fp.n_layers >= 8:
-        prefix_cache_layer = fp.n_layers // 2
 
     active_layers = fp.n_layers - prefix_cache_layer
     active_accesses = max(1, int(round(fp.n_accesses * (active_layers / max(1, fp.n_layers)))))
@@ -1472,21 +1477,16 @@ def format_plan_summary(fp: ModelFootprint, hw: HardwareProfile, plans: list[Tra
             notes.append("lossless")
         elif p.preset == "fast":
             notes.append("full-depth, near-lossless")
-        elif p.preset == "turbo":
-            notes.append(f"suffix from L{p.prefix_cache_layer}" if p.prefix_cache_layer else "looped (same as fast)")
-        if p.f16_speedup > 0:
-            if p.f16_k <= 0:
-                notes.append(f"fp16-acc {p.f16_speedup:.2f}x, k unmeasured -> bf16 (run `ruskin precision-probe`)")
-            else:
-                notes.append(f"fp16-acc s={p.f16_speedup:.2f}x vs 1.1*k={1.1 * p.f16_k:.2f}")
+        if p.f16_speedup > 0 and p.f16_k > 0:
+            notes.append(f"fp16-acc {p.f16_speedup:.2f}x vs 1.1*k={1.1 * p.f16_k:.2f}")
         if p.est_page_cache_gb > 0:
-            notes.append(f"+{p.est_page_cache_gb:.1f}G page cache")
+            notes.append(f"+{p.est_page_cache_gb:.1f} GiB page cache")
         if p.host_cache_gb > 0:
-            notes.append(f"{p.host_cache_gb:.1f}G host cache")
+            notes.append(f"{p.host_cache_gb:.1f} GiB host cache")
         if p.dense_offload:
             notes.append("dense_offload")
         if p.ram_overcommit_gb() > 0.25:
-            notes.append(f"OVER RAM BUDGET (+{p.ram_overcommit_gb():.1f}G)")
+            notes.append(f"OVER RAM BUDGET (+{p.ram_overcommit_gb():.1f} GiB)")
         lines.append(
             f"{p.preset:<8} {f'~{p.est_tok_s:.0f} tok/s':>11} {prec:<12} {p.expert_tier:<11} "
             f"{f'~{p.est_vram_gb:.1f} GiB':>8} {f'~{p.est_ram_gb:.1f} GiB':>13} {nvme:>10}  {', '.join(notes)}"
@@ -1497,5 +1497,17 @@ def format_plan_summary(fp: ModelFootprint, hw: HardwareProfile, plans: list[Tra
     if fp.ple_bytes:
         ple_note = "RAM-resident" if p0.ple_ram_resident else f"disk-backed ({p0.ple_cache_mb} MiB direct-mapped cache)"
         lines.append(f"PLE table : {fp.ple_bytes / GiB:.2f} GiB ({ple_note})")
-    lines.append(f"Step size : exact ~{p0.tokens_per_step} tok/step (micro={p0.tokens_per_micro}, act={p0.act_device}:{p0.act_quant})")
+    step_parts = []
+    for p in plans:
+        desc = f"~{p.tokens_per_step} tok/step (micro={p.tokens_per_micro}, act={p.act_device}:{p.act_quant})"
+        if not step_parts or step_parts[-1][1] != desc:
+            step_parts.append((p.preset, desc))
+    if len(step_parts) == 1:
+        lines.append(f"Step size : {step_parts[0][1]}")
+    else:
+        lines.append("Step size : " + " | ".join(f"{name} {desc}" for name, desc in step_parts))
+    probe_cands = [p for p in plans if p.f16_speedup >= 1.25 and p.f16_k <= 0]
+    if probe_cands:
+        best_s = max(p.f16_speedup for p in probe_cands)
+        lines.append(f"Precision : BF16 default (fp16-acc est. {best_s:.2f}x; run `ruskin precision-probe` to verify quality)")
     return "\n".join(lines)

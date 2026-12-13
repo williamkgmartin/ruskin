@@ -12,6 +12,7 @@ from pathlib import Path
 
 # Must be set before importing torch so CUDA caching allocator enables expandable segments.
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 
 from . import __version__
 
@@ -29,7 +30,7 @@ def _cmd_plan(args) -> None:
     hw = detect_hardware(dev_idx)
     layers = list(range(args.layers)) if args.layers else None
     fp = inspect_gguf(g, layers)
-    presets = ("exact", "fast", "turbo") if args.preset == "all" else (args.preset,)
+    presets = ("exact", "fast") if args.preset == "all" else (args.preset,)
     from .precision import load_probe, probe_key
     plans = [
         auto_plan(fp, hw, preset=p, max_ram_gb=args.max_ram_gb, max_vram_gb=args.max_vram_gb,
@@ -181,16 +182,19 @@ def _exec_serve(rest: list[str]) -> None:
             print(
                 "usage: ruskin serve --model <model.gguf> [--lora name=adapter.gguf] [ruskin-serve options...]\n\n"
                 "Forwards all arguments to `ruskin-serve` (from the companion RuskInfer / `ruskinfer` package).\n"
-                "Install RuskInfer (`ruskinfer`) in this environment:\n"
-                '  RUSKIN_NATIVE_ARCH=1 uv pip install --no-build-isolation "ruskinfer[accel] @ git+https://github.com/williamkgmartin/ruskinfer.git"'
+                "Install RuskInfer (`ruskinfer`) in this environment (CUDA 13):\n"
+                '  uv pip install "setuptools>=77" wheel ninja\n'
+                '  RUSKIN_NATIVE_ARCH=1 uv pip install --no-build-isolation "ruskinfer[accel] @ git+https://github.com/williamkgmartin/ruskinfer.git"\n'
+                "See https://github.com/williamkgmartin/ruskinfer for CUDA 12 / pip-nvcc install instructions."
             )
             return
         st = Style(stream=sys.stderr)
         print(
             st.error_line("ruskin-serve (from RuskInfer / `ruskinfer`) was not found on PATH.")
-            + "\n\nInstall RuskInfer (`ruskinfer`) in this environment:\n"
+            + "\n\nInstall RuskInfer (`ruskinfer`) in this environment (CUDA 13):\n"
+            + '  uv pip install "setuptools>=77" wheel ninja\n'
             + '  RUSKIN_NATIVE_ARCH=1 uv pip install --no-build-isolation "ruskinfer[accel] @ git+https://github.com/williamkgmartin/ruskinfer.git"\n'
-            + "\nSee https://github.com/williamkgmartin/ruskinfer for CUDA 12 / manual install instructions.",
+            + "\nSee https://github.com/williamkgmartin/ruskinfer for CUDA 12 / pip-nvcc install instructions.",
             file=sys.stderr,
         )
         raise SystemExit(1)
@@ -767,7 +771,7 @@ def _cmd_bench(args) -> None:
     print(st.kv("VRAM copy", f"{dram_gbs:.1f} GiB/s", status="info"))
     print(st.kv("Pinned H2D", f"{h2d_gbs:.2f} GiB/s · Page-cache copy: {page_copy_gbs:.2f} GiB/s", status="info"))
     print(st.kv("BF16 GEMM" if has_bf16 else "FP16-fp32", f"{bf16_tf:.1f} TFLOPS", status="info"))
-    f16_note = ("fast/turbo eligible: used when e2e speedup s > 1.1 x measured k (`ruskin precision-probe`)"
+    f16_note = ("fast eligible: used when e2e speedup s > 1.1 x measured k (`ruskin precision-probe`)"
                 if use_f16 else "bf16 default")
     print(st.kv("FP16-acc", f"{f16_tf:.1f} TFLOPS ({ratio:.2f}x -> {f16_note})", status="info"))
     print(st.kv("Launch", f"{launch_us:.1f} us/kernel", status="info"))
@@ -784,14 +788,14 @@ def _print_overview() -> None:
         return f"  {st.bold_cyan(f'{cmd:<10}')} {desc}"
 
     lines = [
-        f"{st.bold('Ruskin')} {st.dim(f'v{__version__}')} | Hardware-constrained MoE LoRA fine-tuning straight from GGUF",
+        f"{st.bold('Ruskin')} {st.dim(f'v{__version__}')} | Low-VRAM MoE QLoRA fine-tuning straight from GGUF",
         "",
         f"{st.section('Usage')}",
         "  ruskin <command> [options]",
         "",
         f"{st.section('Workflow')}",
         _row("plan", "Inspect a GGUF and show auto-tuned training plans for this machine"),
-        _row("train", "Fine-tune a GGUF MoE model with LoRA"),
+        _row("train", "Fine-tune a GGUF MoE model with QLoRA"),
         _row("sample", "Generate a quick completion from a trained adapter (--compare for base)"),
         _row("export", "Export adapter.safetensors to GGUF LoRA for RuskInfer / llama.cpp"),
         _row("serve", "Serve a GGUF model + LoRA adapter via RuskInfer (`ruskin-serve`)"),
@@ -821,15 +825,30 @@ def main(argv: list[str] | None = None) -> None:
     if raw[0] == "serve":
         _exec_serve(raw[1:])
         return
+    if any(
+        tok == "--preset=turbo" or (tok == "--preset" and i + 1 < len(raw) and raw[i + 1] == "turbo")
+        for i, tok in enumerate(raw)
+    ):
+        from ._ui import Style
 
-    ap = argparse.ArgumentParser(prog="ruskin", description="MoE LoRA fine-tuning straight from GGUF on 8 GB VRAM")
+        print(
+            Style(stream=sys.stderr).error_line(
+                "Preset 'turbo' (upper-half suffix-only training) was retired because full-depth '--preset fast' "
+                "reaches lower loss faster in wall-clock time. Use '--preset fast' instead "
+                "(or pass '--preset fast --prefix-cache-layer <N>' to explicitly freeze lower layers)."
+            ),
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+    ap = argparse.ArgumentParser(prog="ruskin", description="MoE QLoRA fine-tuning straight from GGUF on 6-8 GB VRAM")
     ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=False)
 
     # plan
     p_plan = sub.add_parser("plan", help="Inspect a GGUF and show auto-tuned training plans for this machine")
     p_plan.add_argument("model", help="Path to GGUF (shard 1) or hf:<repo>:<quant>")
-    p_plan.add_argument("--preset", default="all", choices=["all", "exact", "fast", "turbo"])
+    p_plan.add_argument("--preset", default="all", choices=["all", "exact", "fast"])
     p_plan.add_argument("--device", default="cuda", help="CUDA device (e.g. cuda:0, cuda:1)")
     p_plan.add_argument("--max-ram-gb", type=float, default=0.0,
                         help="Cap planner system RAM budget in GiB (0 = auto; env: RUSKIN_MAX_RAM_GB)")
@@ -857,8 +876,8 @@ def main(argv: list[str] | None = None) -> None:
     g_io.add_argument("--truncate", action="store_true", help="Truncate examples longer than --max-len instead of dropping them")
 
     g_tr = p_tr.add_argument_group("Training")
-    g_tr.add_argument("--preset", default="exact", choices=["exact", "fast", "turbo"],
-                      help="exact (lossless), fast (full-depth near-lossless), turbo (prefix-cached suffix)")
+    g_tr.add_argument("--preset", default="exact", choices=["exact", "fast"],
+                      help="exact (lossless QLoRA), fast (full-depth near-lossless, ~1.5-2.4x faster)")
     g_tr.add_argument("--steps", type=int, default=0, help="Optimizer steps (default: 1 epoch unless --epochs set)")
     g_tr.add_argument("--time-budget-min", type=float, default=0.0,
                       help="Stop after N minutes of wall time (load and prefix build count, eval does not); "
@@ -957,7 +976,7 @@ def main(argv: list[str] | None = None) -> None:
     p_pp.add_argument("--model", "--gguf", dest="model", required=True, help="Path to GGUF (shard 1) or hf:<repo>:<quant>")
     p_pp.add_argument("--data", required=True, help="Training JSONL/Parquet or hf:<dataset>")
     p_pp.add_argument("--eval-data", default="", help="Held-out eval set (recommended)")
-    p_pp.add_argument("--preset", default="turbo", choices=["fast", "turbo"],
+    p_pp.add_argument("--preset", default="fast", choices=["fast"],
                       help="Preset to probe (k is cached per model + preset; exact always uses BF16)")
     p_pp.add_argument("--steps", type=int, default=30, help="Steps per arm (default: 30)")
     p_pp.add_argument("--eval-every", type=int, default=5, help="Eval interval; needs >= 2 evals after step 0 (default: 5)")

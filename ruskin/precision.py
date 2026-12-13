@@ -36,7 +36,7 @@ def precision_cache_path() -> Path:
 
 
 def probe_key(model_path: str | os.PathLike, preset: str) -> str:
-    """Cache key: GGUF file name (shard 1) + preset (turbo/fast approximations change optimization dynamics)."""
+    """Cache key: GGUF file name (shard 1) + preset (fast approximations change optimization dynamics)."""
     return f"{Path(model_path).name}|{preset}"
 
 
