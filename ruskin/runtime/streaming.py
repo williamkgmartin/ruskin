@@ -134,10 +134,12 @@ class StreamingExperts(ExpertProvider):
                              f"blk.{l}.ffn_up_exps.weight", f"blk.{l}.ffn_down_exps.weight"):
                     if name in g.tensor_path:
                         shard_paths.add(g.tensor_path[name])
-            for p, reader in zip(g.shards, g.readers):
-                if p not in shard_paths:
-                    continue
-                d = reader.data
+            to_pin = [(p, reader.data) for p, reader in zip(g.shards, g.readers) if p in shard_paths]
+            total_pin_gb = sum(d.nbytes for _, d in to_pin) / (1 << 30)
+            if total_pin_gb >= 1.0:
+                print(f"pinning {total_pin_gb:.1f} GiB of expert shards in RAM...", flush=True)
+            t_pin = time.perf_counter()
+            for p, d in to_pin:
                 err = torch.cuda.cudart().cudaHostRegister(d.ctypes.data, d.nbytes, 1 | 8)  # portable | read-only
                 if int(err) != 0:
                     self._unpin_all()
@@ -148,6 +150,8 @@ class StreamingExperts(ExpertProvider):
                     )
                     break
                 self.pinned_ptrs.append(d.ctypes.data)
+            if total_pin_gb >= 1.0 and self.pinned_ptrs:
+                print(f"pinned {total_pin_gb:.1f} GiB in {time.perf_counter() - t_pin:.1f}s", flush=True)
         self.host = host
         if self.device.index is None:
             self.device = torch.device(self.device.type, torch.cuda.current_device())

@@ -1,6 +1,6 @@
-# ruskin Architecture
+# Ruskin Architecture
 
-`ruskin` is built around one observation: **a token only activates 2–10% of an MoE model's parameters, so you never need the entire model in GPU VRAM at once.** By scheduling each optimizer step **layer-major** across all microbatches and keeping frozen weights in their native GGUF quantized blocks until the moment of compute, `ruskin` turns an 8 GB GPU into a capable fine-tuning engine for 35B–397B MoE models—while scaling naturally up to full GPU residency on 24–80 GB cards.
+**Ruskin** (`ruskin`) is built around one observation: **a token only activates 2–10% of an MoE model's parameters, so you never need the entire model in GPU VRAM at once.** By scheduling each optimizer step **layer-major** across all microbatches and keeping frozen weights in their native GGUF quantized blocks until the moment of compute, Ruskin turns a **6–8 GB VRAM** GPU into a capable QLoRA fine-tuning engine for 35B–397B MoE models—while scaling naturally up to full GPU residency on 22–80+ GB cards.
 
 ---
 
@@ -66,4 +66,4 @@ Forward computation runs on the GPU in the compute precision above (BF16 by defa
 
 ## 6. Looped Architecture Backprop (Inkling 2 Mini)
 
-Inkling 2 Mini executes 24 physical layers across **40 logical accesses** (`0..10` prelude, `11..20` looped 3× with per-pass learned `MessageGate` projections, `21..23` coda) plus block-level depth attention residuals (`attn_res_block_size=6`). `ruskin/arch/model.py` (`_inkling2_layer_major_step`) executes backward in exact reverse schedule order (`t = 39 .. 0`), accumulating gradients into shared physical loop parameters across all 3 passes, propagating cross-pass message gradients `grad_msg`, and routing depth-attention skip gradients back to every closed residual block.
+Inkling 2 Mini executes 24 physical layers across **48 logical accesses** (prelude + 12-layer loop body executed 3× with per-pass learned `MessageGate` projections + coda) plus block-level depth attention residuals (`attn_res_block_size=6`). `ruskin/arch/model.py` (`_inkling2_layer_major_step`) executes backward in exact reverse schedule order (`t = 47 .. 0`), accumulating gradients into shared physical loop parameters across all 3 passes, propagating cross-pass message gradients `grad_msg`, and routing depth-attention skip gradients back to every closed residual block.

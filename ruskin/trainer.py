@@ -313,6 +313,7 @@ def _should_auto_pin_gguf(
     vm_total_bytes: int,
     vm_used_non_cache_bytes: int,
     max_ram_gb: float = 0.0,
+    active_working_slots: int = 0,
 ) -> bool:
     """Decide whether to auto-enable ``pin_gguf=True`` after model build.
 
@@ -328,6 +329,7 @@ def _should_auto_pin_gguf(
     if (
         plan_expert_tier != "gpu"
         or n_slots >= max_slots
+        or (active_working_slots > 0 and n_slots >= int(active_working_slots * 0.95))
         or pin_gguf
         or host_cache_gb > 0
         or cfg_pin_gguf is not None
@@ -777,6 +779,7 @@ def run_train(cfg: TrainConfig) -> dict:
         vm_total = cg_limit
         if cg_used is not None:
             vm_non_cache_used = max(vm_non_cache_used, cg_used)
+    active_working_slots = len(layers) * (min(c.n_experts, fwd_topm) if fwd_topm > 0 else c.n_experts)
     if _should_auto_pin_gguf(
         plan_expert_tier=plan.expert_tier,
         plan_est_ram_gb=plan.est_ram_gb,
@@ -789,6 +792,7 @@ def run_train(cfg: TrainConfig) -> dict:
         vm_total_bytes=vm_total,
         vm_used_non_cache_bytes=vm_non_cache_used,
         max_ram_gb=cfg.max_ram_gb,
+        active_working_slots=active_working_slots,
     ):
         pin_gguf = True
         print(f"note: live VRAM fits {n_slots}/{max_slots} expert slots; auto-enabling pin_gguf=True for fast DMA streaming", flush=True)
@@ -799,6 +803,23 @@ def run_train(cfg: TrainConfig) -> dict:
         host = HostTier(g, layers, n_slots=max(c.top_k * 2, int(host_cache_gb * (1 << 30) // max(1, hsb))), threads=cfg.disk_threads)
         print(f"host tier: {host.n_slots} slots ({host.nbytes / (1 << 30):.1f} GiB pinned, "
               f"{host.n_slots / c.n_experts:.1f} layers)", flush=True)
+
+    if model.act_arena is not None:
+        per_layer = 1 if recompute_mids else 2
+        bpe = {"bf16": 2.0, "fp8": 1.005, "int4": 0.54}[act_quant]
+        n_act_layers = len(g.config.schedule()) if g.config.arch == "inkling2_loop" else len(layers)
+        # Pre-size from the capped worst-case step tokens so variable-length steps do not overflow mid-run.
+        # Reserve before cudaHostRegister(pin_gguf) so pinned host allocations never contend with a multi-GiB mmap pin.
+        step_tok = max(examples_per_step * mean_len, float(worst_step_tokens)) if effective_max_step_tokens > 0 else examples_per_step * mean_len
+        est = int((per_layer * n_act_layers + 2) * c.stream_dim * bpe * 1.05 * step_tok) if act_device == "cpu" else 0
+        if g.config.arch == "inkling2_loop" and act_device == "cpu":
+            # Looped Inkling 2 also stashes depth-attention block tensors in the step arena.
+            n_depth_blks = len(layers) // 6 + 3
+            est += int(n_depth_blks * c.hidden * bpe * 1.05 * step_tok)
+        if g.config.arch == "qwen4exp":  # each layer keeps its MoE output [T, hidden] bf16 on host for backward (_hc_y)
+            est += int(len(layers) * c.hidden * 2 * 1.05 * step_tok)
+        if est > 0:
+            model.act_arena.reserve(est)
 
     provider = StreamingExperts(g, layers, n_slots=n_slots, device=dev, host=host, pin_gguf=pin_gguf)
     model.set_experts(provider)
@@ -851,22 +872,6 @@ def run_train(cfg: TrainConfig) -> dict:
             need_step1_topm = True
     if host is not None and model.allowed_experts:
         host.set_working_set(model.allowed_experts)
-
-    if model.act_arena is not None:
-        per_layer = 1 if recompute_mids else 2
-        bpe = {"bf16": 2.0, "fp8": 1.005, "int4": 0.54}[act_quant]
-        n_act_layers = len(g.config.schedule()) if g.config.arch == "inkling2_loop" else len(layers)
-        # Pre-size from the capped worst-case step tokens so variable-length steps do not overflow mid-run.
-        step_tok = max(examples_per_step * mean_len, float(worst_step_tokens)) if effective_max_step_tokens > 0 else examples_per_step * mean_len
-        est = int((per_layer * n_act_layers + 2) * c.stream_dim * bpe * 1.05 * step_tok) if act_device == "cpu" else 0
-        if g.config.arch == "inkling2_loop" and act_device == "cpu":
-            # Looped Inkling 2 also stashes depth-attention block tensors in the step arena.
-            n_depth_blks = len(layers) // 6 + 3
-            est += int(n_depth_blks * c.hidden * bpe * 1.05 * step_tok)
-        if g.config.arch == "qwen4exp":  # each layer keeps its MoE output [T, hidden] bf16 on host for backward (_hc_y)
-            est += int(len(layers) * c.hidden * 2 * 1.05 * step_tok)
-        if est > 0:
-            model.act_arena.reserve(est)
 
     if cfg.init_lora:
         load_lora_state(model, load_adapter_weights(cfg.init_lora))
@@ -944,6 +949,7 @@ def run_train(cfg: TrainConfig) -> dict:
         provider.stats.reset()
         t = time.perf_counter()
         r = evaluate(model, provider, test, tokens_per_micro, pad, cfg.micro_cost, cfg.token_mean, cache=eval_cache)
+        torch.cuda.empty_cache()
         r |= {"step": step, "eval_s": time.perf_counter() - t, "train_clock_s": train_clock()}
         eval_s_total[0] += r["eval_s"]
         if first_eval_rec[0] is None:
