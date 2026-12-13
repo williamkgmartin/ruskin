@@ -32,9 +32,10 @@ def _render_prompt(tok, prompt: str, *, thinking: bool = False) -> list[int]:
 
 @torch.no_grad()
 def _generate_greedy(model: Model, provider, prompt_ids: list[int], max_new_tokens: int,
-                     eos_id: int | None, pad_id: int) -> list[int]:
+                     eos_id: int | None, pad_id: int, *, tok=None, stream: bool = False) -> list[int]:
     ids = list(prompt_ids)
     generated: list[int] = []
+    printed_len = 0
     for _ in range(max_new_tokens):
         x = torch.tensor([ids], dtype=torch.long)
         next_tok = [0]
@@ -50,8 +51,15 @@ def _generate_greedy(model: Model, provider, prompt_ids: list[int], max_new_toke
         tok_id = next_tok[0]
         generated.append(tok_id)
         ids.append(tok_id)
+        if stream and tok is not None:
+            full_txt = tok.decode(generated, skip_special_tokens=True)
+            if len(full_txt) > printed_len:
+                print(full_txt[printed_len:], end="", flush=True)
+                printed_len = len(full_txt)
         if eos_id is not None and tok_id == eos_id:
             break
+    if stream:
+        print(flush=True)
     return generated
 
 
@@ -68,17 +76,26 @@ def run_sample(
     max_vram_gb: float = 0.0,
 ) -> dict[str, str]:
     """Generate a completion from a trained ruskin run directory (optionally comparing base vs adapted)."""
+    run = Path(run_dir).expanduser()
+    if not run.exists():
+        raise FileNotFoundError(f"Run directory not found: {run}")
+    args_path = run / "args.json"
+    args = json.loads(args_path.read_text()) if args_path.exists() else {}
+    base_spec = model_path or args.get("model") or args.get("gguf")
+    if not base_spec:
+        if not args_path.exists():
+            raise FileNotFoundError(f"Not a valid Ruskin run directory (missing args.json): {run}")
+        raise ValueError(f"Base model path not found in {args_path}; pass --model")
+    # Load adapter weights up front so missing adapters fail fast before loading the base GGUF.
+    sd = load_adapter_weights(run)
+
     dev_idx = parse_device(device)
     check_cuda_support(dev_idx)
     torch.cuda.set_device(dev_idx)
     dev = torch.device("cuda", dev_idx)
 
-    run = Path(run_dir).expanduser()
-    args = json.loads((run / "args.json").read_text()) if (run / "args.json").exists() else {}
-    base_spec = model_path or args.get("model") or args.get("gguf")
-    if not base_spec:
-        raise ValueError("Base model path not found in args.json; pass --model")
     resolved_model = resolve_model_path(base_spec)
+    print(f"Loading model ({Path(resolved_model).name}) and adapter from {run}...", flush=True)
 
     g = GGUFModel(resolved_model)
     tok = load_tokenizer(g.path)
@@ -115,9 +132,7 @@ def run_sample(
 
     host = None
     if plan.host_cache_gb > 0:
-        h0 = HostTier(g, layers, n_slots=1, threads=4)
-        hsb = h0.slot_bytes
-        h0.close()
+        hsb = HostTier.compute_slot_bytes(g, layers)
         host = HostTier(g, layers, n_slots=max(g.config.top_k * 2, int(plan.host_cache_gb * (1 << 30) // hsb)), threads=4)
 
     provider = StreamingExperts(g, layers, n_slots=plan.slots, device=dev, host=host, pin_gguf=plan.pin_gguf)
@@ -127,19 +142,16 @@ def run_sample(
     try:
         if compare:
             # Base model: zero all LoRA B matrices (default init)
-            base_ids = _generate_greedy(model, provider, prompt_ids, max_new_tokens, eos_id, pad_id)
+            print("=== Base model ===", flush=True)
+            base_ids = _generate_greedy(model, provider, prompt_ids, max_new_tokens, eos_id, pad_id, tok=tok, stream=True)
             results["base"] = tok.decode(base_ids, skip_special_tokens=True)
-            print("=== Base model ===")
-            print(results["base"])
             print()
 
-        sd = load_adapter_weights(run)
         load_lora_state(model, sd)
-        adapted_ids = _generate_greedy(model, provider, prompt_ids, max_new_tokens, eos_id, pad_id)
-        results["adapter"] = tok.decode(adapted_ids, skip_special_tokens=True)
         if compare:
-            print("=== Adapted model ===")
-        print(results["adapter"])
+            print("=== Adapted model ===", flush=True)
+        adapted_ids = _generate_greedy(model, provider, prompt_ids, max_new_tokens, eos_id, pad_id, tok=tok, stream=True)
+        results["adapter"] = tok.decode(adapted_ids, skip_special_tokens=True)
     finally:
         provider.close()
         model.close()

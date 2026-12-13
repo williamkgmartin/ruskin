@@ -307,9 +307,18 @@ def _check_o_direct(target_dir: Path) -> tuple[bool, str]:
 def collect_doctor_data(model_path: str = "", device: int = 0) -> dict[str, Any]:
     """Collect structured diagnostic information quickly (concurrent subprocesses, lazy torch)."""
     wsl = _is_wsl()
-    probe_dir = Path(model_path).expanduser().resolve() if model_path else Path.cwd()
-    if probe_dir.is_file():
-        probe_dir = probe_dir.parent
+    model_missing = ""
+    if model_path:
+        mp = Path(model_path).expanduser()
+        if not mp.exists():
+            model_missing = str(mp)
+            probe_dir = Path.cwd()
+        else:
+            probe_dir = mp.resolve()
+            if probe_dir.is_file():
+                probe_dir = probe_dir.parent
+    else:
+        probe_dir = Path.cwd()
     if not probe_dir.exists():
         probe_dir = Path.cwd()
 
@@ -328,6 +337,13 @@ def collect_doctor_data(model_path: str = "", device: int = 0) -> dict[str, Any]
         f_torch = None if fast_mismatch else pool.submit(cuda_available_quiet)
 
         # Fast local probes on main thread while subprocesses / torch import run
+        sibling_serve = Path(sys.executable).parent / "ruskin-serve"
+        serve_found = sibling_serve.is_file() or bool(shutil.which("ruskin-serve"))
+        ruskinfer_ver = _pkg_version("ruskinfer")
+        serve_status = (
+            f"installed (ruskinfer {ruskinfer_ver})" if (serve_found and ruskinfer_ver != "not installed")
+            else ("installed" if serve_found else "not installed")
+        )
         pkgs = {
             "ruskin": _pkg_version("ruskin"),
             "torch": torch_dist_ver,
@@ -337,7 +353,7 @@ def collect_doctor_data(model_path: str = "", device: int = 0) -> dict[str, Any]
             "gguf": _pkg_version("gguf"),
             "safetensors": _pkg_version("safetensors"),
             "pyarrow": _pkg_version("pyarrow"),
-            "ruskin-serve": "installed" if shutil.which("ruskin-serve") else "not installed",
+            "ruskin-serve": serve_status,
         }
         vm = psutil.virtual_memory()
         cg_limit, cg_used = read_cgroup_memory_bytes()
@@ -449,6 +465,7 @@ def collect_doctor_data(model_path: str = "", device: int = 0) -> dict[str, Any]
             "free_gb": round(usage.free / GiB, 2),
             "total_gb": round(usage.total / GiB, 2),
         },
+        "model_missing": model_missing,
     }
 
 
@@ -525,6 +542,8 @@ def format_doctor_terminal(data: dict[str, Any], *, verbose: bool = False, color
     lines.append(st.kv("O_DIRECT", data["o_direct"]["detail"], status="ok" if data["o_direct"]["ok"] else "warn"))
     lines.append(st.kv("Cache dir", data["cache_dir"]["detail"], status="ok" if data["cache_dir"]["ok"] else "warn"))
     lines.append(st.kv("Disk", f"{disk['free_gb']:.1f} GiB free / {disk['total_gb']:.1f} GiB total ({disk['path']})", status="ok"))
+    if data.get("model_missing"):
+        lines.append(st.kv("Model", f"not found: {data['model_missing']} (checked cwd for disk/O_DIRECT)", status="warn"))
 
     # Packages
     lines.append("")
@@ -536,8 +555,10 @@ def format_doctor_terminal(data: dict[str, Any], *, verbose: bool = False, color
     if verbose:
         extra_str = ", ".join(f"{k} {pkgs[k]}" for k in extra_keys)
         lines.append(st.kv("Extra", extra_str, status="info"))
-    serve_str = "installed" if pkgs["ruskin-serve"] == "installed" else st.dim("not installed (optional — for `ruskin serve`)")
-    lines.append(st.kv("ruskin-serve", serve_str, status="ok" if pkgs["ruskin-serve"] == "installed" else "info"))
+    serve_val = pkgs["ruskin-serve"]
+    serve_ok = serve_val.startswith("installed")
+    serve_str = serve_val if serve_ok else st.dim("not installed (optional — for `ruskin serve`)")
+    lines.append(st.kv("ruskin-serve", serve_str, status="ok" if serve_ok else "info"))
 
     # Contextual, low-noise WSL2 tip
     if wsl:

@@ -467,11 +467,57 @@ def _load_examples(cfg: TrainConfig, tok):
         if pct > 5.0:
             warnings.warn(f"{msg} — consider raising --max-len or passing --truncate", RuntimeWarning)
         print(f"WARNING: {msg}" if pct > 5.0 else msg, flush=True)
-    assert train, "no training examples left after filtering"
+    if not train:
+        if not rows:
+            raise ValueError(f"Dataset '{cfg.data}' contains no training examples.")
+        raise ValueError(
+            f"All {len(rows)} training example(s) were filtered out (> --max-len {cfg.max_len} or empty assistant turn). "
+            "Raise --max-len or pass --truncate."
+        )
     return train, test
 
 
+def _validate_train_config(cfg: TrainConfig) -> None:
+    if cfg.preset == "turbo":
+        raise ValueError(
+            "Preset 'turbo' (upper-half suffix-only training) was retired because full-depth '--preset fast' "
+            "reaches lower loss faster in wall-clock time. Use '--preset fast' instead "
+            "(or pass '--preset fast --prefix-cache-layer <N>' to explicitly freeze lower layers)."
+        )
+    if cfg.preset not in ("exact", "fast"):
+        raise ValueError(f"Unknown preset {cfg.preset!r}; expected 'exact' or 'fast'.")
+    if cfg.rank < 1:
+        raise ValueError(f"--rank must be >= 1, got {cfg.rank}")
+    if cfg.alpha < 0:
+        raise ValueError(f"--alpha must be >= 0, got {cfg.alpha}")
+    if cfg.lr <= 0 or not math.isfinite(cfg.lr):
+        raise ValueError(f"--lr must be > 0, got {cfg.lr}")
+    if cfg.max_len < 16:
+        raise ValueError(f"--max-len must be >= 16, got {cfg.max_len}")
+    if cfg.steps < 0:
+        raise ValueError(f"--steps must be >= 0, got {cfg.steps}")
+    if cfg.epochs < 0:
+        raise ValueError(f"--epochs must be >= 0, got {cfg.epochs}")
+    if cfg.time_budget_min < 0:
+        raise ValueError(f"--time-budget-min must be >= 0, got {cfg.time_budget_min}")
+    if cfg.expert_lora_k < 0:
+        raise ValueError(f"--expert-lora-k must be >= 0, got {cfg.expert_lora_k}")
+    if cfg.expert_lora_rank < 1:
+        raise ValueError(f"--expert-lora-rank must be >= 1, got {cfg.expert_lora_rank}")
+    if cfg.sel_bp is not None and not (0.0 < cfg.sel_bp <= 1.0):
+        raise ValueError(f"--sel-bp must be in (0, 1], got {cfg.sel_bp}")
+    if not cfg.data.startswith("hf:"):
+        data_p = Path(cfg.data).expanduser()
+        if not data_p.is_file():
+            raise FileNotFoundError(f"Training dataset file not found: {data_p}")
+    if cfg.eval_data and not cfg.eval_data.startswith("hf:"):
+        eval_p = Path(cfg.eval_data).expanduser()
+        if not eval_p.is_file():
+            raise FileNotFoundError(f"Eval dataset file not found: {eval_p}")
+
+
 def run_train(cfg: TrainConfig) -> dict:
+    _validate_train_config(cfg)
     dev_idx = parse_device(cfg.device)
     check_cuda_support(dev_idx)
     torch.cuda.set_device(dev_idx)
@@ -490,7 +536,6 @@ def run_train(cfg: TrainConfig) -> dict:
 
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     out = Path(cfg.out).expanduser()
-    out.mkdir(parents=True, exist_ok=True)
     ckpt_path = out / "ckpt.pt"
     ckpt = None
     if cfg.resume:
@@ -522,6 +567,7 @@ def run_train(cfg: TrainConfig) -> dict:
     tok = load_tokenizer(g.path)
     pad = tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0)
     train, test = _load_examples(cfg, tok)
+    out.mkdir(parents=True, exist_ok=True)
 
     total_layers = cfg.layers or g.config.n_layers
     hw = detect_hardware(dev_idx)
@@ -886,15 +932,28 @@ def run_train(cfg: TrainConfig) -> dict:
         }, tmp)
         os.replace(tmp, ckpt_path)
 
+    first_eval_rec: list[dict | None] = [None]
+    last_eval_rec: list[dict | None] = [None]
+    verbose_host = env_bool("VERBOSE", False) or env_bool("DEBUG", False)
+
     def do_eval(step):
         if not test:
             return None
+        if step == 0:
+            print(f"running step-0 eval on {len(test)} examples (first run compiles Triton kernels once)...", flush=True)
         provider.stats.reset()
         t = time.perf_counter()
         r = evaluate(model, provider, test, tokens_per_micro, pad, cfg.micro_cost, cfg.token_mean, cache=eval_cache)
         r |= {"step": step, "eval_s": time.perf_counter() - t, "train_clock_s": train_clock()}
         eval_s_total[0] += r["eval_s"]
-        print("EVAL", json.dumps(r), flush=True)
+        if first_eval_rec[0] is None:
+            first_eval_rec[0] = r
+        last_eval_rec[0] = r
+        print(
+            f"eval  step {step} | loss {r['eval_loss']:.4f} | acc {100.0 * r['eval_tok_acc']:.1f}% "
+            f"| exact {100.0 * r['eval_exact']:.1f}% | {r['eval_s']:.1f}s",
+            flush=True,
+        )
         log.write(json.dumps(r) + "\n")
         log.flush()
         if wb is not None:
@@ -1135,7 +1194,7 @@ def run_train(cfg: TrainConfig) -> dict:
                 + ("" if rec["ac"] is not False else " ON BATTERY"),
                 flush=True,
             )
-            if host is not None:
+            if host is not None and verbose_host:
                 print(
                     f"  host: hit {rec['host_hits']} miss {rec['host_misses']} | read {rec['host_reads']} "
                     f"({rec['host_rereads']} reread, {rec['host_disk_gb']:.1f}GiB) | evict gpu-dup {rec['host_evict_gpu']} "
@@ -1183,14 +1242,34 @@ def run_train(cfg: TrainConfig) -> dict:
             eval_cache.close()
         if wb is not None:
             wb.finish()
+    exported_path: Path | None = None
     if last_rec and cfg.auto_export:
         # only after the model, host tier and caches are released: the export parses the base GGUF's metadata (GBs
         # of Python objects for a big vocab), and stacked on the training peak it ran past the RAM cap (OOM kill, or
         # silent reclaim throttling under MemoryHigh)
-        print("exporting adapter.gguf ...", flush=True)
+        use_sparse_export = (out / "expert_lora.json").exists()
+        target_name = "adapter_sparse.gguf" if use_sparse_export else "adapter.gguf"
+        print(f"exporting {target_name} ...", flush=True)
         del model, provider, train_cache, eval_cache
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        export_gguf_lora(out, gguf_path=resolved_model)
+        exported_path = export_gguf_lora(out, gguf_path=resolved_model, sparse_experts=use_sparse_export)
+    if last_rec:
+        from ._ui import Style
+
+        st_ui = Style()
+        elapsed_s = time.perf_counter() - run_t0
+        summary_parts = [f"step {last_rec['step']}", f"loss {last_rec['loss']:.4f}"]
+        if first_eval_rec[0] is not None and last_eval_rec[0] is not None and last_eval_rec[0] is not first_eval_rec[0]:
+            summary_parts.append(
+                f"eval {first_eval_rec[0]['eval_loss']:.4f} -> {last_eval_rec[0]['eval_loss']:.4f}"
+            )
+        summary_parts.append(f"{last_rec['tok_s']:.0f} tok/s")
+        print()
+        print(st_ui.bold(f"Done in {format_duration(elapsed_s)}") + f" ({' | '.join(summary_parts)})", flush=True)
+        print(st_ui.hint("Sample:", f"ruskin sample {out} \"Hello!\" --compare"), flush=True)
+        if exported_path is not None:
+            adapter_name = out.name.replace(" ", "-") or "my-adapter"
+            print(st_ui.hint("Serve: ", f"ruskin serve --model {resolved_model} --lora {adapter_name}={exported_path}"), flush=True)
     return last_rec
