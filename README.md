@@ -1,4 +1,9 @@
-# Ruskin
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/williamkgmartin/ruskin/main/docs/assets/ruskin-logo-dark.svg">
+    <img alt="Ruskin" src="https://raw.githubusercontent.com/williamkgmartin/ruskin/main/docs/assets/ruskin-logo-light.svg" height="110">
+  </picture>
+</h1>
 
 [![Open L4 in Colab](https://img.shields.io/badge/Colab-L4%20(22%20GB)-F9AB00?logo=googlecolab&logoColor=white)](https://colab.research.google.com/github/williamkgmartin/ruskin/blob/main/notebooks/colab_l4_benchmark.ipynb)
 [![Open T4 in Colab](https://img.shields.io/badge/Colab-T4%20(Free%20Tier)-F9AB00?logo=googlecolab&logoColor=white)](https://colab.research.google.com/github/williamkgmartin/ruskin/blob/main/notebooks/colab_t4_benchmark.ipynb)
