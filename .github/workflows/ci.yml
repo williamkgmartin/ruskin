@@ -36,9 +36,9 @@ jobs:
         run: |
           uv venv --python ${{ matrix.python-version }}
           uv pip install --python .venv/bin/python \
-            torch --index-url https://download.pytorch.org/whl/cpu
+            "torch==2.14.*" --index-url https://download.pytorch.org/whl/cpu
           uv pip install --python .venv/bin/python \
-            numpy psutil gguf safetensors tokenizers pyarrow huggingface-hub pytest
+            "triton>=3.8" numpy psutil gguf safetensors tokenizers pyarrow huggingface-hub pytest
       - name: Syntax check package and tests
         run: .venv/bin/python -m compileall -q ruskin tests
       - name: Build and verify wheel & sdist
