@@ -132,6 +132,7 @@ def _cmd_export(args) -> None:
         out_path=args.out,
         from_ckpt=args.ckpt,
         sparse_experts=args.sparse_experts,
+        dtype=args.dtype,
     )
 
 
@@ -953,6 +954,8 @@ def main(argv: list[str] | None = None) -> None:
     p_ex.add_argument("--out", default="", help="Output .gguf path")
     p_ex.add_argument("--ckpt", action="store_true", help="Export from ckpt.pt instead of adapter.safetensors")
     p_ex.add_argument("--sparse-experts", action="store_true", help="Compact sparse expert LoRA (with .lora_map for RuskInfer)")
+    p_ex.add_argument("--dtype", choices=("f32", "f16", "bf16"), default="f32",
+                      help="On-disk dtype of the LoRA tensors (default: f32; f16/bf16 halve the file size)")
     p_ex.set_defaults(func=_cmd_export)
 
     # sample

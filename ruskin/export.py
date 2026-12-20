@@ -15,7 +15,10 @@ import numpy as np
 import torch
 from gguf import GGUFWriter, Keys
 
+from gguf import GGMLQuantizationType
+
 from .third_party.gguf import GGUFReader  # reads every ggml type the base may use (PyPI gguf lags: no Q2_0)
+from .third_party.gguf.quants import quantize as _gguf_quantize
 from safetensors.torch import load_file as load_safetensors, save_file as save_safetensors
 
 from .gguf_file import ARCH_ALIASES
@@ -36,6 +39,16 @@ MIXER = {
 SHARED = {"sg": "ffn_gate_shexp", "su": "ffn_up_shexp", "sd": "ffn_down_shexp"}
 PLE = {"key_proj": "ple_key", "value_proj": "ple_value"}
 
+# ``.lora_map`` (sparse routed-expert LoRA) is a Ruskin extension, not part of llama.cpp's adapter format, so its
+# version lives under our own namespace. Bump it on any change to the map's layout or meaning; readers refuse a
+# version newer than they know. Files written before this key existed carry no key and are version 1.
+LORA_MAP_VERSION_KEY = "ruskin.lora_map.version"
+LORA_MAP_VERSION = 1
+
+# On-disk dtype of exported ``lora_a`` / ``lora_b`` (``lora_map`` always stays F32: it holds exact integer slots).
+EXPORT_DTYPES = ("f32", "f16", "bf16")
+_F16_MAX = float(np.finfo(np.float16).max)
+
 
 def adapter_tensors(sd: dict, layers_used: dict | None = None, sparse: bool = False, arch: str = "",
                     base_shapes: dict[str, list[int]] | None = None):
@@ -52,7 +65,14 @@ def adapter_tensors(sd: dict, layers_used: dict | None = None, sparse: bool = Fa
         ):
             if parts[2] == "mixer":
                 canon_arch = ARCH_ALIASES.get(arch, arch)
-                base = "attn_qkv_gate" if (canon_arch == "qwen4exp" and parts[3] == "qkvz") else MIXER[parts[3]]
+                base = MIXER[parts[3]]
+                if parts[3] == "qkvz":
+                    # ``qkvz`` wraps the fused GDN input projection the trainer loaded: ``attn_qkv_gate`` when the base
+                    # has it, else ``ssm_in`` (GatedDeltaNet's order). Without shapes, keep the per-arch default.
+                    if base_shapes is not None:
+                        base = "attn_qkv_gate" if f"blk.{i}.attn_qkv_gate.weight" in base_shapes else "ssm_in"
+                    elif canon_arch == "qwen4exp":
+                        base = "attn_qkv_gate"
             elif parts[2] == "mlp":
                 base = SHARED[parts[3]]
             else:
@@ -96,6 +116,22 @@ def adapter_tensors(sd: dict, layers_used: dict | None = None, sparse: bool = Fa
         yield f"blk.{i}.ffn_down_exps.weight", scatter(A_d, (r, I)), scatter(B_d, (H, r)), emap
 
 
+def _encode(name: str, x: np.ndarray, dtype: str) -> tuple[np.ndarray, GGMLQuantizationType | None]:
+    """Convert one fp32 LoRA tensor to the export dtype, refusing values the dtype cannot hold."""
+    if not np.isfinite(x).all():
+        raise ValueError(f"{name}: adapter holds NaN/Inf values; refusing to export a broken adapter")
+    if dtype == "f32":
+        return np.ascontiguousarray(x, dtype=np.float32), None
+    if dtype == "f16":
+        peak = float(np.abs(x).max(initial=0.0))
+        if peak > _F16_MAX:
+            raise ValueError(f"{name}: |value| {peak:.4g} exceeds the F16 range ({_F16_MAX:.0f}); export with --dtype bf16 or f32")
+        return np.ascontiguousarray(x, dtype=np.float16), None
+    if dtype == "bf16":
+        return _gguf_quantize(np.ascontiguousarray(x, dtype=np.float32), GGMLQuantizationType.BF16), GGMLQuantizationType.BF16
+    raise ValueError(f"dtype must be one of {EXPORT_DTYPES}, got {dtype!r}")
+
+
 def save_adapter_weights(sd: dict[str, torch.Tensor], path: str | Path) -> Path:
     """Save LoRA state dict safely as ``adapter.safetensors`` (no pickle)."""
     p = Path(path)
@@ -131,7 +167,10 @@ def export_gguf_lora(
     *,
     from_ckpt: bool = False,
     sparse_experts: bool = False,
+    dtype: str = "f32",
 ) -> Path:
+    if dtype not in EXPORT_DTYPES:
+        raise ValueError(f"dtype must be one of {EXPORT_DTYPES}, got {dtype!r}")
     run = Path(run_dir).expanduser()
     if not run.exists():
         raise FileNotFoundError(f"Run directory not found: {run}")
@@ -169,6 +208,8 @@ def export_gguf_lora(
     w.add_string(Keys.General.TYPE, "adapter")
     w.add_string(Keys.Adapter.TYPE, "lora")
     w.add_float32(Keys.Adapter.LORA_ALPHA, float(args["alpha"]))
+    if sparse_experts:
+        w.add_uint32(LORA_MAP_VERSION_KEY, LORA_MAP_VERSION)
 
     n = 0
     for name, la, lb, emap in adapter_tensors(sd, used, sparse_experts, arch=arch, base_shapes=shapes):
@@ -177,8 +218,9 @@ def export_gguf_lora(
             raise ValueError(f"{name}: not in base GGUF {base_path}")
         if la.shape[-1] != want[0] or lb.shape[-2] != want[1] or la.shape[-2] != lb.shape[-1]:
             raise ValueError(f"{name}: base {want}, lora_a {la.shape}, lora_b {lb.shape}")
-        w.add_tensor(name + ".lora_a", np.ascontiguousarray(la))
-        w.add_tensor(name + ".lora_b", np.ascontiguousarray(lb))
+        for suffix, t in ((".lora_a", la), (".lora_b", lb)):
+            data, raw_dtype = _encode(name + suffix, t, dtype)
+            w.add_tensor(name + suffix, data, raw_dtype=raw_dtype)
         if emap is not None:
             w.add_tensor(name + ".lora_map", emap)
         n += 1
@@ -188,5 +230,6 @@ def export_gguf_lora(
     w.write_tensors_to_file()
     w.close()
     extra = " (sparse .lora_map — requires ruskinfer)" if sparse_experts else ""
-    print(f"exported {out}: {n} adapted tensors, arch={arch}, alpha={args['alpha']}, {out.stat().st_size / (1 << 20):.1f} MiB{extra}")
+    print(f"exported {out}: {n} adapted tensors, arch={arch}, alpha={args['alpha']}, dtype={dtype}, "
+          f"{out.stat().st_size / (1 << 20):.1f} MiB{extra}")
     return out
