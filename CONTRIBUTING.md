@@ -1,6 +1,6 @@
 # Contributing to Ruskin
 
-Thank you for your interest in contributing to **ruskin**!
+Thank you for your interest in contributing to **Ruskin**!
 
 ## Development Setup
 
