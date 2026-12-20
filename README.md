@@ -159,7 +159,6 @@ ruskin push runs/qwen4_sft your-user/qwen4-my-adapter
 - **Two training presets**:
   - `--preset exact` — lossless QLoRA in BF16 across every layer and every routed expert.
   - `--preset fast` — accelerates training 1.5–2.4× by restricting forward routing to the top-`M` profiled experts (`fwd_topm`), reducing training active experts (`train_topk`), and backpropagating through the top-`K` routing-mass experts (`bwd_topk_mass`, always keeping adapted experts). Held-out evaluation always runs exact full routing.
-  - Advanced option: `--prefix-cache-layer <N>` freezes lower layers `0..N-1` and caches their outputs to disk for faster per-token throughput on multi-epoch suffix runs.
 - **Routing-profiled sparse expert LoRA (`--expert-lora-k`)**: Adapts the top-`K` most-routed experts per layer (with near-zero throughput overhead on PCIe-streamed laptops and ~10% overhead on GPU-resident L4) and auto-exports compact `adapter_sparse.gguf` (`.lora_map`) for RuskInfer.
 
 ---
@@ -259,19 +258,17 @@ Fixed wall-clock races on UltraChat (same GGUF, `max_len=1024, r=16, α=32, lr=2
 
 *(T4 is limited by 70W Turing FP16 Tensor Cores, 64 KiB shared memory/SM forcing the pure-PyTorch GatedDeltaNet fallback, 2 vCPUs, and 12.7 GiB RAM. Upgrading to Colab L4 yields **1.7×–7.5×** higher throughput.)*
 
-### 4. Fixed Wall-Time Quality Comparison (`exact` vs. `fast` vs. `--prefix-cache-layer`)
+### 4. Fixed Wall-Time Quality Comparison (`exact` vs. `fast`)
 
-20 minutes per run on `gsm8k` (7,473 examples, Qwen4-35B-A3B `UD-IQ4_XS`, RTX 4060 Laptop, BF16 compute), including model load and any prefix-cache build. Eval loss is measured on 128 held-out problems with full routing; each adapter was then served in RuskInfer and scored on 300 held-out problems.
+20 minutes per run on `gsm8k` (7,473 examples, Qwen4-35B-A3B `UD-IQ4_XS`, RTX 4060 Laptop, BF16 compute), including model load. Eval loss is measured on 128 held-out problems with full routing; each adapter was then served in RuskInfer and scored on 300 held-out problems.
 
 | Configuration | tok/s | Tokens in 20 min | Final eval loss | gsm8k accuracy *(n=300)* | `#### N` format |
 |---|---:|---:|---:|---:|---:|
 | *(base model)* | — | — | 0.747 | 91.7% | 0% |
 | `--preset exact` | 473 | 574k | 0.337 | 92.3% | 99.7% |
 | `--preset fast` | 766 | 905k | **0.335** | 90.3% | 99.7% |
-| `--prefix-cache-layer 20` *(11m cache build)* | 1,671 | 872k | 0.379 | 90.3% | 99.0% |
-| `--prefix-cache-layer 20` *(cache reused)* | 1,663 | 1.97M | 0.357 | 93.3% | 100% |
 
-`--preset fast` reaches the lowest held-out eval loss (`0.335`) in 20 minutes while adapting all 40 layers, whereas freezing the lower half via `--prefix-cache-layer 20` flattens eval loss near `0.36` even after 1.97M tokens. On 300 problems at ~91% accuracy, binomial standard error is `±1.6%` (~5 problems), placing all trained accuracies within normal sampling variance while `#### N` formatting jumped from `0%` to `99.7–100%`.
+`--preset fast` trains 1.6× more tokens than `exact` in the same 20 minutes and reaches the same held-out eval loss (`0.335` vs. `0.337`). On 300 problems at ~91% accuracy, binomial standard error is `±1.6%` (~5 problems), placing all trained accuracies within normal sampling variance while `#### N` formatting jumped from `0%` to `99.7–100%`.
 
 ### 5. Automatic Hardware Scaling
 
@@ -306,7 +303,6 @@ Key `ruskin train` flags:
 - `--max-len 1024 [--truncate]` — sequence length limit (warns if >5% of examples drop)
 - `--ckpt-every 25 --resume [--force]` — resumable checkpointing with dataset/settings fingerprint checks and graceful `SIGINT`/`SIGTERM` stop (or `touch runs/.../STOP`)
 - `--expert-lora-k 8` — adapt the top-`K` most-routed experts per layer (`--expert-lora-select {top,esft-token,esft-gate,uniform,random}`; auto-exports compact `adapter_sparse.gguf`)
-- `--prefix-cache-layer <N>` — freeze lower layers `0..N-1` and cache their activations to disk for faster multi-epoch suffix training
 
 ---
 
@@ -315,6 +311,17 @@ Key `ruskin train` flags:
 - **OS**: Linux or WSL2 (Windows native, macOS/Apple Silicon, and AMD ROCm are unsupported).
 - **GPU**: NVIDIA Turing (`sm_75`, e.g., Colab T4 / RTX 20xx) through Blackwell (`sm_120`).
 - **Models**: QLoRA on supported MoE GGUF architectures (dense models and full fine-tuning are out of scope).
+
+### Known Limitations
+
+- **Single GPU per run.** There is no multi-GPU or distributed training; `--device` picks one GPU.
+- **Supervised fine-tuning only.** Training uses next-token loss on assistant turns. Preference training (DPO and similar) and RL are not supported yet.
+- **Storage speed decides what fits.** When a model is larger than RAM, experts stream from disk at every step, so throughput follows disk read speed. The 397B results above need a local NVMe SSD (about 1.6 GiB/s) and 32 GB of RAM. USB hard drives and network storage are too slow to train from, and Colab's persistent disk runs 397B about 4× slower than local NVMe.
+- **Training a model is not the same as serving it.** A 397B adapter trains on an 8 GB / 32 GB laptop, but serving 397B at interactive speed needs much more RAM and VRAM. Plan to serve it on a larger machine with RuskInfer or llama.cpp.
+- **Adapter portability.** Compact `adapter_sparse.gguf` files (from `--expert-lora-k`) load only in RuskInfer; llama.cpp refuses them. `inkling2_loop` adapters have not been verified in llama.cpp. Current Ollama does not load LoRA adapters.
+- **`--preset fast` changes training routing.** It trains on a subset of experts per token to save time; evaluation always uses full routing. Use `--preset exact` when you need training to match the model's routing exactly.
+- **Tested dependencies.** Python `3.11+` with PyTorch `2.14.x`. Other PyTorch versions (including newer ones pip may pick) are untested.
+- **Experimental flags.** `--prefix-cache-layer` (freeze lower layers, train upper layers from cached activations) is experimental. In our fixed-time tests it reached higher eval loss than `--preset fast`.
 
 ---
 

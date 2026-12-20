@@ -56,6 +56,17 @@ def _cmd_plan(args) -> None:
 def _cmd_train(args) -> None:
     from .trainer import TrainConfig, run_train
 
+    if args.prefix_cache_layer:
+        from ._ui import Style
+
+        print(
+            Style(stream=sys.stderr).hint(
+                "Experimental:",
+                "--prefix-cache-layer freezes layers below N and is not a recommended setting: in our tests it "
+                "reached higher eval loss than full-depth '--preset fast' for the same wall-clock time.",
+            ),
+            file=sys.stderr,
+        )
     cfg = TrainConfig(
         model=args.model,
         data=args.data,
@@ -836,7 +847,7 @@ def main(argv: list[str] | None = None) -> None:
             Style(stream=sys.stderr).error_line(
                 "Preset 'turbo' (upper-half suffix-only training) was retired because full-depth '--preset fast' "
                 "reaches lower loss faster in wall-clock time. Use '--preset fast' instead "
-                "(or pass '--preset fast --prefix-cache-layer <N>' to explicitly freeze lower layers)."
+                "(the experimental '--prefix-cache-layer <N>' still freezes lower layers)."
             ),
             file=sys.stderr,
         )
@@ -932,7 +943,8 @@ def main(argv: list[str] | None = None) -> None:
     g_apx.add_argument("--train-topk", type=int, default=None)
     g_apx.add_argument("--sel-bp", type=float, default=None)
     g_apx.add_argument("--sel-mode", default="", choices=["", "top", "sample"])
-    g_apx.add_argument("--prefix-cache-layer", type=int, default=None)
+    g_apx.add_argument("--prefix-cache-layer", type=int, default=None,
+                       help="EXPERIMENTAL: freeze layers 0..N-1 and train only the upper layers from cached activations")
     g_apx.add_argument("--prefix-cache-dir", default="")
 
     g_log = p_tr.add_argument_group("Checkpointing & Logging")
