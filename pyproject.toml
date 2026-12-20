@@ -59,6 +59,7 @@ pythonpath = ["."]
 testpaths = ["tests"]
 markers = [
     "gpu: requires an NVIDIA CUDA GPU (Turing or newer, compute capability >= 7.5)",
+    "llamacpp: requires a llama.cpp checkout built with -DLLAMA_BUILD_TESTS=ON (set RUSKIN_LLAMA_CPP); skipped otherwise",
 ]
 
 [tool.ruff]

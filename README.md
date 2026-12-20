@@ -12,7 +12,7 @@
 
 **Ruskin** (`ruskin`) is a direct-GGUF QLoRA trainer for Mixture-of-Experts models including **Qwen4-35B-A3B**, **Inkling 2 Mini**, **Qwen3.8-Flash-Next**, and **Qwen3.5-397B-A17B**. Frozen base weights remain in their GGUF quantization (such as 3-bit `IQ3_XXS` or 4-bit `IQ4_XS`) and dequantize on the GPU on demand for BF16 matmuls while only the LoRA adapters train.
 
-Ruskin benchmarks your GPU, memory (including Linux cgroup limits), PCIe bandwidth, and disk speed, then automatically streams experts across **GPU VRAM → pinned RAM → page cache → NVMe (`io_uring` `O_DIRECT`)**. Finished runs save `adapter.safetensors` and export GGUF LoRA adapters ready for **RuskInfer** (`ruskinfer`), `llama.cpp`, and Ollama.
+Ruskin benchmarks your GPU, memory (including Linux cgroup limits), PCIe bandwidth, and disk speed, then automatically streams experts across **GPU VRAM → pinned RAM → page cache → NVMe (`io_uring` `O_DIRECT`)**. Finished runs save `adapter.safetensors` and export standard GGUF LoRA adapters that load in **RuskInfer** (`ruskinfer`) and upstream `llama.cpp` (`llama-server --lora`).
 
 ---
 
@@ -133,7 +133,7 @@ When training finishes, `ruskin train` saves `adapter.safetensors` and auto-expo
 # Before/after sanity check with live token streaming (no extra packages needed)
 ruskin sample runs/qwen4_sft "Explain Mixture-of-Experts routing in two sentences." --compare
 
-# Serve dense adapter.gguf in recent mainline llama.cpp (or Ollama builds with that arch)
+# Serve dense adapter.gguf in mainline llama.cpp
 # (If you downloaded via <hf-repo>:<quant>, pass the resolved local .gguf path printed at training start)
 llama-server -m /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --lora runs/qwen4_sft/adapter.gguf
 
@@ -166,14 +166,19 @@ ruskin push runs/qwen4_sft your-user/qwen4-my-adapter
 
 ## Serving Compatibility
 
-| Architecture | Models | **RuskInfer** (`ruskin serve`) | `llama.cpp` / Ollama | `ruskin sample --compare` |
+| Architecture | Models | **RuskInfer** (`ruskin serve`) | `llama.cpp` (`--lora`) | `ruskin sample --compare` |
 |---|---|---|---|---|
-| `qwen4exp` | Qwen4-35B-A3B, Qwen3.8-Flash-Next | **Yes** (`adapter.gguf` + `adapter_sparse.gguf`) | **Yes** (`adapter.gguf`, `llama.cpp` `b12969+` / PR #33626) | **Yes** |
-| `inkling2_loop` | Inkling 2 Mini | **Yes** (`adapter.gguf` + `adapter_sparse.gguf`) | **Yes** (`adapter.gguf`, `llama.cpp` `b12600+` / PR #32694) | **Yes** |
-| `qwen35moe` | Qwen3.5 / 3.6 (35B, 122B, 397B) | **Yes** (`adapter.gguf` + `adapter_sparse.gguf`) | **Yes** (`adapter.gguf`) | **Yes** |
-| `qwen3next` / `qwen3moe` | Qwen3-Next-80B, Qwen3-30B-A3B | **Yes** (`adapter.gguf` + `adapter_sparse.gguf`) | **Yes** (`adapter.gguf`) | **Yes** |
+| `qwen4exp` | Qwen4-35B-A3B, Qwen3.8-Flash-Next | **Yes** (`adapter.gguf` + `adapter_sparse.gguf`) | **Yes**¹ (`adapter.gguf`, `llama.cpp` `b12969+` / PR #33626) | **Yes** |
+| `inkling2_loop` | Inkling 2 Mini | **Yes** (`adapter.gguf` + `adapter_sparse.gguf`) | Format-compatible, not yet verified² (`adapter.gguf`, `llama.cpp` `b12600+` / PR #32694) | **Yes** |
+| `qwen35moe` | Qwen3.5 / 3.6 (35B, 122B, 397B) | **Yes** (`adapter.gguf` + `adapter_sparse.gguf`) | **Yes**¹ (`adapter.gguf`) | **Yes** |
+| `qwen3next` / `qwen3moe` | Qwen3-Next-80B, Qwen3-30B-A3B | **Yes** (`adapter.gguf` + `adapter_sparse.gguf`) | **Yes**¹ (`adapter.gguf`) | **Yes** |
 
-> **Dense vs. sparse GGUF adapters**: Standard `adapter.gguf` files (exported when `--expert-lora-k 0`) contain attention and shared-expert LoRAs and load in both RuskInfer and recent mainline `llama.cpp` (and Ollama builds incorporating those `llama.cpp` architectures). Compact `adapter_sparse.gguf` files (auto-exported when `--expert-lora-k > 0`, using `.lora_map`) require [RuskInfer](https://github.com/williamkgmartin/ruskinfer); see [RuskInfer's LoRA guide](https://github.com/williamkgmartin/ruskinfer/blob/main/docs/LORA.md) for serving strategy details.
+¹ *Verified against llama.cpp `b13552` by `tests/test_llamacpp_adapter.py`: every tensor Ruskin trains (attention, GDN in split, fused `attn_qkv_gate` and legacy `ssm_in` layouts, PLE, shared and routed experts), exported in F32/F16/BF16, applies in llama.cpp as the same delta merged into the base weights (exact to float rounding). A real Qwen4-35B-A3B `UD-IQ4_XS` adapter also loads in llama.cpp and moves its output the way it moves Ruskin's own forward pass.*
+² *llama.cpp's test fixtures cannot generate an `inkling2_loop` model, so this path has no end-to-end check yet.*
+
+> **Dense vs. sparse GGUF adapters**: Standard `adapter.gguf` files (exported when `--expert-lora-k 0`) contain attention and shared-expert LoRAs and load in both RuskInfer and mainline `llama.cpp`. Routed-expert LoRAs also load in `llama.cpp` when exported dense (`ruskin export <run_dir>`), but every expert slot is stored, so the file grows by `n_experts / K`. Compact `adapter_sparse.gguf` files (auto-exported when `--expert-lora-k > 0`, using `.lora_map`) require [RuskInfer](https://github.com/williamkgmartin/ruskinfer), and llama.cpp refuses them at load. See [RuskInfer's LoRA guide](https://github.com/williamkgmartin/ruskinfer/blob/main/docs/LORA.md) for serving strategy details. `ruskin export --dtype f16|bf16` halves adapter size.
+>
+> **Ollama**: current Ollama no longer loads LoRA adapters (its Modelfile has no `ADAPTER` instruction and its API marks adapters as unsupported). To use a Ruskin adapter in Ollama you would have to merge it into the base weights first; we have not verified a merge path for these architectures.
 
 ---
 
@@ -289,7 +294,7 @@ Fixed wall-clock races on UltraChat (same GGUF, `max_len=1024, r=16, α=32, lr=2
 | `ruskin precision-probe --model ... --data ...` | Compare BF16 vs. FP16-acc eval loss on consumer GeForce GPUs (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#4-precision-qlora-on-gguf-weights-ruskinkernelsf16py-ruskinprecisionpy)) |
 | `ruskin train --model ... --data ... --out ...` | Run QLoRA fine-tuning (auto-checkpoints every 25 steps, auto-exports GGUF LoRA) |
 | `ruskin sample <run_dir> "<prompt>" [--compare]` | Stream greedy completions from a trained adapter (optionally side-by-side vs. base model) |
-| `ruskin export <run_dir>` | Re-export `adapter.safetensors` (or `--ckpt`) to GGUF LoRA (`--sparse-experts` for compact `.lora_map`) |
+| `ruskin export <run_dir>` | Re-export `adapter.safetensors` (or `--ckpt`) to GGUF LoRA (`--sparse-experts` for compact `.lora_map`; `--dtype f32\|f16\|bf16`, default `f32`) |
 | `ruskin serve --model ... [--lora ...]` | Serve a GGUF model + LoRA adapter via [RuskInfer](https://github.com/williamkgmartin/ruskinfer) (`ruskin-serve`) |
 | `ruskin push <run_dir> <hf-repo>` | Upload adapter + generated model card to Hugging Face Hub |
 
