@@ -185,17 +185,17 @@ ruskin push runs/qwen4_sft your-user/qwen4-my-adapter
 
 ### 1. Head-to-Head vs. Unsloth — RTX 4060 Laptop (8 GB VRAM / ~7.6 GiB usable, 32 GB RAM, 1.6 GiB/s NVMe)
 
-Identical GGUF checkpoints, UltraChat split (2,000 train / 128 eval¹, `--max-len 1024`), LoRA `r=16, α=32, lr=2e-4`, BF16 compute, against **Unsloth `2026.12.7`** (`gguf_packed=True`, `offload_layers="auto"`).
+Identical GGUF checkpoints, UltraChat split (2,000 train / 64 eval¹, `--max-len 1024`), LoRA `r=16, α=32, lr=2e-4`, BF16 compute, against **Unsloth `2026.12.7`** (`gguf_packed=True`, `offload_layers="auto"`).
 
 | Model (GGUF) | Engine / Config | Trainable Params | Steady tok/s | Speedup vs. Unsloth | Step-1 / Compile | Held-Out Eval Loss | Routed-Expert LoRA | Peak VRAM |
 |---|---|---:|---:|---:|---:|---:|---|---:|
-| **Qwen4-35B-A3B** (`UD-IQ4_XS`, 29.8 GiB) | Unsloth std SFT (`bs=1, ga=8`) | 19.4M | 88.5 | 1.0× | 490s *(16.5m total)* | 1.121 → 0.998 *(8 steps)* | No | 5.00 GiB |
+| **Qwen4-35B-A3B** (`UD-IQ4_XS`, 29.8 GiB) | Unsloth std SFT (`bs=1, ga=8`) | 19.4M | 101.9 | 1.0× | 490s *(16.5m total)* | 1.121 → 0.998 *(8 steps)* | No | 5.00 GiB |
 | | Unsloth packed (`--packing`) | 19.4M | 228.5 | 1.0× (packed) | 187s | — | No | 5.01 GiB |
-| | **Ruskin `exact`** | 18.4M | **410.3** | **4.6×** / **1.8×** | 108s *(cold)* | 1.096 → **0.830** *(20 steps)* | No | 6.74 GiB |
-| | **Ruskin `exact --expert-lora-k 8`** | 61.7M | **419.0** | **4.7×** / **1.8×** | 38s *(warm)* | 1.096 → **0.825** *(20 steps)* | **Yes (top-8)** | 6.74 GiB |
-| | **Ruskin `fast`** | 18.4M | **627.8** | **7.1×** / **2.75×** | 29s *(warm)* | 1.096 → **0.833** *(20 steps)* | No | **5.47 GiB** |
+| | **Ruskin `exact`** | 18.4M | **410.3** | **4.0×** / **1.8×** | 108s *(cold)* | 1.096 → **0.830** *(20 steps)* | No | 6.74 GiB |
+| | **Ruskin `exact --expert-lora-k 8`** | 61.7M | **419.0** | **4.1×** / **1.8×** | 38s *(warm)* | 1.096 → **0.825** *(20 steps)* | **Yes (top-8)** | 6.74 GiB |
+| | **Ruskin `fast`** | 18.4M | **627.8** | **6.2×** / **2.75×** | 29s *(warm)* | 1.096 → **0.833** *(20 steps)* | No | **5.47 GiB** |
 | **Inkling 2 Mini** (`UD-Q4_K_XL`, 16.4 GiB) | Unsloth default / `offload_layers=24` | 405M | **CUDA OOM** | — | — | — | Crashes | > 7.6 GiB |
-| | Unsloth attn-only packed | ~10M | 67.8 | 1.0× | 134s | — | No | 6.90 GiB |
+| | Unsloth attn-only packed | 7.72M | 67.8 | 1.0× | 134s | — | No | 6.90 GiB |
 | | **Ruskin `exact`** | 9.8M | **146.2** | **2.16×** | 62s | 1.164 → **0.854** *(15 steps)* | No | 6.68 GiB |
 | | **Ruskin `exact --expert-lora-k 8`** | ~50M | **145.2** | **2.14×** | 62s | 1.164 → **0.825** *(15 steps)* | **Yes (top-8)** | 6.66 GiB |
 | | **Ruskin `fast`** | 9.8M | **169.5** | **2.50×** | 54s | 1.164 → **0.872** *(15 steps)* | No | 6.84 GiB |
@@ -204,7 +204,7 @@ Identical GGUF checkpoints, UltraChat split (2,000 train / 128 eval¹, `--max-le
 | **Qwen3.5-397B-A17B** (`UD-IQ3_S`, 146 GiB / 138 GiB exp.)³ | Unsloth | — | Unsupported | — | — | — | — | — |
 | | **Ruskin `exact` / `fast`** (NVMe `io_uring`) | 54.3M | **156 / 161–220** | — | — | 1.39 → 1.24 *(Alpaca)*³ | Optional (`-k`) | 5.9–6.5 GiB |
 
-¹ *4060 evaluation notes: Unsloth evaluated on 128 examples via HF/TRL tokenization (`1.121` step-0); Ruskin 4060 runs evaluated on the first 64 examples via GGUF tokenization (`1.096` step-0). Step-1 times marked `(cold)` include one-time Triton kernel compilation; `(warm)` reuses the compiled Triton cache. Unsloth packed runs logged throughput only.*
+¹ *4060 evaluation notes: Both Unsloth std SFT (HF/TRL tokenization, `1.121` step-0) and Ruskin 4060 runs (GGUF tokenization, `1.096` step-0) evaluated on the first 64 examples. Unsloth std SFT steady tok/s is the post-compile mean of steps 4–8 (`101.5` tok/s token-weighted; steps 1–3 included Dynamo compilation). Unsloth's 4060 runs did not have `causal_conv1d` installed (PyTorch reference fallback) and pinned 2.7/15.1 GiB host RAM in the 24 GiB cgroup (though Unsloth logged 0.0% copy stall on Qwen4). Step-1 times marked `(cold)` include one-time Triton kernel compilation; `(warm)` reuses the compiled Triton cache. Unsloth packed runs logged throughput only.*
 ² *Qwen3.8-Flash-Next throughput measured on `gsm8k` (`--max-len 512`, ~16.3k tok/step, mean of steps 5–12; `exact` reads ~92 GiB/step from NVMe, `fast` reads 17.5 GiB/step). Separate 20-step UltraChat validation lowered held-out eval loss `1.313 → 0.819`.*
 ³ *Qwen3.5-397B-A17B throughput measured on Alpaca (`156 tok/s` `exact` / `217–220 tok/s` `fast`, ~32k tok/step) and Risk (`161 tok/s` `fast`, ~17k tok/step; 24-min held-out eval loss `0.563 → 0.306` exact-eval). Interactive serving of 397B still requires higher RAM/VRAM than an 8 GB / 32 GB laptop.*
 
@@ -233,16 +233,16 @@ Fixed wall-clock races on UltraChat (same GGUF, `max_len=1024, r=16, α=32, lr=2
 | Model (GGUF) | Engine / Config | Trainable Params | Load | Steady tok/s | Tokens Trained | Eval Loss (Start → End) | Peak VRAM |
 |---|---|---:|---:|---:|---:|---:|---:|
 | **Qwen4-35B-A3B** (`UD-IQ4_XS`, 8-min race) | Unsloth packed (`no_routed`) | 19.4M | 91.6s | 389.7 *(403 peak)* | 82.9k *(10 steps)* | 1.154 → 1.028 *(−0.126)* | 18.31 GiB |
-| | Unsloth routed (`--target-mode routed`) | 931M | 98.6s | 10.9 *(step 1: 469s)* | 5.1k *(1 step)* | — | 18.06 GiB |
+| | Unsloth routed (`--target-mode routed`) | 931M | 98.6s | — *(step 1 + compile: 469s)* | 5.1k *(1 step)* | — | 18.06 GiB |
 | | **Ruskin `exact`** (100% GPU pool)⁴ | 18.4M | **13.3s** | **618** *(673 peak)* | 185.7k *(45 steps)* | 1.140 → **0.887** *(−0.254)* | 18.77 GiB |
 | | **Ruskin `exact --expert-lora-k 8`** (routed)⁴ | 61.7M | **3.4s** | **553** *(606 peak)* | 234.4k *(57 steps)* | 1.140 → **0.876** *(−0.264)* | 19.19 GiB |
 | | **Ruskin `fast`**⁴ | 18.4M | **6.6s** | **923** *(1,072 peak)* | **343.8k** *(43 steps)* | 1.108 → **0.825** *(−0.282)* | 19.78 GiB |
 | **Inkling 2 Mini** (`UD-Q4_K_XL`, 5-min race) | Unsloth default | 405M | 82.2s | **CUDA OOM step 2** *(57.5 step 1)* | — | — | > 22.0 GiB |
-| | Unsloth attn-only (`--offload-layers 8`) | ~10M | 80.4s | 125.0 *(125 peak)* | 21.5k *(5 steps)* | — | 16.88 GiB |
+| | Unsloth attn-only (`--offload-layers 8`) | 7.72M | 80.4s | 125.0 *(125 peak)* | 21.5k *(5 steps)* | — | 16.88 GiB |
 | | **Ruskin `fast`** | 9.8M | **0.8s** | **208** *(220 peak)* | **69.1k** *(9 steps)* | 1.163 → **1.078** *(−0.084)* | 20.18 GiB |
 | **Qwen3.5-397B-A17B** (`UD-IQ2_XXS`, 107.0 GiB) | **Ruskin `exact` / `fast`** (Cloud SSD `O_DIRECT`) | 54.3M | — | **40.8 / 76.7** | — | — | 19.7–21.0 GiB |
 
-⁴ *L4 race notes: `Ruskin exact` ran first and absorbed a one-time 164s cold Triton backward compile on step 1 inside the 8-min clock; `exact --expert-lora-k 8` ran warm (15s step 1), which is why it completed more steps despite ~10% lower steady tok/s. `Unsloth packed`, `Ruskin exact`, and `exact+k8` evaluated all 128 held-out examples (`25.5s` for Ruskin vs. `102.6s` for Unsloth; slight step-0 difference `1.154` vs. `1.140` comes from HF/TRL vs. GGUF tokenization); `Ruskin fast` evaluated 64 examples (`12.3s`, `1.108` step-0). Over the 8-minute wall-clock budget, Ruskin trained **2.2×–4.1× more tokens** and achieved **2.0×–2.2× larger eval-loss reduction** (reflecting both higher throughput and more optimizer steps within the fixed time budget).*
+⁴ *L4 race notes: `Ruskin exact` ran first and absorbed a one-time 164s cold Triton backward compile on step 1 inside the 8-min clock; `exact --expert-lora-k 8` ran warm (15s step 1), which is why it completed more steps despite ~10% lower steady tok/s. `Unsloth packed`, `Ruskin exact`, and `exact+k8` evaluated all 128 held-out examples (`25.5s` for Ruskin vs. `102.6s` for Unsloth; slight step-0 difference `1.154` vs. `1.140` comes from HF/TRL vs. GGUF tokenization); `Ruskin fast` evaluated 64 examples (`12.3s`, `1.108` step-0). `Unsloth routed` (931M) finished 1 step (`5.1k` tokens) in `469s` including `torch.compile` before hitting the 8-minute budget, so steady-state throughput wasn't reached. Over the 8-minute wall-clock budget, Ruskin trained **2.2×–4.1× more tokens** and achieved **2.0×–2.2× larger eval-loss reduction** (reflecting both higher throughput and more optimizer steps within the fixed time budget).*
 
 - **Local NVMe vs. Colab Cloud SSD**: On 397B, the 8 GB RTX 4060 Laptop (`UD-IQ3_S`, 156 / 161–220 tok/s) beats Colab L4 (`UD-IQ2_XXS`, 40.8 / 76.7 tok/s) because local NVMe sustains **1.6 GiB/s**, whereas Colab's `/content` persistent disk throttles to **~0.38–0.46 GiB/s** on sustained 107 GiB cold reads.
 
