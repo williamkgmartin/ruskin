@@ -60,7 +60,27 @@ Because FP16 accumulation has lower numerical precision, a faster step can requi
 Forward compute runs on the GPU in the active compute precision (BF16 by default). Layer-boundary activations offloaded to pinned host RAM can be compressed before transfer:
 - `bf16` (2.00 B/elem): lossless identity.
 - `fp8` (1.001 B/elem): per-row absmax `float8_e4m3fn` + FP32 scale.
-- `int4` (0.531 B/elem): 64-point orthonormal Walsh-Hadamard transform (FWHT) + symmetric signed INT4 + FP16 group scale (`3.76×` RAM savings, essential for Qwen4's `stream_dim=8192` and 397B's 60-layer activation stack).
+- `int4` (0.531 B/elem): 64-point orthonormal Walsh-Hadamard transform (FWHT) + symmetric signed INT4 + BF16 group scale (`3.76×` RAM savings, essential for Qwen4's `stream_dim=8192` and 397B's 60-layer activation stack).
+
+### Empirical Quality & Cost Benchmark (Colab L4)
+
+To quantify whether lossy activation storage harms gradient quality or convergence, we benchmarked all four configurations on **Qwen4-35B-A3B (`UD-IQ4_XS`)** on a Google Colab L4 (`22.0 GiB` VRAM, `53.0 GiB` RAM, `sm_89`) with `--preset exact --no-f16` (pure BF16 matmuls, full routing, full backprop), `HuggingFaceH4/ultrachat_200k` (`1,963` train / `125` exact-routed eval examples, `max_len=1024`, `--truncate`), `50` optimizer steps (`398,081` tokens, `8,192` tok/step), and identical seeds/batches/plans (`10,240/10,240` experts in VRAM, `step-0 eval = 1.0357`). Reproduce with [`notebooks/colab_l4_act_quant_benchmark.ipynb`](../notebooks/colab_l4_act_quant_benchmark.ipynb).
+
+| Arm | 1-Step Grad CosSim / Rel L2 *(vs BF16 no-rec)* | Steady `tok/s` | Eval Loss *(step 50)* | ΔEval *(vs BF16 rec)* | Token Mult. `k` | Final Weight CosSim | Pinned Act *(GiB)* | Host RSS *(GiB)* |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `bf16` (no recompute) | `1.0000` / `0.0000` | `716.4` | `0.8519` | `+0.00074` | `1.037` | `0.99904` | `12.56` | `19.2` |
+| `bf16` (recompute) | `1.0000` / `0.0075` | `672.7` | `0.8512` | `0.00000` | `1.000` | `1.00000` | `7.03` | `12.7` |
+| `fp8` (recompute) | `0.9969` / `0.0799` | `680.0` | `0.8513` | `+0.00010` | `1.002` | `0.99914` | `4.20` | `9.3` |
+| `int4` (recompute) | `0.9953` / `0.0970` | `691.9` | `0.8515` | `+0.00026` | `1.011` | `0.99901` | `2.88` | `7.7` |
+
+Key takeaways:
+- **Negligible quality impact:** `int4` finishes within `+0.00026` eval loss of `bf16` recompute (`k = 1.011`, final LoRA weight cosine similarity `0.99901`) — inside the same noise floor as recomputing mixer outputs in BF16 (`+0.00074`, weight cosine similarity `0.99904`). Per-step train loss and gradient norms overlap across all 50 steps.
+- **Modest per-layer SNR drop washes out over training:** On the 1-step probe (post-step-1 weights, frozen batch), `int4` has `20.3 dB` global SNR (`cos = 0.9953`), with slightly higher error in early/PLE layers (`L1`: `0.9844`, `PLE`: `0.9808`), comparable to `fp8` (`21.9 dB`, `cos = 0.9969`).
+- **Faster than `bf16` recompute and `4.4×` smaller host activations:** `int4` shrinks the pinned activation stash from `12.56 GiB` (`bf16` no-recompute) / `7.03 GiB` (`bf16` recompute) to `2.88 GiB` (process RSS `19.2 → 7.7 GiB`), and runs `1.03×` faster than `bf16` recompute (`691.9` vs. `672.7 tok/s`) by moving fewer bytes over PCIe.
+
+![1-step per-layer gradient fidelity](assets/act_quant_grad_fidelity.png)
+![50-step training and held-out eval loss curves](assets/act_quant_training_curves.png)
+![Gradient norm, step time breakdown, and memory footprint](assets/act_quant_cost_and_memory.png)
 
 ---
 
