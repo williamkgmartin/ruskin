@@ -4,7 +4,12 @@ All notable changes to **Ruskin** (`ruskin`) are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `ruskin[serve]` extra that installs the companion **RuskInfer** (`ruskinfer`) package.
+
 ### Changed
+- `torch` is pinned to `>=2.14,<2.15`, the tested range.
+- `ruskin serve` install hints point to `pip install ruskinfer` / `ruskinfer[accel]` from PyPI instead of a source build from git.
 - `--prefix-cache-layer` is now marked **experimental**: it prints a notice when used and is no longer documented in the README. In fixed-time tests on Qwen4-35B-A3B it reached higher eval loss than full-depth `--preset fast`.
 
 ### Fixed

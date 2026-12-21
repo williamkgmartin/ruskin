@@ -24,7 +24,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "torch>=2.14",
+    "torch>=2.14,<2.15",
     "triton>=3.8",
     "transformers>=5.18",
     "flash-linear-attention",
@@ -40,6 +40,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "peft>=0.14", "ruff>=0.8"]
 datasets = ["datasets>=3.0"]
+serve = ["ruskinfer>=0.1.0"]
 wandb = ["wandb>=0.18"]
 
 [project.scripts]

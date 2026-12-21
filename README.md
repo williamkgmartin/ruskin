@@ -72,6 +72,7 @@ See [`Dockerfile`](Dockerfile) and [`compose.yaml`](compose.yaml) for raw `docke
 
 **Optional extras**:
 ```bash
+pip install "ruskin[serve]"      # companion RuskInfer (`ruskin-serve`)
 pip install "ruskin[datasets]"   # Hugging Face hf:<dataset> loader
 pip install "ruskin[wandb]"      # Weights & Biases logging
 pip install "ruskin[dev]"        # pytest test suite
@@ -137,8 +138,7 @@ ruskin sample runs/qwen4_sft "Explain Mixture-of-Experts routing in two sentence
 # (If you downloaded via <hf-repo>:<quant>, pass the resolved local .gguf path printed at training start)
 llama-server -m /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --lora runs/qwen4_sft/adapter.gguf
 
-# Serve dense or sparse routed-expert adapters in RuskInfer (install companion package first:
-# https://github.com/williamkgmartin/ruskinfer)
+# Serve dense or sparse routed-expert adapters in RuskInfer (`pip install "ruskin[serve]"` or `pip install ruskinfer`)
 ruskin serve --model /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --lora qwen4-sft=runs/qwen4_sft/adapter.gguf
 

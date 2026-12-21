@@ -194,19 +194,19 @@ def _exec_serve(rest: list[str]) -> None:
             print(
                 "usage: ruskin serve --model <model.gguf> [--lora name=adapter.gguf] [ruskin-serve options...]\n\n"
                 "Forwards all arguments to `ruskin-serve` (from the companion RuskInfer / `ruskinfer` package).\n"
-                "Install RuskInfer (`ruskinfer`) in this environment (CUDA 13):\n"
-                '  uv pip install "setuptools>=77" wheel ninja\n'
-                '  RUSKIN_NATIVE_ARCH=1 uv pip install --no-build-isolation "ruskinfer[accel] @ git+https://github.com/williamkgmartin/ruskinfer.git"\n'
-                "See https://github.com/williamkgmartin/ruskinfer for CUDA 12 / pip-nvcc install instructions."
+                "Install RuskInfer in this environment:\n"
+                "  pip install ruskinfer              # core (Linux / WSL2, CUDA 12 & 13)\n"
+                '  pip install "ruskinfer[accel]"     # adds CUDA 13 flashinfer + sglang-kernel\n'
+                "On WSL2 / CUDA 12.x drivers (r550-r575), run `ruskinfer doctor --fix-cuda` if PyTorch warns about CUDA."
             )
             return
         st = Style(stream=sys.stderr)
         print(
             st.error_line("ruskin-serve (from RuskInfer / `ruskinfer`) was not found on PATH.")
-            + "\n\nInstall RuskInfer (`ruskinfer`) in this environment (CUDA 13):\n"
-            + '  uv pip install "setuptools>=77" wheel ninja\n'
-            + '  RUSKIN_NATIVE_ARCH=1 uv pip install --no-build-isolation "ruskinfer[accel] @ git+https://github.com/williamkgmartin/ruskinfer.git"\n'
-            + "\nSee https://github.com/williamkgmartin/ruskinfer for CUDA 12 / pip-nvcc install instructions.",
+            + "\n\nInstall RuskInfer in this environment:\n"
+            + "  pip install ruskinfer              # core (Linux / WSL2, CUDA 12 & 13)\n"
+            + '  pip install "ruskinfer[accel]"     # adds CUDA 13 flashinfer + sglang-kernel\n'
+            + "\nOn WSL2 / CUDA 12.x drivers (r550-r575), run `ruskinfer doctor --fix-cuda` if PyTorch warns about CUDA.",
             file=sys.stderr,
         )
         raise SystemExit(1)
