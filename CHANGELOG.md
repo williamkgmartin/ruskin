@@ -5,6 +5,7 @@ All notable changes to **Ruskin** (`ruskin`) are documented in this file.
 ## [Unreleased]
 
 ### Added
+- "Fine-Tune on Colab" notebooks for the free T4 (`notebooks/colab_t4_train.ipynb`) and L4 (`notebooks/colab_l4_train.ipynb`): set up, pick or upload a dataset, train, compare before vs. after in RuskInfer, and export the adapter. The README Colab badges now open these; the benchmark notebooks stay linked from their sections.
 - `ruskin[serve]` extra that installs the companion **RuskInfer** (`ruskinfer`) package.
 
 ### Changed

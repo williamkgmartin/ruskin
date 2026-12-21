@@ -5,8 +5,8 @@
   </picture>
 </h1>
 
-[![Open L4 in Colab](https://img.shields.io/badge/Colab-L4%20(22%20GB)-F9AB00?logo=googlecolab&logoColor=white)](https://colab.research.google.com/github/williamkgmartin/ruskin/blob/main/notebooks/colab_l4_benchmark.ipynb)
-[![Open T4 in Colab](https://img.shields.io/badge/Colab-T4%20(Free%20Tier)-F9AB00?logo=googlecolab&logoColor=white)](https://colab.research.google.com/github/williamkgmartin/ruskin/blob/main/notebooks/colab_t4_benchmark.ipynb)
+[![Fine-Tune on Free Colab T4](https://img.shields.io/badge/Colab-Fine--Tune%20on%20T4%20(Free)-F9AB00?logo=googlecolab&logoColor=white)](https://colab.research.google.com/github/williamkgmartin/ruskin/blob/main/notebooks/colab_t4_train.ipynb)
+[![Fine-Tune on Colab L4](https://img.shields.io/badge/Colab-Fine--Tune%20on%20L4%20(22%20GB)-F9AB00?logo=googlecolab&logoColor=white)](https://colab.research.google.com/github/williamkgmartin/ruskin/blob/main/notebooks/colab_l4_train.ipynb)
 
 **Fine-tune 35B–397B Mixture-of-Experts models directly from GGUF on a 6–8 GB laptop GPU or Google Colab.**
 
@@ -52,7 +52,7 @@ uv pip install --system -q "git+https://github.com/williamkgmartin/ruskin.git"
 ruskin doctor
 ruskin bench --disk-mb 512
 ```
-See [`notebooks/colab_l4_benchmark.ipynb`](notebooks/colab_l4_benchmark.ipynb) (L4) and [`notebooks/colab_t4_benchmark.ipynb`](notebooks/colab_t4_benchmark.ipynb) (T4) for complete notebooks.
+Start training in minutes with [`notebooks/colab_t4_train.ipynb`](notebooks/colab_t4_train.ipynb) (Free T4) or [`notebooks/colab_l4_train.ipynb`](notebooks/colab_l4_train.ipynb) (L4). Benchmark reproduction notebooks are also kept in [`notebooks/`](notebooks/).
 
 **Docker / Cloud GPU (Linux + NVIDIA Container Toolkit)**:
 ```bash
@@ -226,7 +226,7 @@ ruskin train \
 
 ### 2. Head-to-Head vs. Unsloth — Google Colab L4 (22.0 GiB VRAM, 53.0 GiB RAM, Ada `sm_89` 72W)
 
-[![Open L4 Benchmark in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/williamkgmartin/ruskin/blob/main/notebooks/colab_l4_benchmark.ipynb)
+*Reproduce with [`notebooks/colab_l4_benchmark.ipynb`](notebooks/colab_l4_benchmark.ipynb).*
 
 Fixed wall-clock races on UltraChat (same GGUF, `max_len=1024, r=16, α=32, lr=2e-4, bf16`), plus Qwen3.5-397B cloud-SSD streaming:
 
@@ -248,7 +248,7 @@ Fixed wall-clock races on UltraChat (same GGUF, `max_len=1024, r=16, α=32, lr=2
 
 ### 3. Google Colab Free-Tier Tesla T4 (14.6 GiB VRAM, 12.7 GiB RAM, 2 vCPUs, Turing `sm_75`)
 
-[![Open T4 Benchmark in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/williamkgmartin/ruskin/blob/main/notebooks/colab_t4_benchmark.ipynb)
+*Reproduce with [`notebooks/colab_t4_benchmark.ipynb`](notebooks/colab_t4_benchmark.ipynb).*
 
 | Model (GGUF) | Expert Tier | `exact` | `fast` | Peak VRAM / RAM |
 |---|---|---:|---:|---:|
