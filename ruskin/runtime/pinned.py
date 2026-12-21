@@ -67,8 +67,21 @@ def copy_to_pinned(t: torch.Tensor, arena: "PinnedArena | None") -> torch.Tensor
     """Asynchronous copy of ``t`` into pinned host memory: the step's arena when given, else PyTorch's pinned
     allocator (which keeps the block, rounded up to a power of two, for the life of the process)."""
     out = arena.empty(t.shape, t.dtype) if arena is not None else torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
-    out.copy_(t, non_blocking=True)
+    s = D2H_STREAM[0]
+    if s is None or not t.is_cuda:
+        out.copy_(t, non_blocking=True)
+        return out
+    # Off the compute stream: a D2H on the compute stream makes every later kernel wait for the copy engine.
+    s.wait_stream(torch.cuda.current_stream(t.device))
+    with torch.cuda.stream(s):
+        out.copy_(t, non_blocking=True)
+    t.record_stream(s)  # keep the source alive until the copy has run
     return out
+
+
+# Side stream for activation offload during a training step (set/cleared by model._layer_major_step). Readers of the
+# host copies must be ordered after it: the backward fetches run on this same stream, others wait on it explicitly.
+D2H_STREAM: list = [None]
 
 
 class PinnedArena:

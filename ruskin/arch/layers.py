@@ -422,7 +422,7 @@ def _group_by_count(idx: torch.Tensor, n_experts: int):
     by = torch.argsort(counts * n_experts + torch.arange(n_experts, device=idx.device), stable=True)
     rank[by] = torch.arange(n_experts, device=idx.device)
     order = torch.argsort(rank[flat], stable=True)
-    cl, bl = counts.tolist(), by.tolist()
+    cl, bl = torch.stack((counts, by)).tolist()  # one device->host sync instead of two
     segs, s = [], 0
     for e in bl:
         if cl[e]:
@@ -579,23 +579,34 @@ STREAM_MOE = env_bool("STREAM_MOE", True)
 
 def _chunks(segs, c: Config, device: torch.device | str = "cuda"):
     C = max(1, GROUP_BYTES // (2 * c.expert_dim * c.hidden * 2))
-    out, ch, rows = [], [], 0
+    groups, ch, rows = [], [], 0
     dev = torch.device(device)
-
-    def flush():
-        s0, s1 = ch[0][1], ch[-1][1] + ch[-1][2]
-        offs = torch.tensor([s + n - s0 for _, s, n in ch], dtype=torch.int32).to(dev, non_blocking=dev.type == "cuda")
-        out.append((ch, s0, s1, offs))
 
     for seg in segs:
         if ch and (len(ch) >= C or rows + seg[2] > CHUNK_ROWS):
-            flush()
+            groups.append(ch)
             ch, rows = [], 0
         ch.append(seg)
         rows += seg[2]
     if ch:
-        flush()
-    return out
+        groups.append(ch)
+    # One host->device copy for every chunk's offsets, staged through pinned memory so it is truly async:
+    # a pageable .to(cuda) blocks the host until the GPU stream drains, once per chunk.
+    flat, spans = [], []
+    for g in groups:
+        s0 = g[0][1]
+        spans.append((len(flat), len(flat) + len(g)))
+        flat.extend(s + n - s0 for _, s, n in g)
+    allo = _h2d_i32(flat, dev)
+    return [(g, g[0][1], g[-1][1] + g[-1][2], allo[a:b]) for g, (a, b) in zip(groups, spans)]
+
+
+def _h2d_i32(vals, dev, dtype=torch.int32):
+    """Small host int list -> device tensor without a host sync (pinned staging via the caching host allocator)."""
+    t = torch.tensor(vals, dtype=dtype)
+    if dev.type != "cuda":
+        return t
+    return t.pin_memory().to(dev, non_blocking=True)
 
 
 _F16_CHECKED: set = set()
@@ -715,7 +726,7 @@ class _FusedChunk:
         self.qgemm = qgemm
         self.p, self.layer, self.es = provider, layer, es
         self.slots = provider.acquire_many(layer, es)
-        self.base = torch.tensor(self.slots, dtype=torch.int64).to("cuda", non_blocking=True) * provider.slot_bytes
+        self.base = _h2d_i32(self.slots, torch.device("cuda"), torch.int64) * provider.slot_bytes
         self.xoff = torch.cat([offs.new_zeros(1), offs])
         self.max_n = max(n for _, _, n in ch)
         (self.og, self.ng, self.qg, self.kg, self.rg), (self.ou, self.nu, self.qu, self.ku, self.ru), \

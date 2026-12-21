@@ -19,6 +19,7 @@ from ..kernels.qgemm import tf32_enabled
 from ..kernels.act_quant import FORMATS as ACT_FORMATS, pack_act, unpack_act
 from ..kernels.f16 import check_fp16_range, mm_scaled, rowscale16, unscale
 from ..runtime.dense_offload import DenseOffload
+from ..runtime import pinned as pinned_mod
 from ..runtime.pinned import PinnedArena, copy_to_pinned
 from . import layers as ruskin_layers
 from .inkling2 import Inkling2Layer, depth_attention, depth_normalized
@@ -402,6 +403,27 @@ def _dev(x, device):
     return x.to(device, non_blocking=device.type == "cuda")
 
 
+def _mask_idx(mk: torch.Tensor) -> torch.Tensor:
+    """Flat row indices of a [B, T] token mask, computed once per mask (one host sync) and cached on the tensor.
+    Boolean-mask indexing (x[mk], dst[mk] = v) runs nonzero -- a hidden host sync -- on every call; the masks are
+    fixed for a whole step and reused by every layer and phase, so integer gathers/scatters avoid ~all of them."""
+    idx = getattr(mk, "_ruskin_flat_idx", None)
+    if idx is None:
+        idx = torch.nonzero(mk.reshape(-1), as_tuple=False)[:, 0]
+        mk._ruskin_flat_idx = idx
+    return idx
+
+
+def _mtake(x: torch.Tensor, mk: torch.Tensor) -> torch.Tensor:
+    """== x[mk] for x [B, T, ...] and a [B, T] bool mask, without a host sync."""
+    return x.reshape(-1, *x.shape[2:]).index_select(0, _mask_idx(mk))
+
+
+def _mput(dst: torch.Tensor, mk: torch.Tensor, src: torch.Tensor) -> None:
+    """== dst[mk] = src (in place) for dst [B, T, ...], without a host sync. dst must be contiguous."""
+    dst.view(-1, *dst.shape[2:]).index_copy_(0, _mask_idx(mk), src)
+
+
 def _masks(inputs, pad_id, lengths=None, device="cuda"):
     dev = torch.device(device)
     if lengths is not None:
@@ -532,13 +554,13 @@ def _inkling2_forward(model: Model, inputs: list, provider, act_device, timer, k
 
             # Batched MoE across real tokens of all microbatches
             if batched_ffn:
-                X = torch.cat([mi[mk] for mi, mk in zip(mlp_ins, masks)])
+                X = torch.cat([_mtake(mi, mk) for mi, mk in zip(mlp_ins, masks)])
                 Y = layer.mlp(X)
                 o = 0
                 for m, (res, mi, mk) in enumerate(zip(residuals, mlp_ins, masks)):
                     n = counts[m]
                     y_full = mi.new_zeros(mi.shape)
-                    y_full[mk] = Y[o : o + n]
+                    _mput(y_full, mk, Y[o : o + n])
                     o += n
                     cur[m] = layer.post_moe(res, y_full, model.dtype)
                 del X, Y
@@ -683,13 +705,13 @@ def _inkling2_layer_major_step(model: Model, inputs: list, loss_grad, provider, 
             layer.mlp.plans = plans_per_access[a_idx]
             layer.mlp.skip_expert_forward = (end_bid is None)  # exact whenever y's value isn't needed for depth_normalized(out)
             if batched_ffn:
-                X = torch.cat([mi[mk] for mi, mk in zip(mi_vars, masks)])
+                X = torch.cat([_mtake(mi, mk) for mi, mk in zip(mi_vars, masks)])
                 Y = layer.mlp(X)
                 outs, o = [], 0
                 for m, (res, mi, mk) in enumerate(zip(res_vars, mi_vars, masks)):
                     n = counts[m]
                     y_full = mi.new_zeros(mi.shape)
-                    y_full[mk] = Y[o : o + n]
+                    _mput(y_full, mk, Y[o : o + n])
                     o += n
                     outs.append(layer.post_moe(res, y_full, model.dtype))
                 del X, Y
@@ -842,12 +864,12 @@ def _forward_layers(model, L, M, cur, acts, mids, used, bwd_raw, provider, act_d
                     provider.prefetch_host(L[i - 1].layer, prev_bwd)
             if batched_ffn:
                 hs = [layer.mix(cur[m], ids=ids_list[m]) for m in range(M)]
-                Y = layer.ffn(torch.cat([h[mk] for h, mk in zip(hs, masks)]))
+                Y = layer.ffn(torch.cat([_mtake(h, mk) for h, mk in zip(hs, masks)]))
                 o = 0
                 for m, (h, mk) in enumerate(zip(hs, masks)):
                     n = counts[m]
                     y = h.clone()
-                    y[mk] = Y[o:o + n]
+                    _mput(y, mk, Y[o:o + n])
                     o += n
                     cur[m] = y
                     if keep and i + 1 >= keep_from:
@@ -933,6 +955,7 @@ def layer_major_step(model: Model, inputs: list, loss_grad, provider=None, act_d
             layer.mlp.record_used = None
             layer.host_arena = None
         ruskin_layers.GRAD_ROW_MASK[0] = None
+        pinned_mod.D2H_STREAM[0] = None
 
 
 def _get_act_stream(model: Model, dev: torch.device) -> torch.cuda.Stream:
@@ -954,9 +977,15 @@ def _layer_major_step(model, inputs, loss_grad, provider, act_device, timer, bat
         # host copies a layer keeps for its backward (Qwen4's _hc_y) go in the step's arena: exact-size, budgeted, and
         # reset with the step (the finally above clears this, so eval forwards never bump the arena)
         layer.host_arena = model.act_arena
+    d2h = _get_act_stream(model, dev) if (act_device != "cuda" and dev.type == "cuda") else None
+    pinned_mod.D2H_STREAM[0] = d2h  # activation offload copies leave the compute stream (cleared in layer_major_step)
     acts, mids, used, last, bwd_used = _forward_phase(model, inputs, provider, act_device, timer, True, batched_ffn, masks,
                                                       keep_mids=not (batched_ffn and recompute_mids), keep_from=stop_layer,
                                                       act_quant=act_quant)
+    pinned_mod.D2H_STREAM[0] = None
+    if d2h is not None:
+        # host copies read back on the compute stream (Qwen4's _hc_y) must follow the offload copies
+        torch.cuda.current_stream(dev).wait_stream(d2h)
     if provider is not None and stop_layer < len(L):
         last_i = len(L) - 1
         provider.prefetch(L[last_i].layer, bwd_used[last_i], reserve=0)
@@ -1075,11 +1104,11 @@ def _layer_major_step(model, inputs, loss_grad, provider, act_device, timer, bat
             if batched_ffn:
                 if recompute_mids:
                     with torch.no_grad():
-                        X = torch.cat([layer.mix(a_dev[m], ids=ids_bwd[m])[mk] for m, mk in enumerate(masks)])
+                        X = torch.cat([_mtake(layer.mix(a_dev[m], ids=ids_bwd[m]), mk) for m, mk in enumerate(masks)])
                 else:
-                    X = torch.cat([m_dev[m][mk] for m, mk in enumerate(masks)])
+                    X = torch.cat([_mtake(m_dev[m], mk) for m, mk in enumerate(masks)])
                 del m_dev
-                G = torch.cat([g[mk] for g, mk in zip(grads, masks)])
+                G = torch.cat([_mtake(g, mk) for g, mk in zip(grads, masks)])
                 if rr_tok < 1.0:
                     keep, wgt = roulette(torch.linalg.vector_norm(G.float(), dim=1), rr_tok)
                     Xs = X[keep].requires_grad_()
@@ -1104,7 +1133,7 @@ def _layer_major_step(model, inputs, loss_grad, provider, act_device, timer, bat
                 for m, mk in enumerate(masks):
                     n = counts[m]
                     gh = grads[m].clone()
-                    gh[mk] = dX[o:o + n]
+                    _mput(gh, mk, dX[o:o + n])
                     o += n
                     ghs.append(gh)
                 del dX
