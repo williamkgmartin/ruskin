@@ -7,6 +7,9 @@ All notable changes to **Ruskin** (`ruskin`) are documented in this file.
 ### Changed
 - `--prefix-cache-layer` is now marked **experimental**: it prints a notice when used and is no longer documented in the README. In fixed-time tests on Qwen4-35B-A3B it reached higher eval loss than full-depth `--preset fast`.
 
+### Fixed
+- Activation offload reuses one CUDA stream per model instead of creating a new `torch.cuda.Stream()` on every training step, and takes the current stream of the model's own device.
+
 ## [0.1.0] - 2026-12-13
 
 ### Added

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+import torch
 
 import ruskin.cli as ruskin_cli
 from ruskin.trainer import (
@@ -157,3 +158,22 @@ def test_extra_step_reserve_scales_with_full_backprop():
     half = _extra_step_reserve_gb(18800, 16384, stream_dim=8192, hidden=2048, vram_total_gb=8.0, sel_bp=0.5)
     full = _extra_step_reserve_gb(18800, 16384, stream_dim=8192, hidden=2048, vram_total_gb=8.0, sel_bp=1.0)
     assert full > half
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_get_act_stream_reuses_persistent_stream():
+    from types import SimpleNamespace
+
+    from ruskin.arch.model import _get_act_stream
+
+    m = SimpleNamespace(_act_stream=None)
+    s1 = _get_act_stream(m, torch.device("cuda"))
+    s2 = _get_act_stream(m, torch.device("cuda"))
+    s3 = _get_act_stream(m, torch.device("cuda", torch.cuda.current_device()))
+    assert s1 is s2 is s3
+    assert s1.cuda_stream == s2.cuda_stream == s3.cuda_stream
+
+    m._act_stream = None
+    s4 = _get_act_stream(m, torch.device("cuda"))
+    assert isinstance(s4, torch.cuda.Stream)
+    assert m._act_stream is s4

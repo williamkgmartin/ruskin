@@ -42,6 +42,7 @@ class Model(nn.Module):
             ruskin_layers.DEQ_CACHE[0] = 0
             ruskin_layers._DEQ.clear()
         self.act_arena = PinnedArena() if torch.cuda.is_available() and self._device.type == "cuda" else None
+        self._act_stream: torch.cuda.Stream | None = None
         self.active_history: dict[int, deque] = {}
         self.allowed_experts: dict[int, list[int]] = {}
         self._ple_table = (
@@ -93,6 +94,7 @@ class Model(nn.Module):
         self.head = QWeight.load(g, "output", device=device) if head else None
 
     def close(self) -> None:
+        self._act_stream = None
         if self._ple_table is not None:
             self._ple_table.close()
 
@@ -933,6 +935,15 @@ def layer_major_step(model: Model, inputs: list, loss_grad, provider=None, act_d
         ruskin_layers.GRAD_ROW_MASK[0] = None
 
 
+def _get_act_stream(model: Model, dev: torch.device) -> torch.cuda.Stream:
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    s = getattr(model, "_act_stream", None)
+    if s is None or s.device_index != dev_idx:
+        s = torch.cuda.Stream(device=dev_idx)
+        model._act_stream = s
+    return s
+
+
 def _layer_major_step(model, inputs, loss_grad, provider, act_device, timer, batched_ffn, masks, counts, recompute_mids,
                       stop_layer, select, rr_tok, rr_seq, rr_stats, suffix, act_quant):
     L = model.layers
@@ -1012,8 +1023,8 @@ def _layer_major_step(model, inputs, loss_grad, provider, act_device, timer, bat
             return (t[0][rsel[m]], t[1][rsel[m]])
         return t[rsel[m]]
 
-    act_stream = torch.cuda.Stream() if (act_device != "cuda" and dev.type == "cuda") else None
-    comp = torch.cuda.current_stream() if dev.type == "cuda" else None
+    act_stream = _get_act_stream(model, dev) if (act_device != "cuda" and dev.type == "cuda") else None
+    comp = torch.cuda.current_stream(dev) if dev.type == "cuda" else None
     if act_stream is not None:
         act_stream.wait_stream(comp)
 
