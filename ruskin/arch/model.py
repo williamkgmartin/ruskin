@@ -893,6 +893,9 @@ def _forward_layers(model, L, M, cur, acts, mids, used, bwd_raw, provider, act_d
 def layer_major_eval(model: Model, inputs: list, loss_fn, provider=None, act_device="cuda", timer: Timer | None = None,
                      batched_ffn: bool = True, pad_id: int | None = None, lengths: list | None = None):
     guards.reset()
+    if model._device.type == "cuda":
+        torch.cuda.synchronize()
+    ruskin_layers.small_pin_reset()
     prev_exact = [layer.mlp.eval_exact for layer in model.layers]
     for layer in model.layers:
         layer.mlp.eval_exact = True
@@ -942,6 +945,7 @@ def layer_major_step(model: Model, inputs: list, loss_grad, provider=None, act_d
         torch.cuda.synchronize()
     if model.act_arena is not None:
         model.act_arena.reset()
+    ruskin_layers.small_pin_reset()  # device is synchronized above: the staging buffer is free again
     guards.reset()
     try:
         if model.c.arch == "inkling2_loop":

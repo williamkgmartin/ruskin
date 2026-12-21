@@ -601,12 +601,32 @@ def _chunks(segs, c: Config, device: torch.device | str = "cuda"):
     return [(g, g[0][1], g[-1][1] + g[-1][2], allo[a:b]) for g, (a, b) in zip(groups, spans)]
 
 
+_SMALL_PIN = {"buf": None, "pos": 0}
+_SMALL_PIN_BYTES = 8 << 20
+
+
+def small_pin_reset() -> None:
+    """Rewind the small-transfer staging buffer. Call only after the device is synchronized (start of a step)."""
+    _SMALL_PIN["pos"] = 0
+
+
 def _h2d_i32(vals, dev, dtype=torch.int32):
-    """Small host int list -> device tensor without a host sync (pinned staging via the caching host allocator)."""
+    """Small host int list -> device tensor without a host sync. Staged through ONE pinned buffer allocated once and
+    bump-allocated per step (per-call pin_memory() hits cudaHostAlloc for every new size, which syncs the device)."""
     t = torch.tensor(vals, dtype=dtype)
     if dev.type != "cuda":
         return t
-    return t.pin_memory().to(dev, non_blocking=True)
+    nb = t.numel() * t.element_size()
+    st = _SMALL_PIN
+    if st["buf"] is None:
+        st["buf"] = torch.empty(_SMALL_PIN_BYTES, dtype=torch.uint8, pin_memory=True)
+    a = -(-st["pos"] // 16) * 16
+    if a + nb > _SMALL_PIN_BYTES:  # overflow (not expected within a step): fall back to one blocking copy
+        return t.to(dev)
+    st["pos"] = a + nb
+    h = st["buf"][a:a + nb].view(dtype)
+    h.copy_(t)
+    return h.to(dev, non_blocking=True)
 
 
 _F16_CHECKED: set = set()
