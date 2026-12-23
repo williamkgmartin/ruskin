@@ -44,24 +44,29 @@ Mean of three seeds, with the lowest and highest seed in brackets. Speed is toke
 | | Unsloth | 24.1 (23.9–24.3) | 609 (604–613) | 0.0848 (0.0819–0.0901) | 84.2 (83.5–85.4) |
 
 `standard` and Unsloth reach the same quality within the spread between seeds; `standard` gets there 1.7× (4-bit) and 1.8× (8-bit) sooner.
-Unsloth's 8-bit speed rose from 521 tok/s over steps 11–20 to 700 over steps 71–80.
+Unsloth tends to speed up during the run: from about 757 tok/s over steps 11–20 to 834 over steps 71–80 in 4-bit, and from 521 to 700 in 8-bit.
 
 ## Unsloth's settings
 
-We tuned Unsloth with its own options and kept the fastest: its padding-free packing, layer-major training with
-one batch of 8 rows per step, `adamw_8bit`, its compiled Mamba/attention kernels, and `UNSLOTH_FROZEN_TABLE_READER=pread`. For 4-bit,
+We tuned Unsloth with its own options and kept the fastest: its padding-free packing, 8-row batches,
+`adamw_8bit`, its compiled Mamba/attention kernels, and `UNSLOTH_FROZEN_TABLE_READER=pread`. For 4-bit,
 `offload_layers=6` beat its automatic choice; for 8-bit, the automatic choice was best. No Unsloth code is patched (`--stock`).
 
 Two things to know:
 
 - Qwen4's linear-attention input is one matrix in the GGUF and two in Unsloth. We tie the two LoRA A matrices so both engines train
   the same adapter and one evaluator can score it.
-- Unsloth's 8-bit speed rises during a run, so a longer run would narrow the gap: at its final speed Ruskin is 1.6× faster per step. `log.jsonl` has every step.
+- Unsloth reads part of a large lookup table from disk at each step, and every run here starts with an empty page cache. It tends to
+  speed up as the table gets cached, so a longer run would narrow the gap: at its final speed Ruskin is about 1.5× (4-bit) and 1.6×
+  (8-bit) faster per step. `log.jsonl` has every step. In a 24-step 4-bit test with the table already in memory, Unsloth reached
+  about 915 tok/s over steps 11–24. `UNSLOTH_FROZEN_TABLE=ram` loads the table before the weights; in a full 4-bit run (seed 0)
+  it gave 738 tok/s and 18.3 minutes, against 812 tok/s and 16.2 minutes without it.
 
 ## Ruskin's settings
 
-Only the preset is chosen. `standard` runs every routed expert at the GGUF's own precision. To fit, it may store the activations
-kept for the backward pass in 8 or 4 bits, which makes gradients slightly approximate. `fast` also skips some experts.
+Only the preset is chosen. `standard` runs every routed expert at the GGUF's own precision. On this GPU it stored the
+activations kept for the backward pass uncompressed (BF16); on smaller GPUs it may round them to 8 or 4 bits, which makes gradients
+slightly approximate. `fast` stored them in 4 bits and also skips some experts.
 
 ## Files
 

@@ -202,11 +202,13 @@ Qwen4-35B-A3B on ChemProt relation classification: 80 steps of about 7,400 token
 Ruskin `standard` finishes the same training **1.7× sooner in 4-bit and 1.8× sooner in 8-bit**. The loss and accuracy differences between it and Unsloth are within the spread between seeds, so read quality as a tie.
 
 ¹ *Mean over seeds, from process start: model load, compilation, every step and saving adapters.*
-² *Tokens divided by step time over steps 11–80. Unsloth's 8-bit speed rises during the run (521 tok/s over steps 11–20, 700 over steps 71–80), so a longer run narrows the gap.*
+² *Tokens divided by step time over steps 11–80.*
 
-**Unsloth's settings.** We used GitHub main of Dec 22, 2026 (`a0175ec`) and tuned it with its own options: padding-free packing, `adamw_8bit`, layer-major training with one 8-row batch per step, its compiled kernels, `UNSLOTH_FROZEN_TABLE_READER=pread`, and the best `offload_layers` for each GGUF. Its code is not patched. We tie two of its LoRA matrices, because Qwen4's GGUF stores as one matrix what Unsloth splits in two.
+**Longer runs narrow the gap.** Both engines start with the model files on disk, not in memory. Unsloth reads part of a large lookup table from disk at each step, so it tends to speed up as the table gets cached: from about 757 to 834 tok/s in 4-bit and from 521 to 700 in 8-bit (steps 11–20 vs. 71–80). At those final speeds Ruskin's lead per step is about 1.5× in 4-bit and 1.6× in 8-bit. In a short 4-bit test with the table already in memory, Unsloth reached about 915 tok/s (a lead of about 1.4×). Its own setting for loading the table into RAM (`UNSLOTH_FROZEN_TABLE=ram`) did not speed up a full 4-bit run.
 
-**Ruskin's settings.** Only the preset is chosen. `standard` runs every routed expert, but on this GPU it may store activations for the backward pass in 8 or 4 bits, which makes gradients slightly approximate.
+**Unsloth's settings.** We used GitHub main of Dec 22, 2026 (`a0175ec`) and tuned it with its own options: padding-free packing, `adamw_8bit`, 8-row batches, its compiled kernels, `UNSLOTH_FROZEN_TABLE_READER=pread`, and the best `offload_layers` for each GGUF. Its code is not patched. We tie two of its LoRA matrices, because Qwen4's GGUF stores as one matrix what Unsloth splits in two.
+
+**Ruskin's settings.** Only the preset is chosen. `standard` runs every routed expert, and on this GPU it stored the activations for the backward pass uncompressed (BF16). `fast` stored them in 4 bits.
 
 The scripts, data preparation, per-step logs and remaining charts are in [`benchmarks/head_to_head`](benchmarks/head_to_head).
 
@@ -220,7 +222,7 @@ The scripts, data preparation, per-step logs and remaining charts are in [`bench
 | Unsloth (`a0175ec`), fastest of its own settings | 715 tok/s |
 | Unsloth with a one-line patch that lets it pin all its offloaded layers | 869 tok/s |
 
-This compares speed only. It leaves out model load and the first three steps. Ruskin used about 5.5 GB more RAM, and stored activations in 8 or 4 bits to fit 8 GB of VRAM. Unsloth's automatic offload did not fit this GPU, so we set the layer count by hand (35 and 36 tried); `pread` table reads gave no gain here. By default Unsloth pins only part of the offloaded layers when the system has swap, which is what the patch changes.
+This compares speed only. It leaves out model load and the first three steps. Ruskin used about 5.5 GB more RAM, and stored activations in 4 bits, which makes gradients slightly approximate. We have not yet compared held-out accuracy with Unsloth at that setting. Unsloth's automatic offload did not fit this GPU, so we set the layer count by hand (35 and 36 tried); `pread` table reads gave no gain here. By default Unsloth pins only part of the offloaded layers when the system has swap, which is what the patch changes.
 
 **Qwen3.5-397B-A17B (`UD-IQ3_S`, 146 GiB on disk):** trains at **121 tok/s**, streaming about 235 GiB from the SSD per 30k-token step. One pass over ChemProt (60 steps, 1.8M tokens) took 4 h 08 min of training and raised held-out accuracy from 72.7% to 90.2% (256 examples, one seed; the share of examples whose every scored token is the model's top choice). `standard` stores activations in 4 bits here.
 
