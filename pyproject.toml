@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ruskin"
-version = "0.1.0"
+version = "0.2.0"
 description = "MoE QLoRA fine-tuning straight from GGUF on 6-8 GB VRAM with GPU/RAM/NVMe expert streaming"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -40,7 +40,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "peft>=0.14", "ruff>=0.8"]
 datasets = ["datasets>=3.0"]
-serve = ["ruskinfer>=0.1.0"]
+serve = ["ruskinfer>=0.2.0"]
 wandb = ["wandb>=0.18"]
 
 [project.scripts]

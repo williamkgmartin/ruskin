@@ -4,9 +4,12 @@ All notable changes to **Ruskin** (`ruskin`) are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
 ### Added
 - "Fine-Tune on Colab" notebooks for the free T4 (`notebooks/colab_t4_train.ipynb`) and L4 (`notebooks/colab_l4_train.ipynb`): set up, pick or upload a dataset, train, compare before vs. after in RuskInfer, and export the adapter. The README Colab badges now open these; the benchmark notebooks stay linked from their sections.
-- `ruskin[serve]` extra that installs the companion **RuskInfer** (`ruskinfer`) package.
+- `ruskin[serve]` extra that installs the companion **RuskInfer** (`ruskinfer>=0.2.0`) package.
+- `benchmarks/head_to_head`: scripts, settings, per-step logs and scores of the Colab L4 comparison with Unsloth.
 
 ### Changed
 - **`--preset exact` is now `--preset standard`.** The preset trains every layer and every routed expert, but it may store activations rounded (`fp8`/`int4`) when memory is short, so the old name promised too much. `exact` still works as an alias, including for saved runs and `--resume`. `ruskin plan` now says when stored activations are lossy.
