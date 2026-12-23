@@ -43,7 +43,7 @@ Mean of three seeds, with the lowest and highest seed in brackets. Speed is toke
 | | Ruskin `fast` | 12.1 (11.9–12.6) | 1,373 (1,332–1,398) | 0.0877 (0.0845–0.0928) | 83.6 (81.8–85.3) |
 | | Unsloth | 24.1 (23.9–24.3) | 609 (604–613) | 0.0848 (0.0819–0.0901) | 84.2 (83.5–85.4) |
 
-`standard` and Unsloth reach the same quality within the spread between seeds; `standard` gets there 1.7× (4-bit) and 1.8× (8-bit) sooner.
+`standard` and Unsloth reach the same quality within the spread between seeds; `standard` gets there 1.7× (4-bit) and 1.8× (8-bit) faster.
 Unsloth tends to speed up during the run: from about 757 tok/s over steps 11–20 to 834 over steps 71–80 in 4-bit, and from 521 to 700 in 8-bit.
 
 ## Unsloth's settings

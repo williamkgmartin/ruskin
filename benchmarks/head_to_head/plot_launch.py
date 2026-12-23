@@ -18,16 +18,13 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
-from matplotlib.patches import FancyBboxPatch  # noqa: E402
 
-BG, PANEL, BORDER, INK, INK2, BASE = "#F8FAFC", "#FFFFFF", "#E2E8F0", "#0F172A", "#475569", "#94A3B8"
+PANEL, BORDER, INK, INK2, BASE = "#FFFFFF", "#E2E8F0", "#0F172A", "#475569", "#94A3B8"
 ENG = {  # label, line and text color, marker, dash, width
-    "standard": ("Ruskin standard", "#D9481E", "o", "-", 3.2),
-    "fast": ("Ruskin fast", "#0D9488", "^", (0, (5, 2)), 2.4),
-    "unsloth": ("Unsloth", "#475569", "s", "-", 2.4),
+    "standard": ("Ruskin standard", "#2E7D4F", "o", "-", 3.2),
+    "fast": ("Ruskin fast", "#C98A1B", "^", (0, (5, 2)), 2.4),
+    "unsloth": ("Unsloth", "#64748B", "s", "-", 2.4),
 }
-BITS = {"q4": ("4-bit", "IQ4_XS"), "q8": ("8-bit", "Q8_0")}
-UNSLOTH = "Unsloth: GitHub main, Dec 22 2026 (a0175ec), tuned with its own settings"
 SETS = {"with_fast": ("standard", "fast", "unsloth"), "standard_only": ("standard", "unsloth")}
 plt.rcParams.update({"font.family": ["Inter", "DejaVu Sans"], "svg.fonttype": "path", "font.size": 15})
 
@@ -72,77 +69,58 @@ def curve(runs, y, x):
     return xs, [mean(v) for v in ys], [min(v) for v in ys], [max(v) for v in ys]
 
 
-def plot(runs, base, n_rows, engines, y, x, out, q):
-    n_seed = len(next(iter(runs.values())))
-    fig = plt.figure(figsize=(16, 9), facecolor=BG)
-    fig.patches.append(FancyBboxPatch((0.022, 0.075), 0.956, 0.735, boxstyle="round,pad=0,rounding_size=0.012",
-                                      transform=fig.transFigure, fc=PANEL, ec=BORDER, lw=1.2, mutation_aspect=16 / 9, zorder=-1))
-    ax = fig.add_axes((0.082, 0.185, 0.745, 0.585), facecolor="none")
-    ends, last_step = [], 0
-    for e in sorted(engines, key=lambda e: e == "standard"):  # standard is drawn on top
+def draw(ax, runs, base, engines, y, x, scale=1.0, legend=True):
+    """One chart on ``ax``: mean line, band from lowest to highest seed, base model as a dotted line, final values."""
+    ends = []
+    for e in sorted(engines, key=lambda e: e == "standard"):  # Ruskin is drawn on top
         label, c, mk, ls, lw = ENG[e]
+        label = "Ruskin" if e == "standard" and "fast" not in engines else label
         xs, m, lo, hi = curve(runs[e], y, x)
         x0 = [0, mean(r["start"] for r in runs[e].values())] if x == "min" else [0]
         X, pad = x0 + xs, [base[y]] * len(x0)
         ax.fill_between(X, pad + lo, pad + hi, color=c, alpha=0.13, lw=0, zorder=2)
-        ax.plot(X, pad + m, color=c, lw=lw, ls=ls, zorder=4 if e == "standard" else 3, solid_capstyle="round")
-        ax.plot(xs, m, mk, color=c, ms=10, mec=PANEL, mew=1.8, zorder=5, ls="none")
-        ax.plot([], [], color=c, lw=lw, ls=ls, marker=mk, ms=9, mec=PANEL, mew=1.4, label=label)
-        ends.append([xs[-1], m[-1], label, c, mk])
-        last_step = max(runs[e][next(iter(runs[e]))][y])
-    ax.axhline(base[y], color=BASE, lw=1.6, ls=(0, (1.5, 2.5)), zorder=1)
-    unit = (lambda v: f"{v:.1f}%") if y == "acc" else (lambda v: f"{v:.3f}")
-    xmax = max(p[0] for p in ends)
-    ax.set_xlim(0, xmax * 1.012)
-    ax.annotate(f"Base model {unit(base[y])}", (xmax, base[y]), xytext=(0, -9 if y == "loss" else 9),
-                textcoords="offset points", ha="right", va="top" if y == "loss" else "bottom", color=INK2, fontsize=14)
-    ylo, yhi = ax.get_ylim()
-    if y == "loss":
-        ax.set_ylim(max(0, ylo - 0.02 * (yhi - ylo)), yhi)
-    # end labels sit in the right margin, spread so they never overlap
-    ylo, yhi = ax.get_ylim()
-    gap, ends = 0.105 * (yhi - ylo), sorted(ends, key=lambda p: p[1])
-    ty = [p[1] for p in ends]
-    for i in range(1, len(ty)):
-        ty[i] = max(ty[i], ty[i - 1] + gap)
-    shift = max(0, ty[-1] - (yhi - gap / 2))
-    shift = shift if shift else min(0, ty[0] - (ylo + gap / 2))
-    for (ex, ey, label, c, mk), t in zip(ends, [v - shift for v in ty]):
-        if ex > 0.97 * xmax:  # curves that stop earlier are matched by the color and marker of the swatch
-            ax.annotate("", (ex, ey), xytext=(xmax * 1.026, t), arrowprops=dict(arrowstyle="-", color=c, lw=1.1, alpha=0.6,
-                        shrinkA=0, shrinkB=7), annotation_clip=False)
-        ax.plot([xmax * 1.036], [t + 0.021 * (yhi - ylo)], mk, color=c, ms=9, clip_on=False)
-        ax.text(xmax * 1.052, t, label, color=INK, fontsize=15.5, weight="semibold", va="bottom", clip_on=False)
-        ax.text(xmax * 1.052, t, unit(ey) + (f" at {ex:.0f} min" if x == "min" else ""), color=INK2, fontsize=13.5,
-                va="top", clip_on=False)
+        ax.plot(X, pad + m, color=c, lw=lw * scale, ls=ls, zorder=4 if e == "standard" else 3, solid_capstyle="round")
+        ax.plot(xs, m, mk, color=c, ms=9 * scale, mec=PANEL, mew=1.6 * scale, zorder=5, ls="none")
+        ax.plot([], [], color=c, lw=lw * scale, ls=ls, marker=mk, ms=9 * scale, mec=PANEL, mew=1.4 * scale, label=label)
+        ends.append((xs[-1], m[-1], hi[-1], lo[-1]))
+    ax.axhline(base[y], color=BASE, lw=1.6 * scale, ls=(0, (1.5, 2.5)), zorder=1, label="Base model")
+    ax.set_xlim(0, max(p[0] for p in ends) * 1.03)
+    if x == "min":  # the curves end at different times, so each final value fits at its own last point
+        for ex, ey, hi, lo in ends:
+            up = y == "acc"
+            ax.annotate(f"{ey:.1f}%" if up else f"{ey:.3f}", (ex, hi if up else lo), xytext=(0, (9 if up else -9) * scale),
+                        textcoords="offset points", ha="center", va="bottom" if up else "top", color=INK, fontsize=15 * scale, weight="semibold", annotation_clip=False)
     ax.grid(axis="y", color=BORDER, lw=1)
     ax.set_axisbelow(True)
     for s in ("top", "right", "left"):
         ax.spines[s].set_visible(False)
     ax.spines["bottom"].set_color("#CBD5E1")
-    ax.tick_params(colors=INK2, length=0, pad=9, labelsize=14.5)
+    ax.tick_params(colors=INK2, length=0, pad=8 * scale, labelsize=15 * scale)
     if y == "acc":
         ax.yaxis.set_major_formatter(lambda v, _: f"{v:g}%")
-    ax.set_xlabel("Wall-clock time in minutes, including model load and warm-up" if x == "min" else
-                  "Training step (every engine sees the same examples at each step)", color=INK2, fontsize=15, labelpad=11)
-    h = dict(zip(*reversed(ax.get_legend_handles_labels())))
-    names = [ENG[e][0] for e in engines]
-    ax.legend([h[n] for n in names], names, loc="lower right" if y == "acc" else "upper right", frameon=False, fontsize=14.5, labelcolor=INK,
-              handlelength=2.6, borderaxespad=0.4, bbox_to_anchor=(1, 0.15) if y == "acc" else (1, 0.86))
-    title = {("acc", "min"): "Held-out accuracy vs. wall-clock time", ("loss", "min"): "Held-out loss vs. wall-clock time",
-             ("loss", "step"): "Held-out loss per training step"}[y, x]
-    fig.text(0.026, 0.927, title, color=INK, fontsize=30, weight="bold", va="center")
-    sub = f"Fine-tuning Qwen4-35B-A3B in {BITS[q][0]} on a Colab L4 (22 GB)"
-    if x == "min" and "unsloth" in runs:
-        f = lambda e: mean(max(r["min"].values()) for r in runs[e].values())  # noqa: E731
-        tr, tu = f("standard"), f("unsloth")
-        sub += f"  ·  the same {last_step} steps take {tr:.0f} min with Ruskin standard, {tu:.0f} min with Unsloth"
-    fig.text(0.026, 0.858, sub, color=INK2, fontsize=17, va="center")
-    fig.text(0.026, 0.038, f"ChemProt relation classification, {n_rows:,} held-out examples. Line: mean of {n_seed} seed{'s' * (n_seed > 1)}, band: "
-             "lowest to highest.\nLoRA rank 16. All engines train on the same "
-             f"{BITS[q][1]} GGUF. {UNSLOTH}.", color=INK2, fontsize=12.5, va="center", linespacing=1.45)
+        ax.set_ylim(48, 90)
+    else:
+        ax.set_ylim(0, base[y] * 1.08)
+    ax.set_xlabel("Wall-clock time (min)" if x == "min" else "Step", color=INK2, fontsize=15 * scale, labelpad=8 * scale)
+    if legend:
+        h = dict(zip(*reversed(ax.get_legend_handles_labels())))
+        names = [("Ruskin" if e == "standard" and "fast" not in engines else ENG[e][0]) for e in engines] + ["Base model"]
+        ax.legend([h[n] for n in names], names, loc="lower right" if y == "acc" else "upper right", frameon=False,
+                  fontsize=15 * scale, labelcolor=INK, handlelength=2.4, borderaxespad=0.2,
+                  bbox_to_anchor=(1, 0.12) if y == "acc" else (1, 0.9))
+
+
+TITLES = {("acc", "min"): "Held-out accuracy vs. wall-clock time", ("loss", "min"): "Held-out loss vs. wall-clock time",
+          ("loss", "step"): "Held-out loss vs. step"}
+
+
+def plot(runs, base, engines, y, x, out):
+    fig = plt.figure(figsize=(16, 9), facecolor=PANEL)
+    ax = fig.add_axes((0.07, 0.12, 0.9, 0.75), facecolor="none")
+    draw(ax, runs, base, engines, y, x, scale=1.25)
+    fig.text(0.07, 0.935, TITLES[y, x], color=INK, fontsize=27, weight="bold", va="center")
     for ext in ("png", "svg"):
-        fig.savefig(out.with_suffix("." + ext), dpi=200, facecolor=BG)
+        fig.savefig(out.with_suffix("." + ext), dpi=200, facecolor=PANEL)
     plt.close(fig)
 
 
@@ -155,7 +133,7 @@ def main():
             continue
         (out / s).mkdir(parents=True, exist_ok=True)
         for y, x, name in (("acc", "min", "accuracy_vs_time"), ("loss", "min", "loss_vs_time"), ("loss", "step", "loss_vs_step")):
-            plot({e: runs[e] for e in eng}, base, n, eng, y, x, out / s / name, q)
+            plot({e: runs[e] for e in eng}, base, eng, y, x, out / s / name)
     print(f"base: loss {base['loss']:.4f}, accuracy {base['acc']:.2f}%, n={n}")
     for e, r in runs.items():
         k = max(next(iter(r.values()))["loss"])
