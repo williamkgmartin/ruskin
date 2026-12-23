@@ -6,6 +6,8 @@ import os
 import re
 from pathlib import Path
 
+from ._env import resolve_preset
+
 
 def _strip_hf_prefix(spec: str) -> str:
     if spec.startswith("hf://"):
@@ -132,7 +134,7 @@ def push_adapter(
     base_model = args.get("model", "")
     gpu_name = args.get("gpu_name", "NVIDIA GPU")
     elapsed_str = args.get("elapsed_str", "")
-    preset = args.get("preset", "exact")
+    preset = resolve_preset(args.get("preset", "standard"))
     rank = args.get("rank", 16)
     alpha = args.get("alpha", 32.0)
 

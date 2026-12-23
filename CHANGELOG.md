@@ -4,8 +4,26 @@ All notable changes to **Ruskin** (`ruskin`) are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
+### Added
+- "Fine-Tune on Colab" notebooks for the free T4 (`notebooks/colab_t4_train.ipynb`) and L4 (`notebooks/colab_l4_train.ipynb`): set up, pick or upload a dataset, train, compare before vs. after in RuskInfer, and export the adapter. The README Colab badges now open these; the benchmark notebooks stay linked from their sections.
+- `ruskin[serve]` extra that installs the companion **RuskInfer** (`ruskinfer>=0.2.0`) package.
+- `benchmarks/head_to_head`: scripts, settings, per-step logs and scores of the Colab L4 comparison with Unsloth.
+
 ### Changed
+- **`--preset exact` is now `--preset standard`.** The preset trains every layer and every routed expert, but it may store activations rounded (`fp8`/`int4`) when memory is short, so the old name promised too much. `exact` still works as an alias, including for saved runs and `--resume`. `ruskin plan` now says when stored activations are lossy.
+- Faster Qwen4-35B-A3B training on both the GPU-resident and streamed tiers: no hidden host syncs in the forward pass, packed micro-batches, saved gate/up products where memory allows, and an expert kernel that decodes blocks on demand.
+- The first `plan`, `train` or `sample` of an MoE model times about 2 s of reads on its own file, so NVMe plans use the drive's real speed. `ruskin bench --disk-file` repeats the measurement.
+- Pinned host buffers no longer request transparent huge pages by default, which stalled start-up when free RAM was fragmented. `RUSKIN_HUGE_PAGES=1` turns them back on.
+- `torch` is pinned to `>=2.14,<2.15`, the tested range.
+- `ruskin serve` install hints point to `pip install ruskinfer` / `ruskinfer[accel]` from PyPI instead of a source build from git.
 - `--prefix-cache-layer` is now marked **experimental**: it prints a notice when used and is no longer documented in the README. In fixed-time tests on Qwen4-35B-A3B it reached higher eval loss than full-depth `--preset fast`.
+
+### Fixed
+- Pinned expert buffers under 2 MiB are page-aligned. Before, `O_DIRECT` reads into them could fail with `Invalid argument` on some disks, such as Colab's. Only very small models have buffers of that size.
+- Activation offload reuses one CUDA stream per model instead of creating a new `torch.cuda.Stream()` on every training step, and takes the current stream of the model's own device.
+- A step that ran out of VRAM and was retried now reports its full time, failed attempts included. The log adds `oom_retry_s` and `tokens_per_micro`.
 
 ## [0.1.0] - 2026-12-13
 

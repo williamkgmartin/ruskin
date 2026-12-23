@@ -1,17 +1,22 @@
-"""Exact-size pinned host memory with 2 MiB hugepage hints.
+"""Exact-size pinned host memory.
 
 ``torch.empty(..., pin_memory=True)`` goes through PyTorch's caching host allocator, which rounds every allocation up
 to a power of two. Here a plain tensor is page-locked in place with ``cudaHostRegister`` so it costs exactly its size.
-Large allocations (>= 2 MiB) are 2 MiB-aligned and hinted with ``MADV_HUGEPAGE`` to reduce TLB and O_DIRECT overhead.
+Buffers are page-aligned, large ones (>= 2 MiB) 2 MiB-aligned. ``RUSKIN_HUGE_PAGES=1`` also hints them with ``MADV_HUGEPAGE``. That is off
+by default: with little free RAM each fault can stall on memory compaction, and systemd-oomd kills apps on that pressure.
 """
 from __future__ import annotations
 
 import ctypes
 import torch
 
+from .._env import env_bool
+
 _PORTABLE = 1  # cudaHostRegisterPortable
 _HUGE = 2 * 1024 * 1024
+_PAGE = 4096
 _MADV_HUGEPAGE = 14
+HUGE_PAGES = env_bool("HUGE_PAGES", False)
 
 try:
     _libc = ctypes.CDLL("libc.so.6")
@@ -24,20 +29,16 @@ except OSError:
 class _Registered:
     def __init__(self, nbytes: int):
         n = max(nbytes, 1)
-        if n >= _HUGE:
-            self.buf = torch.empty(n + _HUGE, dtype=torch.uint8)
-            base = self.buf.data_ptr()
-            skip = (_HUGE - (base % _HUGE)) % _HUGE
-            self.view = self.buf[skip:skip + n]
-            if _libc is not None:
-                _libc.madvise(ctypes.c_void_p(self.view.data_ptr()), n, _MADV_HUGEPAGE)
-            self.ptr = base  # register from storage base so torch Tensor.is_pinned() is True for views
-            reg_len = skip + n
-        else:
-            self.buf = torch.empty(n, dtype=torch.uint8)
-            self.view = self.buf
-            self.ptr = self.buf.data_ptr()
-            reg_len = n
+        # O_DIRECT reads land in these buffers and some disks reject a target that is not page-aligned (EINVAL)
+        align = _HUGE if n >= _HUGE else _PAGE
+        self.buf = torch.empty(n + align, dtype=torch.uint8)
+        base = self.buf.data_ptr()
+        skip = -base % align
+        self.view = self.buf[skip:skip + n]
+        if n >= _HUGE and _libc is not None and HUGE_PAGES:
+            _libc.madvise(ctypes.c_void_p(self.view.data_ptr()), n, _MADV_HUGEPAGE)
+        self.ptr = base  # register from storage base so torch Tensor.is_pinned() is True for views
+        reg_len = skip + n
         err = torch.cuda.cudart().cudaHostRegister(self.ptr, reg_len, _PORTABLE)
         if int(err) != 0:
             raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
@@ -67,8 +68,21 @@ def copy_to_pinned(t: torch.Tensor, arena: "PinnedArena | None") -> torch.Tensor
     """Asynchronous copy of ``t`` into pinned host memory: the step's arena when given, else PyTorch's pinned
     allocator (which keeps the block, rounded up to a power of two, for the life of the process)."""
     out = arena.empty(t.shape, t.dtype) if arena is not None else torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
-    out.copy_(t, non_blocking=True)
+    s = D2H_STREAM[0]
+    if s is None or not t.is_cuda:
+        out.copy_(t, non_blocking=True)
+        return out
+    # Off the compute stream: a D2H on the compute stream makes every later kernel wait for the copy engine.
+    s.wait_stream(torch.cuda.current_stream(t.device))
+    with torch.cuda.stream(s):
+        out.copy_(t, non_blocking=True)
+    t.record_stream(s)  # keep the source alive until the copy has run
     return out
+
+
+# Side stream for activation offload during a training step (set/cleared by model._layer_major_step). Readers of the
+# host copies must be ordered after it: the backward fetches run on this same stream, others wait on it explicitly.
+D2H_STREAM: list = [None]
 
 
 class PinnedArena:

@@ -18,9 +18,10 @@ from dataclasses import asdict, dataclass
 import psutil
 import torch
 
-from ._env import cache_dir, env_float, read_cgroup_memory_bytes
+from ._env import cache_dir, env_float, read_cgroup_memory_bytes, resolve_preset
 from .gguf_file import GGUFModel
 from .precision import choose_f16
+from .runtime.streaming import split_host_slots
 
 GiB = 1 << 30
 # Every byte quantity here is GiB and every rate GiB/s, including the bench.json rates (bench_version >= 4).
@@ -143,6 +144,8 @@ class HardwareProfile:
     disk_odirect_ok: bool = True
     cpu_count: int = 8             # Logical CPU cores (low <=4 vCPU cloud VMs contend on HostTier + dispatch)
     bench_measured: bool = False   # True when primitives came from cached `ruskin bench` measurements
+    disk_iops: float = 0.0         # Scattered 4 KiB reads/s (0.0 -> derived from disk_gbs)
+    disk_measured: bool = False    # True when the disk rates were read off the model's own files (disk_probe)
 
     @property
     def effective_tflops_f16(self) -> float:
@@ -384,7 +387,7 @@ class StepEstimate:
 @dataclass
 class TrainingPlan:
     preset: str
-    expert_tier: str  # "gpu" | "pinned_ram" | "page_cache" | "nvme"
+    expert_tier: str  # "gpu" | "pinned_ram" | "split" | "page_cache" | "nvme"
     use_f16: bool
     dense_offload: bool
     opt_cpu: bool
@@ -400,7 +403,7 @@ class TrainingPlan:
     moe_chunk: int
     ple_ram_resident: bool
     ple_cache_mb: int
-    # Preset approximation knobs (all 0 / 1.0 in "exact" preset)
+    # Preset approximation knobs (all 0 / 1.0 in "standard" preset)
     bwd_topk_mass: int = 0
     fwd_topm: int = 0
     train_topk: int = 0
@@ -665,8 +668,8 @@ def _layer_gpu_times(
         cache_frac = min(0.95, (max(16, ple_cache_mb) * (1 << 20)) / max(1.0, float(fp.ple_bytes)))
         n_unique = T * 16.0 * 0.55
         miss_rate = (0.15 if is_bwd else 0.70) * (1.0 - cache_frac)
-        # 4-thread random 4KB os.pread IOPS scales with drive speed
-        iops = max(2000.0, 25000.0 * hw.disk_gbs)
+        # Unmeasured, assume scattered 4 KiB reads scale with drive speed
+        iops = hw.disk_iops if hw.disk_iops > 0 else max(2000.0, 25000.0 * hw.disk_gbs)
         t_ple = (n_unique * miss_rate) / iops
 
     return t_dense, t_moe, t_ple
@@ -741,7 +744,7 @@ def simulate_step(
     pcie_bw = max(1e9, hw.pcie_gbs * GiB)
     page_bw = max(1e9, hw.effective_page_copy_gbs * GiB)
     disk_bw = max(1e8, hw.disk_gbs * GiB)
-    h2d_exp_bw = pcie_bw if expert_tier in ("pinned_ram", "nvme") else page_bw
+    h2d_exp_bw = pcie_bw if expert_tier in ("pinned_ram", "split", "nvme") else page_bw
 
     # Two-level LRU cache state: physical layer -> cached expert count
     # HostTier 4K-aligns each of the 3 projections (gate/up/down), adding up to ~12 KiB/slot vs GPU slot_bytes.
@@ -787,6 +790,7 @@ def simulate_step(
         t_gpu = 0.0
         t_h2d = 0.0
         t_disk = 0.0
+        starts: list[float] = []  # when each layer of the current pass began on the GPU
         tot_h2d_bytes = 0.0
         tot_disk_bytes = 0.0
         raw_gpu_s = 0.0
@@ -796,6 +800,7 @@ def simulate_step(
         raw_ple_s = 0.0
 
         # --- FORWARD ---
+        t_pass = 0.0
         for l_id, _p in sched:
             has_ple = (fp.ple_bytes > 0 and l_id == 1)
             t_dense, t_moe, t_ple = _layer_gpu_times(
@@ -829,7 +834,10 @@ def simulate_step(
             vcpu_pen = (6.0 / max(1, hw.cpu_count) - 1.0) if (hw.cpu_count < 6 and expert_tier != "gpu") else 0.0
             d_host_vcpu = vcpu_pen * (0.35 * d_h2d_exp + 0.40 * d_disk + e_fwd * 6.5e-5) if vcpu_pen > 0 else 0.0
 
-            t_disk_end = t_disk + d_disk
+            # HostTier.prefetch_host queues a layer's reads two layers ahead, no earlier: a layer that misses more than
+            # the drive reads in that window stalls, however idle the drive was before
+            t_disk_end = max(t_disk, starts[-2] if len(starts) >= 2 else t_pass) + d_disk
+            starts.append(t_gpu)
             t_h2d_dense_end = max(t_h2d, t_gpu - t_moe * 0.5) + d_h2d_dense
             t_h2d_end = max(t_h2d_dense_end + d_h2d_exp, t_disk_end + min(d_h2d_exp, d_h2d_exp * 0.15))
 
@@ -863,7 +871,8 @@ def simulate_step(
         raw_gpu_s += t_head
 
         # --- BACKWARD ---
-        t_bwd_start = t_gpu
+        t_bwd_start = t_pass = t_gpu
+        starts = []
         for l_id, _p in reversed(sched):
             has_ple = (fp.ple_bytes > 0 and l_id == 1)
             t_dense, t_moe, t_ple = _layer_gpu_times(
@@ -891,7 +900,10 @@ def simulate_step(
             vcpu_pen = (6.0 / max(1, hw.cpu_count) - 1.0) if (hw.cpu_count < 6 and expert_tier != "gpu") else 0.0
             d_host_vcpu = vcpu_pen * (0.35 * d_h2d_exp + 0.40 * d_disk + e_bwd * 6.5e-5) if vcpu_pen > 0 else 0.0
 
-            t_disk_end = t_disk + d_disk
+            # HostTier.prefetch_host queues a layer's reads two layers ahead, no earlier: a layer that misses more than
+            # the drive reads in that window stalls, however idle the drive was before
+            t_disk_end = max(t_disk, starts[-2] if len(starts) >= 2 else t_pass) + d_disk
+            starts.append(t_gpu)
             t_h2d_pre_end = t_h2d + d_h2d_pre
             t_h2d_end = max(t_h2d_pre_end + d_h2d_exp, t_disk_end + min(d_h2d_exp, d_h2d_exp * 0.15))
 
@@ -920,7 +932,7 @@ def simulate_step(
             "gpu": raw_gpu_s,
             "nvme": raw_disk_s,
             "page_cache": raw_pgc_cpu_s if raw_pgc_cpu_s > 0.35 * step_s else 0.0,
-            "pcie": raw_h2d_s if expert_tier == "pinned_ram" else 0.0,
+            "pcie": raw_h2d_s if expert_tier in ("pinned_ram", "split") else 0.0,
             "ple_disk": raw_ple_s if raw_ple_s > 0.25 * step_s else 0.0,
         }
         bottleneck = max(b_scores, key=b_scores.get)
@@ -954,7 +966,7 @@ def _estimate_reserve_gb(
 ) -> float:
     """Estimate transient GPU workspace + allocator cushion needed beyond fixed weights, pool, and saved acts.
 
-    ``sel_bp`` is the fraction of tokens that backpropagate: full backprop (exact) keeps more step-wide
+    ``sel_bp`` is the fraction of tokens that backpropagate: full backprop (standard) keeps more step-wide
     gradient tensors live than fast/turbo's sel_bp=0.5."""
     H = fp.hidden
     S_dim = fp.stream_dim
@@ -964,7 +976,7 @@ def _estimate_reserve_gb(
     live_step_b = 5.0 * tokens_per_step * S_dim * 2.0
     # 1b. Full backprop runs the FFN/hyper-connection backward over the whole step (model.py full-G path): more
     #     step-wide [T, stream] grads live at once than under sel_bp=0.5. Calibrated on Qwen4-35B, RTX 4060 Laptop,
-    #     16k tok/step: exact OOMed at 3.20 GiB total reserve on an 18.2k-token step, ran at 3.96 (peak 6.53 GiB)
+    #     16k tok/step: standard OOMed at 3.20 GiB total reserve on an 18.2k-token step, ran at 3.96 (peak 6.53 GiB)
     #     and at 4.54 (peak 5.95 GiB); this term puts it at ~3.9.
     live_step_b += 4.6 * max(0.0, sel_bp - 0.5) * tokens_per_step * S_dim * 2.0
     # 2. Single-microbatch autograd scratch (GDN/Attn q,k,v,z,o + intermediates)
@@ -994,7 +1006,7 @@ def _estimate_reserve_gb(
     min_floor = 1.55 if vram_budget <= 6.5 else 2.0 if vram_budget <= 9.0 else 2.5 if vram_budget <= 17.0 else (3.4 if sel_bp > 0.5 else 3.0)
     if H >= 3072:
         min_floor = max(min_floor, 3.2 if vram_budget > 6.5 else 2.4)
-    # the cap keeps room for the expert pool; at 0.45 it cut exact's full-backprop reserve below what it needs
+    # the cap keeps room for the expert pool; at 0.45 it cut standard's full-backprop reserve below what it needs
     return round(max(min_floor, min(reserve, vram_budget * 0.55)), 2)
 
 
@@ -1002,7 +1014,7 @@ def auto_plan(
     fp: ModelFootprint,
     hw: HardwareProfile,
     *,
-    preset: str = "exact",
+    preset: str = "standard",
     max_ram_gb: float = 0.0,
     max_vram_gb: float = 0.0,
     tokens_per_step: int = 0,
@@ -1016,14 +1028,15 @@ def auto_plan(
     ``f16_probe`` is the cached ``ruskin precision-probe`` result for this model + preset (see ``precision.py``);
     ``horizon_tokens`` is the planned run length in train tokens, used to read the probe's k at the right point.
     """
+    preset = resolve_preset(preset)
     if preset == "turbo":
         raise ValueError(
             "Preset 'turbo' (upper-half suffix-only training) was retired because full-depth '--preset fast' "
             "reaches lower loss faster in wall-clock time. Use '--preset fast' instead "
             "(or pass '--preset fast --prefix-cache-layer <N>' to explicitly freeze lower layers)."
         )
-    if preset not in ("exact", "fast"):
-        raise ValueError(f"Unknown preset {preset!r}; expected 'exact' or 'fast'.")
+    if preset not in ("standard", "fast"):
+        raise ValueError(f"Unknown preset {preset!r}; expected 'standard' or 'fast'.")
     dims = _resolved_arch_dims(fp)
 
     # 1. Preset approximation knobs
@@ -1069,14 +1082,14 @@ def auto_plan(
 
     # Precision policy:
     # - Turing (sm_75, cc < 8.0) lacks native BF16 Tensor Cores: always use rowscale16 + FP16-in/FP32-acc (use_f16=True).
-    # - Ampere+ (cc >= 8.0) in `--preset exact`: always use native BF16 with FP32 accumulation (use_f16=False) for
+    # - Ampere+ (cc >= 8.0) in `--preset standard`: always use native BF16 with FP32 accumulation (use_f16=False) for
     #   lossless numerical stability.
     # - Ampere+ consumer GPUs in `fast` / `turbo`: evaluate both BF16 (False) and FP16-acc (True) in simulate_step()
     #   and only enable FP16-acc when end-to-end throughput improves by >= 20% (avoids precision loss on I/O- or
     #   VRAM-BW-bound setups where FP16-acc yields <10% end-to-end gain).
     if hw.cc_major < 8:
         f16_candidates = (True,)
-    elif preset == "exact" or not hw.is_consumer_geforce:
+    elif preset == "standard" or not hw.is_consumer_geforce:
         f16_candidates = (False,)
     else:
         f16_candidates = (False, True)
@@ -1190,6 +1203,8 @@ def auto_plan(
                 # Pick fastest feasible expert tier for this RAM/VRAM state
                 pin_gguf = False
                 host_cache_gb = 0.0
+                split_gb = (split_host_slots(slots, max(1, total_active_experts // fp.n_experts), fp.n_experts)
+                            * (fp.slot_bytes + 3 * 4096) / GiB)
                 est_page_cache_gb = 0.0
                 if slots >= total_active_experts:
                     expert_tier = "gpu"
@@ -1201,6 +1216,14 @@ def auto_plan(
                 elif (fp.expert_shard_bytes / GiB) <= avail_expert_ram_gb - 2.0 and fp.expert_shard_bytes > 0:
                     expert_tier = "pinned_ram"
                     pin_gguf = True
+                elif fwd_topm == 0 and fp.arch != "inkling2_loop" and split_gb <= avail_expert_ram_gb and not (
+                    # Locked RAM is not reclaimable: where it would take much of a small machine's, a page cache that
+                    # holds the experts is as fast (RTX 4060, 32 GB: 815 vs 825 tok/s)
+                    split_gb > 0.4 * hw.ram_available_gb
+                    and active_expert_bytes / GiB <= ram_budget - 6.0  # beside int4 activations, dense weights, runtime
+                ):
+                    expert_tier = "split"
+                    host_cache_gb = round(split_gb + 0.05, 1)
                 elif (active_expert_bytes / GiB) <= avail_expert_ram_gb + 1.5:
                     expert_tier = "page_cache"
                     est_page_cache_gb = round(active_expert_bytes / GiB, 2)
@@ -1215,7 +1238,7 @@ def auto_plan(
                     expert_ram_used = (
                         fp.expert_shard_bytes / GiB if pin_gguf
                         else est_page_cache_gb if expert_tier == "page_cache"
-                        else host_cache_gb if expert_tier == "nvme"
+                        else host_cache_gb if expert_tier in ("nvme", "split")
                         else 0.0
                     )
                     ram_after_experts = avail_expert_ram_gb - expert_ram_used
@@ -1236,10 +1259,13 @@ def auto_plan(
                     continue
                 est_ram_gb = round(
                     base_ram_gb
-                    + (fp.expert_shard_bytes / GiB if pin_gguf else host_cache_gb if expert_tier == "nvme" else 0.0)
+                    + (fp.expert_shard_bytes / GiB if pin_gguf else host_cache_gb if expert_tier in ("nvme", "split") else 0.0)
                     + (ple_gb if ple_ram_resident else ple_cache_mb / 1024.0 if ple_gb > 0 else 0.0),
                     2,
                 )
+
+                # The trainer preloads the dataset's own table rows (PLETable.preload), so a step reads next to none
+                sim_ple_mb = ple_cache_mb if prefix_cache_layer else int(ple_gb * 1024)
 
                 # Evaluate precision candidates (BF16 vs FP16-acc on consumer GPUs in fast/turbo).
                 # FP16-acc only when its simulated speedup s beats margin * k, where k is the measured token
@@ -1261,7 +1287,7 @@ def auto_plan(
                     tokens_per_step=T,
                     tokens_per_micro=micro_t,
                     ple_ram_resident=ple_ram_resident,
-                    ple_cache_mb=ple_cache_mb,
+                    ple_cache_mb=sim_ple_mb,
                     prefix_cache_layer=prefix_cache_layer,
                     fwd_topm=fwd_topm,
                     bwd_topk_mass=bwd_topk_mass,
@@ -1285,7 +1311,7 @@ def auto_plan(
                         tokens_per_step=T,
                         tokens_per_micro=micro_t,
                         ple_ram_resident=ple_ram_resident,
-                        ple_cache_mb=ple_cache_mb,
+                        ple_cache_mb=sim_ple_mb,
                         prefix_cache_layer=prefix_cache_layer,
                         fwd_topm=fwd_topm,
                         bwd_topk_mass=bwd_topk_mass,
@@ -1303,7 +1329,8 @@ def auto_plan(
 
                 # Small tie-breaker favoring lossless bf16 activations when within 1.5% speed,
                 # and favoring RAM headroom when uncompressed acts would push RAM past 88% of budget.
-                quality_mult = 1.015 if act_quant == "bf16" else 1.0
+                # Not on the nvme tier: there the RAM comes out of the expert cache, and a near-tie in the model is a loss.
+                quality_mult = 1.015 if act_quant == "bf16" and expert_tier != "nvme" else 1.0
                 ram_headroom_mult = 0.96 if (ram_budget > 0 and est_ram_gb > ram_budget * 0.88 and act_quant != "int4") else 1.0
                 score = sim.tok_s * quality_mult * ram_headroom_mult
 
@@ -1354,7 +1381,11 @@ def auto_plan(
         candidates = fitting or candidates
         non_disk = [c for c in candidates if c[0]]
         pool = non_disk if non_disk else candidates
-        best_plan = max(pool, key=lambda c: c[1])[2]
+        best = max(pool, key=lambda c: c[1])
+        if not non_disk:
+            # NVMe reads are the least certain term of the model: within 3%, take the plan that reads least
+            best = min((c for c in pool if c[1] >= 0.97 * best[1]), key=lambda c: (c[2].est_disk_gb_per_step, -c[1]))
+        best_plan = best[2]
 
     if best_plan is None:
         # Extreme fallback (e.g., tiny synthetic VRAM cap): force dense_offload + cpu:int4/bf16
@@ -1427,6 +1458,8 @@ def _tier_summary(plan: TrainingPlan) -> str:
         return "100% GPU-resident experts (zero host streaming)"
     if plan.expert_tier == "pinned_ram":
         return "Pinned RAM experts (zero-copy PCIe DMA, zero disk reads)"
+    if plan.expert_tier == "split":
+        return f"Part of every layer's experts fixed on the GPU, the rest in {plan.host_cache_gb:.1f} GiB pinned RAM (zero disk reads)"
     if plan.expert_tier == "page_cache":
         return f"OS page-cache experts (~{plan.est_page_cache_gb:.1f} GiB reclaimable file cache, zero NVMe spill)"
     return f"NVMe io_uring O_DIRECT + {plan.host_cache_gb:.1f} GiB pinned host cache"
@@ -1442,6 +1475,9 @@ def _header_lines(fp: ModelFootprint, hw: HardwareProfile) -> list[str]:
         f"Footprint: total={fp.total_bytes / GiB:.2f} GiB | experts={fp.expert_bytes / GiB:.2f} GiB | "
         f"dense={fp.dense_bytes / GiB:.2f} GiB | head={fp.head_bytes / GiB:.2f} GiB"
         + (f" | PLE={fp.ple_bytes / GiB:.2f} GiB" if fp.ple_bytes else ""),
+        f"Disk     : {hw.disk_gbs:.2f} GiB/s expert reads"
+        + (f", {hw.disk_iops / 1000:.0f}k scattered reads/s" if hw.disk_iops else "")
+        + (" [measured on the model's drive]" if hw.disk_measured else " [not measured on this model's drive]"),
     ]
 
 
@@ -1461,7 +1497,7 @@ def format_plan(fp: ModelFootprint, hw: HardwareProfile, plan: TrainingPlan) -> 
         f"  Step   : target ~{plan.tokens_per_step} tok/step (micro={plan.tokens_per_micro}, moe_chunk={plan.moe_chunk})"
         + (f" | prefix_cache=L{plan.prefix_cache_layer}" if plan.prefix_cache_layer else "")
         + (f" | bwd_topk={plan.bwd_topk_mass} fwd_topm={plan.fwd_topm} train_topk={plan.train_topk} sel_bp={plan.sel_bp}"
-           if plan.preset != "exact" else ""),
+           if plan.preset != "standard" else ""),
         f"  Est    : ~{plan.est_tok_s:.0f} tok/s (pipeline model; bottleneck={plan.bottleneck}"
         + (f", ~{plan.est_disk_gb_per_step:.0f} GiB/step NVMe)" if plan.est_disk_gb_per_step > 0 else ")"),
     ]
@@ -1481,10 +1517,12 @@ def format_plan_summary(fp: ModelFootprint, hw: HardwareProfile, plans: list[Tra
         prec = _precision_label(hw, p)
         nvme = f"~{p.est_disk_gb_per_step:.0f} GiB" if p.est_disk_gb_per_step > 0 else "0 GiB"
         notes = []
-        if p.preset == "exact":
-            notes.append("lossless")
+        if p.preset == "standard":
+            notes.append("full routing")
         elif p.preset == "fast":
-            notes.append("full-depth, near-lossless")
+            notes.append("full depth, fewer experts per token")
+        if p.act_quant != "bf16":
+            notes.append(f"{p.act_quant} stored activations (lossy)")
         if p.f16_speedup > 0 and p.f16_k > 0:
             notes.append(f"fp16-acc {p.f16_speedup:.2f}x vs 1.1*k={1.1 * p.f16_k:.2f}")
         if p.est_page_cache_gb > 0:

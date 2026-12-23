@@ -15,10 +15,12 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 
 from . import __version__
+from ._env import resolve_preset
 
 
 def _cmd_plan(args) -> None:
     from ._ui import Style
+    from .disk_probe import with_model_disk
     from .doctor import parse_device
     from .gguf_file import GGUFModel
     from .hf_hub import resolve_model_path
@@ -29,8 +31,9 @@ def _cmd_plan(args) -> None:
     g = GGUFModel(model_path)
     hw = detect_hardware(dev_idx)
     layers = list(range(args.layers)) if args.layers else None
+    hw = with_model_disk(hw, g, layers)
     fp = inspect_gguf(g, layers)
-    presets = ("exact", "fast") if args.preset == "all" else (args.preset,)
+    presets = ("standard", "fast") if args.preset == "all" else (args.preset,)
     from .precision import load_probe, probe_key
     plans = [
         auto_plan(fp, hw, preset=p, max_ram_gb=args.max_ram_gb, max_vram_gb=args.max_vram_gb,
@@ -48,7 +51,7 @@ def _cmd_plan(args) -> None:
         return
     print(format_plan_summary(fp, hw, plans))
     st = Style()
-    chosen_preset = "exact" if args.preset == "all" else args.preset
+    chosen_preset = "standard" if args.preset == "all" else args.preset
     print()
     print(st.hint("Next:", f"ruskin train --model {args.model} --data <dataset.jsonl> --preset {chosen_preset} --out runs/my_run"))
 
@@ -194,19 +197,19 @@ def _exec_serve(rest: list[str]) -> None:
             print(
                 "usage: ruskin serve --model <model.gguf> [--lora name=adapter.gguf] [ruskin-serve options...]\n\n"
                 "Forwards all arguments to `ruskin-serve` (from the companion RuskInfer / `ruskinfer` package).\n"
-                "Install RuskInfer (`ruskinfer`) in this environment (CUDA 13):\n"
-                '  uv pip install "setuptools>=77" wheel ninja\n'
-                '  RUSKIN_NATIVE_ARCH=1 uv pip install --no-build-isolation "ruskinfer[accel] @ git+https://github.com/williamkgmartin/ruskinfer.git"\n'
-                "See https://github.com/williamkgmartin/ruskinfer for CUDA 12 / pip-nvcc install instructions."
+                "Install RuskInfer in this environment:\n"
+                "  pip install ruskinfer              # core (Linux / WSL2, CUDA 12 & 13)\n"
+                '  pip install "ruskinfer[accel]"     # adds CUDA 13 flashinfer + sglang-kernel\n'
+                "On WSL2 / CUDA 12.x drivers (r550-r575), run `ruskinfer doctor --fix-cuda` if PyTorch warns about CUDA."
             )
             return
         st = Style(stream=sys.stderr)
         print(
             st.error_line("ruskin-serve (from RuskInfer / `ruskinfer`) was not found on PATH.")
-            + "\n\nInstall RuskInfer (`ruskinfer`) in this environment (CUDA 13):\n"
-            + '  uv pip install "setuptools>=77" wheel ninja\n'
-            + '  RUSKIN_NATIVE_ARCH=1 uv pip install --no-build-isolation "ruskinfer[accel] @ git+https://github.com/williamkgmartin/ruskinfer.git"\n'
-            + "\nSee https://github.com/williamkgmartin/ruskinfer for CUDA 12 / pip-nvcc install instructions.",
+            + "\n\nInstall RuskInfer in this environment:\n"
+            + "  pip install ruskinfer              # core (Linux / WSL2, CUDA 12 & 13)\n"
+            + '  pip install "ruskinfer[accel]"     # adds CUDA 13 flashinfer + sglang-kernel\n'
+            + "\nOn WSL2 / CUDA 12.x drivers (r550-r575), run `ruskinfer doctor --fix-cuda` if PyTorch warns about CUDA.",
             file=sys.stderr,
         )
         raise SystemExit(1)
@@ -268,6 +271,19 @@ def _is_virtual_fs(target_dir: Path) -> bool:
         except OSError:
             pass
     return False
+
+
+def _bench_model_disk(path: Path):
+    """The engine's own expert-read pattern on a MoE GGUF, re-measured and stored for the planner; None for other files."""
+    if path.suffix != ".gguf" or not path.is_file():
+        return None
+    from .disk_probe import disk_rate
+    from .gguf_file import GGUFModel
+    try:
+        g = GGUFModel(str(path))
+    except Exception:  # not a (first shard of a) readable GGUF: time it as a plain file
+        return None
+    return disk_rate(g, refresh=True)
 
 
 def _finalize_disk_gbs(
@@ -607,7 +623,13 @@ def _cmd_bench(args) -> None:
     disk_dir = (disk_file.parent if disk_file is not None else (Path(args.disk_dir).expanduser().resolve() if args.disk_dir else Path.cwd()))
     if not as_json:
         print_status("Benchmarking disk read throughput...")
-    disk_gbs, odirect_ok, disk_backend, disk_warn = _bench_disk_read_gbs(disk_dir, size_mb=args.disk_mb, disk_file=disk_file)
+    rate = _bench_model_disk(disk_file) if disk_file is not None else None
+    if rate is not None:
+        disk_gbs, odirect_ok, disk_backend, disk_warn = rate.gbs, rate.odirect_ok, rate.backend, ""
+        if rate.busy:
+            disk_warn = " [WARN: another process was using the drive; run again when it is idle]"
+    else:
+        disk_gbs, odirect_ok, disk_backend, disk_warn = _bench_disk_read_gbs(disk_dir, size_mb=args.disk_mb, disk_file=disk_file)
     if not as_json:
         clear_status()
     od_note = "" if odirect_ok else " [WARN: O_DIRECT unsupported here; buffered read may reflect RAM cache]"
@@ -860,7 +882,7 @@ def main(argv: list[str] | None = None) -> None:
     # plan
     p_plan = sub.add_parser("plan", help="Inspect a GGUF and show auto-tuned training plans for this machine")
     p_plan.add_argument("model", help="Path to GGUF (shard 1) or hf:<repo>:<quant>")
-    p_plan.add_argument("--preset", default="all", choices=["all", "exact", "fast"])
+    p_plan.add_argument("--preset", default="all", type=resolve_preset, choices=["all", "standard", "fast"])
     p_plan.add_argument("--device", default="cuda", help="CUDA device (e.g. cuda:0, cuda:1)")
     p_plan.add_argument("--max-ram-gb", type=float, default=0.0,
                         help="Cap planner system RAM budget in GiB (0 = auto; env: RUSKIN_MAX_RAM_GB)")
@@ -888,8 +910,8 @@ def main(argv: list[str] | None = None) -> None:
     g_io.add_argument("--truncate", action="store_true", help="Truncate examples longer than --max-len instead of dropping them")
 
     g_tr = p_tr.add_argument_group("Training")
-    g_tr.add_argument("--preset", default="exact", choices=["exact", "fast"],
-                      help="exact (lossless QLoRA), fast (near-lossless, ~1.5-2.4x faster)")
+    g_tr.add_argument("--preset", default="standard", type=resolve_preset, choices=["standard", "fast"],
+                      help="standard (every routed expert, every layer) or fast (fewer experts per token: more tok/s, less precise training)")
     g_tr.add_argument("--steps", type=int, default=0, help="Optimizer steps (default: 1 epoch unless --epochs set)")
     g_tr.add_argument("--time-budget-min", type=float, default=0.0,
                       help="Stop after N minutes of wall time (load and prefix build count, eval does not); "
@@ -992,7 +1014,7 @@ def main(argv: list[str] | None = None) -> None:
     p_pp.add_argument("--data", required=True, help="Training JSONL/Parquet or hf:<dataset>")
     p_pp.add_argument("--eval-data", default="", help="Held-out eval set (recommended)")
     p_pp.add_argument("--preset", default="fast", choices=["fast"],
-                      help="Preset to probe (k is cached per model + preset; exact always uses BF16)")
+                      help="Preset to probe (k is cached per model + preset; standard always uses BF16)")
     p_pp.add_argument("--steps", type=int, default=30, help="Steps per arm (default: 30)")
     p_pp.add_argument("--eval-every", type=int, default=5, help="Eval interval; needs >= 2 evals after step 0 (default: 5)")
     p_pp.add_argument("--eval-n", type=int, default=64)
@@ -1010,7 +1032,7 @@ def main(argv: list[str] | None = None) -> None:
     p_bn = sub.add_parser("bench", help="Benchmark GPU compute, PCIe H2D, and disk read speed (cached for planner)")
     p_bn.add_argument("--device", default="cuda", help="CUDA device (e.g. cuda:0, cuda:1)")
     p_bn.add_argument("--disk-dir", default="", help="Directory/filesystem to benchmark disk reads on (default: cwd)")
-    p_bn.add_argument("--disk-file", default="", help="Optional existing large file (e.g. GGUF) to benchmark cold reads directly")
+    p_bn.add_argument("--disk-file", default="", help="Existing large file to benchmark cold reads on; for an MoE GGUF this re-measures and stores the read speed its plans use")
     p_bn.add_argument("--disk-mb", type=int, default=512, help="Temporary file size in MiB for disk benchmark (default: 512)")
     p_bn.add_argument("--json", action="store_true", help="Emit benchmark results as JSON")
     p_bn.set_defaults(func=_cmd_bench)

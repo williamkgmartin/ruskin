@@ -36,7 +36,7 @@ Hot LUTs (`IQ4`, `FP4` codebooks) are bit-packed into 64-bit integer registers; 
 1. **`gpu` (VRAM-resident)**: All active experts fit in the GPU pool (`slots == n_layers * n_experts`). Zero PCIe expert traffic after step 1.
 2. **`pinned_ram` (`--pin-gguf`)**: Page-locks expert GGUF shards via `cudaHostRegister` (`pinned.py`, skipping Qwen4's 10.7 GiB per-layer embedding (PLE) shard automatically) for asynchronous DMA onto the GPU copy stream.
 3. **`page_cache`**: Streams experts from the OS page cache through a pinned double-buffered staging ring using parallel C memcpy (`csrc/_copy.c`).
-4. **`nvme` (`HostTier`)**: When experts exceed host RAM (such as Qwen3.5-397B on 32 GB RAM), `HostTier` issues offset-sorted `O_DIRECT` reads into a hugepage-backed pinned host pool using raw Linux `io_uring` (`csrc/_io.c`) on `ext4`/`xfs`/`btrfs`, with automatic fallback to a persistent pthread `pread` pool on `ntfs3` or restricted containers.
+4. **`nvme` (`HostTier`)**: When experts exceed host RAM (such as Qwen3.5-397B on 32 GB RAM), `HostTier` issues offset-sorted `O_DIRECT` reads into a pinned host pool using raw Linux `io_uring` (`csrc/_io.c`) on `ext4`/`xfs`/`btrfs`, with automatic fallback to a persistent pthread `pread` pool on `ntfs3` or restricted containers.
 
 Dense weights (`DenseOffload`) and AdamW optimizer moments (`OffloadAdamW`) can also reside in pinned host RAM and stream on demand when VRAM is tight.
 
@@ -64,7 +64,7 @@ Forward compute runs on the GPU in the active compute precision (BF16 by default
 
 ### Empirical Quality & Cost Benchmark (Colab L4)
 
-To quantify whether lossy activation storage harms gradient quality or convergence, we benchmarked all four configurations on **Qwen4-35B-A3B (`UD-IQ4_XS`)** on a Google Colab L4 (`22.0 GiB` VRAM, `53.0 GiB` RAM, `sm_89`) with `--preset exact --no-f16` (pure BF16 matmuls, full routing, full backprop), `HuggingFaceH4/ultrachat_200k` (`1,963` train / `125` exact-routed eval examples, `max_len=1024`, `--truncate`), `50` optimizer steps (`398,081` tokens, `8,192` tok/step), and identical seeds/batches/plans (`10,240/10,240` experts in VRAM, `step-0 eval = 1.0357`). Reproduce with [`notebooks/colab_l4_act_quant_benchmark.ipynb`](../notebooks/colab_l4_act_quant_benchmark.ipynb).
+To quantify whether lossy activation storage harms gradient quality or convergence, we benchmarked all four configurations on **Qwen4-35B-A3B (`UD-IQ4_XS`)** on a Google Colab L4 (`22.0 GiB` VRAM, `53.0 GiB` RAM, `sm_89`) with `--preset standard --no-f16` (pure BF16 matmuls, full routing, full backprop), `HuggingFaceH4/ultrachat_200k` (`1,963` train / `125` exact-routed eval examples, `max_len=1024`, `--truncate`), `50` optimizer steps (`398,081` tokens, `8,192` tok/step), and identical seeds/batches/plans (`10,240/10,240` experts in VRAM, `step-0 eval = 1.0357`). Reproduce with [`notebooks/colab_l4_act_quant_benchmark.ipynb`](../notebooks/colab_l4_act_quant_benchmark.ipynb).
 
 | Arm | 1-Step Grad CosSim / Rel L2 *(vs BF16 no-rec)* | Steady `tok/s` | Eval Loss *(step 50)* | ΔEval *(vs BF16 rec)* | Token Mult. `k` | Final Weight CosSim | Pinned Act *(GiB)* | Host RSS *(GiB)* |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|

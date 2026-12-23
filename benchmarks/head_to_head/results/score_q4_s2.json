@@ -1,0 +1,83 @@
+{
+ "n": 2048,
+ "eval_loss_jsonl": "eval_2048.jsonl",
+ "losses": {
+  "base": {
+   "eval_loss": 0.32257741689682007,
+   "eval_tok_acc": 0.9011743450767841,
+   "eval_exact": 0.52001953125,
+   "scored_tokens": 11070,
+   "eval_s": 194.27
+  },
+  "q4_standard_s2@80": {
+   "eval_loss": 0.07909920066595078,
+   "eval_tok_acc": 0.9703703703703703,
+   "eval_exact": 0.849609375,
+   "scored_tokens": 11070,
+   "eval_s": 147.83
+  },
+  "q4_unsloth_s2@80": {
+   "eval_loss": 0.08668024837970734,
+   "eval_tok_acc": 0.9679313459801264,
+   "eval_exact": 0.83642578125,
+   "scored_tokens": 11070,
+   "eval_s": 148.06
+  },
+  "q4_standard_s2@10": {
+   "eval_loss": 0.15473470091819763,
+   "eval_tok_acc": 0.9378500451671183,
+   "eval_exact": 0.66943359375,
+   "scored_tokens": 11070,
+   "eval_s": 148.44
+  },
+  "q4_unsloth_s2@10": {
+   "eval_loss": 0.14855165779590607,
+   "eval_tok_acc": 0.9421860885275519,
+   "eval_exact": 0.6875,
+   "scored_tokens": 11070,
+   "eval_s": 148.4
+  },
+  "q4_standard_s2@40": {
+   "eval_loss": 0.1081155389547348,
+   "eval_tok_acc": 0.9597109304426378,
+   "eval_exact": 0.80712890625,
+   "scored_tokens": 11070,
+   "eval_s": 148.32
+  },
+  "q4_unsloth_s2@40": {
+   "eval_loss": 0.10851461440324783,
+   "eval_tok_acc": 0.9588075880758807,
+   "eval_exact": 0.80029296875,
+   "scored_tokens": 11070,
+   "eval_s": 148.41
+  },
+  "q4_standard_s2@20": {
+   "eval_loss": 0.1143561378121376,
+   "eval_tok_acc": 0.9572719060523939,
+   "eval_exact": 0.77685546875,
+   "scored_tokens": 11070,
+   "eval_s": 148.55
+  },
+  "q4_unsloth_s2@20": {
+   "eval_loss": 0.11974088847637177,
+   "eval_tok_acc": 0.9544715447154472,
+   "eval_exact": 0.7587890625,
+   "scored_tokens": 11070,
+   "eval_s": 148.36
+  },
+  "q4_standard_s2@60": {
+   "eval_loss": 0.08286110311746597,
+   "eval_tok_acc": 0.9684733514001806,
+   "eval_exact": 0.84228515625,
+   "scored_tokens": 11070,
+   "eval_s": 148.05
+  },
+  "q4_unsloth_s2@60": {
+   "eval_loss": 0.0886220932006836,
+   "eval_tok_acc": 0.9678410117434507,
+   "eval_exact": 0.83740234375,
+   "scored_tokens": 11070,
+   "eval_s": 147.98
+  }
+ }
+}

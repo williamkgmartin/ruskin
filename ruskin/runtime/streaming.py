@@ -30,6 +30,7 @@ from ..gguf_file import GGUFModel
 _DEBUG_SYNC = env_bool("STREAM_SYNC", False)
 PREFETCH_CAP = env_bool("PREFETCH_CAP", True)
 
+COLD_COPY_GBS = 4.0  # a page-cache copy slower than this is reading the disk (a warm one runs at memory speed)
 PINNED_BATCH = 16
 COPY_THREADS = env_int("COPY_THREADS", 4)
 STALL_FRACTION = 0.05
@@ -86,6 +87,7 @@ def _copy_lib():
 _libc = ctypes.CDLL("libc.so.6", use_errno=True)
 _libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
 _MADV_WILLNEED = 3
+_MADV_DONTNEED = 4
 _PAGE = mmap.PAGESIZE
 
 
@@ -93,6 +95,67 @@ def _willneed(blob: np.ndarray) -> None:
     a = blob.ctypes.data
     start = a - a % _PAGE
     _libc.madvise(start, a + blob.nbytes - start, _MADV_WILLNEED)
+
+
+def _read_ahead(blob: np.ndarray, step: int = 128 << 10) -> None:
+    """Queue reads for all of ``blob``. One madvise starts no more than the drive's read-ahead window (128 KiB by default),
+    a fraction of an expert, and the rest is then faulted in a window at a time per copy thread."""
+    a = blob.ctypes.data
+    p, end = a - a % _PAGE, a + blob.nbytes
+    while p < end:
+        _libc.madvise(p, min(step, end - p), _MADV_WILLNEED)
+        p += step
+
+
+def _mem_free_bytes() -> int:
+    try:
+        with open("/proc/meminfo") as f:
+            for ln in f:
+                if ln.startswith("MemFree:"):
+                    return int(ln.split()[1]) << 10
+    except OSError:
+        pass
+    return 1 << 62
+
+
+class _SourceDropper:
+    """Gives back the page cache behind experts that already sit in VRAM for good (every routed expert has a slot).
+
+    Those file pages are never read again, but the kernel would rather evict older ones, such as Qwen4's PLE table, which
+    is read at random on every step. Only acts once free memory is low, so a rerun on a roomy machine stays warm."""
+
+    LOW = 4 << 30
+
+    def __init__(self, g: GGUFModel):
+        self.maps = [(r.data.ctypes.data, r.data.nbytes, str(p)) for p, r in zip(g.shards, g.readers)]
+        self.fds: dict[str, int] = {}
+        self.todo: list[tuple[int, int]] = []
+        self.low = False
+
+    def add(self, blob: np.ndarray) -> None:
+        a = blob.ctypes.data
+        lo, hi = -(-a // _PAGE) * _PAGE, (a + blob.nbytes) // _PAGE * _PAGE
+        if hi > lo:
+            self.todo.append((lo, hi))
+
+    def flush(self) -> None:
+        self.low = self.low or _mem_free_bytes() < self.LOW
+        if not self.low:
+            return
+        for lo, hi in self.todo:
+            for base, n, path in self.maps:
+                if base <= lo < base + n:
+                    if path not in self.fds:
+                        self.fds[path] = os.open(path, os.O_RDONLY)
+                    _libc.madvise(lo, hi - lo, _MADV_DONTNEED)  # unmap first: mapped pages are skipped by fadvise
+                    os.posix_fadvise(self.fds[path], lo - base, hi - lo, os.POSIX_FADV_DONTNEED)
+                    break
+        self.todo.clear()
+
+    def close(self) -> None:
+        for fd in self.fds.values():
+            os.close(fd)
+        self.fds.clear()
 
 
 @dataclass
@@ -121,9 +184,25 @@ class _Load:
         self.event: torch.cuda.Event | None = None
 
 
+def split_static(n_slots: int, n_layers: int, n_experts: int) -> int:
+    """Experts per layer that stay on the GPU for good in the "split" tier; the rest stream from pinned RAM.
+
+    A step scans the layers forward and then backward, so LRU over the same pool uploads just as many bytes, but over a
+    step it needs every expert in RAM. A fixed split needs only the streamed ones there, and spreads the uploads evenly
+    over the layers. What is left of the pool holds the streamed experts of three layers: the one running and two ahead.
+    """
+    s = (n_slots - 3 * n_experts) // max(1, n_layers - 3)
+    return max(0, min(n_experts, s))
+
+
+def split_host_slots(n_slots: int, n_layers: int, n_experts: int) -> int:
+    """Host slots of the split tier: every streamed expert, plus slots for the static ones to pass through on load."""
+    return n_layers * (n_experts - split_static(n_slots, n_layers, n_experts)) + 128
+
+
 class StreamingExperts(ExpertProvider):
     def __init__(self, g: GGUFModel, layers, n_slots: int, ring_chunks: int = 0, chunk_experts: int = 0, device="cuda",
-                 readahead: bool = False, host=None, pin_gguf: bool = False):
+                 readahead: bool = False, host=None, pin_gguf: bool = False, split: bool = False):
         self.g, self.device = g, torch.device(device)
         self.pinned_ptrs: list[int] = []
         if pin_gguf and host is None:
@@ -169,6 +248,8 @@ class StreamingExperts(ExpertProvider):
             slot_bytes = max(slot_bytes, off)
         self.slot_bytes = (slot_bytes + 255) // 256 * 256
         self.n_slots = n_slots
+        n_experts = sum(self.src[l, "down"].shape[0] for l in self.layout)
+        self.holds_all = n_slots >= n_experts  # nothing is ever evicted: a whole layer can be acquired at once
         self.pool = torch.empty(n_slots, self.slot_bytes, dtype=torch.uint8, device=self.device)
         self.slot_last_read: list[torch.cuda.Event | None] = [None] * n_slots
         self.lru: dict = {}
@@ -180,6 +261,13 @@ class StreamingExperts(ExpertProvider):
         self.hinted: set = set()
         self.rank = itertools.count()
         self.free_slots = list(range(n_slots))
+        self.static: frozenset = frozenset()  # never enter ``cold``, so never evicted
+        self.static_per_layer = 0
+        if split and host is not None and not self.holds_all:
+            E = n_experts // len(self.layout)
+            self.static_per_layer = split_static(n_slots, len(self.layout), E)
+            self.static = frozenset((l, e) for l in self.layout for e in range(self.static_per_layer))
+            self.host.set_gpu_static(self.static, [(l, e) for l in self.layout for e in range(E)])
         self.want: list = []
         self.stats = Stats()
         self.copy_stream = torch.cuda.Stream(self.device)
@@ -259,9 +347,13 @@ class StreamingExperts(ExpertProvider):
         if self.pinned_ptrs:
             return self._work_loop_pinned()
         ci = 0
+        cold = True  # the last batch came off the disk, not out of the page cache
+        drop = _SourceDropper(self.g) if self.holds_all and hasattr(os, "posix_fadvise") else None
         while True:
             batch = [self.q.get()]
             if batch[0] is None:
+                if drop is not None:
+                    drop.close()
                 return
             while len(batch) * self.slot_bytes < self.chunk_bytes:
                 try:
@@ -287,11 +379,17 @@ class StreamingExperts(ExpertProvider):
                     n += blob.shape[0]
                 return n
 
+            if cold:
+                for ld in batch:
+                    for proj in ("gate", "up", "down"):
+                        _read_ahead(self.src[ld.key[0], proj][ld.key[1]])
             if self.copy_pool is not None and self.parallel_copy:
                 sizes = list(self.copy_pool.map(fill, range(len(batch))))
             else:
                 sizes = [fill(i) for i in range(len(batch))]
-            self.stats.host_copy_s += time.perf_counter() - t
+            dt = time.perf_counter() - t
+            cold = sum(sizes) < COLD_COPY_GBS * (1 << 30) * dt
+            self.stats.host_copy_s += dt
             with torch.cuda.stream(self.copy_stream):
                 for i, ld in enumerate(batch):
                     ev = self.slot_last_read[ld.slot]
@@ -308,6 +406,11 @@ class StreamingExperts(ExpertProvider):
             for ld in batch:
                 ld.enqueued.set()
             ci = (ci + 1) % len(self.ring)
+            if drop is not None:
+                for ld in batch:
+                    for proj in ("gate", "up", "down"):
+                        drop.add(self.src[ld.key[0], proj][ld.key[1]])
+                drop.flush()
 
     def _work_loop_pinned(self):
         # Use numpy strides[0] (supports both contiguous [E, B] and strided merged-gate_up views!)
@@ -451,7 +554,7 @@ class StreamingExperts(ExpertProvider):
             self._poison(slot)
             return slot
         if for_rank is not None:
-            key = max((k for k in self.lru if k in self.pending), key=self.pending.get, default=None)
+            key = max((k for k in self.lru if k in self.pending and k not in self.static), key=self.pending.get, default=None)
             if key is not None and self.pending[key] > for_rank:
                 slot = self.lru.pop(key)
                 if self.host is not None and hasattr(self.host, "on_gpu_evict"):
@@ -499,7 +602,8 @@ class StreamingExperts(ExpertProvider):
         experts = list(experts)
         with self.lock:
             if PREFETCH_CAP:
-                budget = self.n_slots - reserve - sum(1 for k in self.hinted if k[0] != layer)
+                budget = (self.n_slots - len(self.static) - max(0, reserve - self.static_per_layer)
+                          - sum(1 for k in self.hinted if k[0] != layer))
                 todo = [e for e in experts if (layer, e) not in self.lru]
                 gpu, rest = todo[:max(0, budget)], todo[max(0, budget):]
             else:
@@ -529,7 +633,8 @@ class StreamingExperts(ExpertProvider):
                 if slot is None:
                     return
                 self.lru[key] = slot
-                self.cold[key] = None
+                if key not in self.static:
+                    self.cold[key] = None
                 self.hinted.add(key)
                 self.stats.gpu_prefetched += 1
                 ld = _Load(key, slot)
@@ -540,9 +645,17 @@ class StreamingExperts(ExpertProvider):
 
     def prefetch_host(self, layer, experts) -> None:
         if self.host is not None:
-            self.host.prefetch([(layer, e) for e in experts])
+            keys = [(layer, e) for e in experts]
+            if self.static:  # a static expert on the GPU never needs its host copy again
+                with self.lock:
+                    keys = [k for k in keys if k not in self.static or k not in self.lru]
+            self.host.prefetch(keys)
 
     def retire(self, layer: int) -> None:
+        # prefetched but not used (forward prefetches are predictions): no longer spoken for, so evictable again
+        with self.lock:
+            for k in [k for k in self.hinted if k[0] == layer]:
+                self.hinted.discard(k)
         if self.host is not None:
             self.host.retire(layer)
 
@@ -582,8 +695,9 @@ class StreamingExperts(ExpertProvider):
                 key = (layer, e)
                 self.slot_last_read[slot] = ev
                 self.pending.pop(key, None)
-                self.cold[key] = None
-                self.cold.move_to_end(key)
+                if key not in self.static:
+                    self.cold[key] = None
+                    self.cold.move_to_end(key)
             if self.want:
                 self._pump()
 
@@ -635,7 +749,7 @@ class StreamingExperts(ExpertProvider):
         """
         with self.lock:
             for key in list(self.pending):
-                if key in self.lru:
+                if key in self.lru and key not in self.static:
                     self.cold[key] = None
                     self.cold.move_to_end(key)
             self.pending.clear()
@@ -683,8 +797,9 @@ class StreamingExperts(ExpertProvider):
         with self.lock:
             self.slot_last_read[slot] = ev
             self.pending.pop(key, None)
-            self.cold[key] = None
-            self.cold.move_to_end(key)
+            if key not in self.static:
+                self.cold[key] = None
+                self.cold.move_to_end(key)
             if self.want:
                 self._pump()
         return out

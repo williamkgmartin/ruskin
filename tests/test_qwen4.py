@@ -16,9 +16,10 @@ import torch
 from ruskin import ggml
 from ruskin.arch.model import Model, layer_major_eval, layer_major_step, lm_loss, save_lora_state
 from ruskin.arch.qwen4 import GatedResidual, ple_hash_rows
-from ruskin.data import load_tokenizer
+from ruskin.data import Micro, load_tokenizer
 from ruskin.gguf_file import GGUFModel
 from ruskin.kernels import f16 as f16_mod
+from ruskin.runtime.packed import pack_micros
 from ruskin.runtime.streaming import StreamingExperts
 
 GGUF = os.environ.get(
@@ -260,3 +261,101 @@ def test_qwen4_full_40_layer_kld_parity(g):
     print(f"Qwen4-35B 40-layer KLD parity: kl={metrics['kl']:.4e}, top1={metrics['top1']:.4f}")
     assert metrics["kl"] < 0.05, f"40-layer KLD too high: {metrics}"
     assert metrics["top1"] > 0.90, f"40-layer top1 too low: {metrics}"
+
+
+@pytest.mark.parametrize("dtype,packed,gu", [(torch.bfloat16, False, 0), (torch.bfloat16, True, 0), (torch.float32, False, 0),
+                                             (torch.bfloat16, True, 3)])
+def test_qwen4_hc_tape_is_bit_identical(g, dtype, packed, gu, monkeypatch):
+    """Replaying the forward's hyper-connection results in the backward changes no bit of the loss or the gradients."""
+    from ruskin.arch import model as model_mod
+
+    ids = [torch.randint(1000, 90000, (2, 40), generator=torch.Generator().manual_seed(s)) for s in (0, 1)]
+    w = torch.zeros(2, 40)
+    w[:, 20:] = 1.0 / 80
+    ws = [w, w]
+    if packed:
+        mbs = [Micro(i, w.clone(), 60, torch.tensor([40, 20])) for i in ids]
+        ids, ws = zip(*((mb.ids, mb.weights) for mb in (pack_micros([m], 4096)[0] for m in mbs)))
+    layers = [0, 1, 2, 3]
+    prov = StreamingExperts(g, layers, n_slots=512)
+    out, joined, rows = {}, model_mod._joined, []
+    try:
+        for on in (False, True):
+            rows.clear()
+            monkeypatch.setattr(model_mod, "HC_TAPE", on)
+            monkeypatch.setattr(model_mod, "JOIN_ROWS", on)
+            monkeypatch.setattr(model_mod, "_joined", lambda xs, real=joined: (rows.append(real(xs) is not None), real(xs))[1])
+            monkeypatch.setattr(model_mod, "GU_KEEP_LAYERS", [gu if on else 0])  # experts' projections of the last layers
+            torch.manual_seed(5)
+            m = Model(g, layers=layers, rank=4, dtype=dtype, head=True, dense_offload=False, device="cuda")
+            m.set_experts(prov)
+            with torch.no_grad():
+                for p in m.lora_parameters():
+                    p.normal_(0.0, 0.02)
+            replays = []
+            for layer in m.layers:
+                for hc in (layer.attn_hc, layer.mlp_hc):
+                    real = hc.mix_residual
+                    hc.mix_residual = lambda r, hc=hc, real=real: (replays.append(
+                        hc.tape_mode == "replay" and len(hc.tape) > 0), real(r))[1]
+            loss = layer_major_step(m, ids, lambda i, h, m=m: lm_loss(m, h, ids[i], ws[i], grad=True), provider=prov,
+                                    act_device="cpu", batched_ffn=True)
+            assert sum(replays) == (len(layers) * 3 if on else 0)  # two mixer calls (one per micro-batch), one FFN call
+            # forward and backward FFN inputs, and the FFN's gradient below the last layer (whose gradients the head made)
+            # less two per layer with a PLE: its FFN input is a stored copy, and its input gradient passes the PLE's add
+            ple = [i for i, layer in enumerate(m.layers) if layer.ple is not None]
+            want = 3 * len(layers) - 1 - len(ple) - sum(i > 0 for i in ple)
+            assert sum(rows) == (want if on else 0), (rows, ple)
+            hcs = [hc for layer in m.layers for hc in (layer.attn_hc, layer.mlp_hc)]
+            assert all(not hc.tape and hc.tape_mode is None for hc in hcs)
+            out[on] = (loss.cpu(), {n: p.grad.cpu().clone() for n, p in m.named_parameters() if p.requires_grad})
+            m.close()
+            del m
+            torch.cuda.empty_cache()
+    finally:
+        prov.close()
+    assert torch.equal(out[False][0], out[True][0])
+    diff = [n for n, a in out[False][1].items() if not torch.equal(a, out[True][1][n])]
+    assert not diff, diff[:6]
+
+
+def test_qwen4_fp8_tape_beats_recomputing_from_int4(g, monkeypatch):
+    """With int4 layer inputs, the forward's own mix results (fp8) give gradients closer to the exact ones than running the
+    mixes again on the rounded inputs, and leave the loss alone."""
+    from ruskin.arch import model as model_mod
+
+    ids = [torch.randint(1000, 90000, (1, 300), generator=torch.Generator().manual_seed(s)) for s in (0, 1)]
+    w = torch.zeros(1, 300)
+    w[:, 100:] = 1.0 / 400
+    layers = [0, 1, 2, 3]
+    prov = StreamingExperts(g, layers, n_slots=512)
+    m = Model(g, layers=layers, rank=4, dtype=torch.bfloat16, head=True, dense_offload=False, device="cuda")
+    try:
+        m.set_experts(prov)
+        torch.manual_seed(5)
+        with torch.no_grad():
+            for p in m.lora_parameters():
+                p.normal_(0.0, 0.02)
+        formats = []
+        for layer in m.layers:
+            layer.set_tape = lambda mode, *a, real=layer.set_tape: (formats.append(a[1:]) if mode == "record" else None, real(mode, *a))[1]
+
+        def run(act_quant, tape_layers):
+            formats.clear()
+            monkeypatch.setattr(model_mod, "TAPE_LAYERS", [tape_layers])
+            for p in m.lora_parameters():
+                p.grad = None
+            loss = layer_major_step(m, ids, lambda i, h: lm_loss(m, h, ids[i], w, grad=True), provider=prov, act_device="cpu",
+                                    batched_ffn=True, act_quant=act_quant, recompute_mids=act_quant != "bf16")
+            return loss.item(), torch.cat([p.grad.flatten() for p in m.lora_parameters()])
+
+        exact, again, today, taped = run("bf16", 0), run("bf16", 0), run("int4", 0), None
+        assert not formats
+        taped = run("int4", 4)
+        assert formats == [("fp8",)] * sum(layer.ple is None for layer in m.layers)
+        err = [((t[1] - exact[1]).norm() / exact[1].norm()).item() for t in (again, today, taped)]
+        print("gradient error: repeat, int4, int4 + fp8 tape", err)
+        assert exact[0] == today[0] == taped[0] and err[0] < err[2] < 0.8 * err[1], err
+    finally:
+        m.close()
+        prov.close()

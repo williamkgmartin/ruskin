@@ -1,9 +1,11 @@
 """Tests for hardware auto-planner scaling across 8 GB -> 80 GB GPUs and 16 GB -> 256 GB RAM."""
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
-from ruskin.planner import HardwareProfile, ModelFootprint, auto_plan, format_plan
+from ruskin.planner import HardwareProfile, ModelFootprint, auto_plan, format_plan, format_plan_summary
 
 GiB = 1 << 30
 
@@ -85,31 +87,31 @@ HW_80GB_H100 = HardwareProfile("NVIDIA H100 80GB HBM3", 80.0, 78.5, 256.0, 240.0
 def test_qwen4_scales_from_8gb_to_32gb():
     fp = _qwen4_35b_fp()
 
-    p8 = auto_plan(fp, HW_8GB_32RAM, preset="exact")
-    assert p8.use_f16 is False  # exact preset uses lossless native BF16 on sm_80+
-    assert p8.expert_tier in ("pinned_ram", "page_cache")
+    p8 = auto_plan(fp, HW_8GB_32RAM, preset="standard")
+    assert p8.use_f16 is False  # standard preset uses lossless native BF16 on sm_80+
+    assert p8.expert_tier in ("pinned_ram", "split", "page_cache")
     assert p8.ple_ram_resident is False
     assert p8.act_device == "cpu"
-    assert p8.act_quant == "int4"
+    assert p8.act_quant in ("int4", "fp8")
     assert p8.slots < fp.n_layers * fp.n_experts
     assert p8.est_vram_gb <= HW_8GB_32RAM.vram_total_gb
 
-    p16 = auto_plan(fp, HW_16GB_64RAM, preset="exact")
+    p16 = auto_plan(fp, HW_16GB_64RAM, preset="standard")
     assert p16.expert_tier == "pinned_ram"
     assert p16.pin_gguf is True
     assert p16.ple_ram_resident is True  # 64 GB RAM easily holds 15 GB experts + 11.5 GB PLE
     assert p16.dense_offload is False
     assert p16.slots > p8.slots
 
-    p24 = auto_plan(fp, HW_24GB_64RAM, preset="exact")
+    p24 = auto_plan(fp, HW_24GB_64RAM, preset="standard")
     assert p24.expert_tier == "gpu"  # 13.2 GiB experts + 1.2 GiB dense + 0.6 GiB head fits in 24 GB VRAM!
     assert p24.slots == fp.n_layers * fp.n_experts
     assert p24.pin_gguf is False
 
-    p32 = auto_plan(fp, HW_32GB_128RAM, preset="exact")
+    p32 = auto_plan(fp, HW_32GB_128RAM, preset="standard")
     assert p32.expert_tier == "gpu"
     assert p32.slots == fp.n_layers * fp.n_experts
-    # exact's full-backprop reserve pushes its activations to pinned RAM on 32 GB; fast keeps them on the GPU
+    # standard's full-backprop reserve pushes its activations to pinned RAM on 32 GB; fast keeps them on the GPU
     p32_fast = auto_plan(fp, HW_32GB_128RAM, preset="fast")
     assert p32_fast.act_device == "cuda"
     assert p32_fast.act_quant == "bf16"
@@ -119,15 +121,15 @@ def test_qwen4_scales_from_8gb_to_32gb():
 def test_inkling2_mini_presets_and_scaling():
     fp = _inkling2_mini_fp()
 
-    p8_exact = auto_plan(fp, HW_8GB_32RAM, preset="exact")
+    p8_standard = auto_plan(fp, HW_8GB_32RAM, preset="standard")
     p8_fast = auto_plan(fp, HW_8GB_32RAM, preset="fast")
-    assert p8_exact.bwd_topk_mass == 0 and p8_exact.fwd_topm == 0
+    assert p8_standard.bwd_topk_mass == 0 and p8_standard.fwd_topm == 0
     assert p8_fast.bwd_topk_mass == 48 and p8_fast.fwd_topm == 80 and p8_fast.train_topk == 6
     assert p8_fast.prefix_cache_layer == 0
     assert p8_fast.sel_bp == 1.0  # Looped architecture keeps sel_bp=1.0
-    assert p8_fast.est_tok_s > p8_exact.est_tok_s
+    assert p8_fast.est_tok_s > p8_standard.est_tok_s
 
-    p24 = auto_plan(fp, HW_24GB_64RAM, preset="exact")
+    p24 = auto_plan(fp, HW_24GB_64RAM, preset="standard")
     assert p24.expert_tier == "gpu"
     assert p24.slots == fp.n_layers * fp.n_experts
 
@@ -135,7 +137,7 @@ def test_inkling2_mini_presets_and_scaling():
 def test_qwen35_397b_nvme_tier_and_datacenter_gpu():
     fp = _qwen35_397b_fp()
 
-    p8 = auto_plan(fp, HW_8GB_32RAM, preset="exact")
+    p8 = auto_plan(fp, HW_8GB_32RAM, preset="standard")
     assert p8.expert_tier == "nvme"
     assert p8.dense_offload is True
     assert p8.host_cache_gb > 0
@@ -145,7 +147,7 @@ def test_qwen35_397b_nvme_tier_and_datacenter_gpu():
     assert p8_fast.prefix_cache_layer == 0
     assert p8_fast.est_tok_s > p8.est_tok_s
 
-    p80 = auto_plan(fp, HW_80GB_H100, preset="exact")
+    p80 = auto_plan(fp, HW_80GB_H100, preset="standard")
     assert p80.use_f16 is False  # Datacenter H100 has full-speed bf16
     assert p80.expert_tier == "pinned_ram"  # 256 GB RAM pins the entire 133 GiB GGUF
     assert p80.pin_gguf is True
@@ -153,7 +155,7 @@ def test_qwen35_397b_nvme_tier_and_datacenter_gpu():
     assert p80.slots > p8.slots * 10
 
 
-@pytest.mark.parametrize("preset", ["exact", "fast"])
+@pytest.mark.parametrize("preset", ["standard", "fast"])
 def test_format_plan_smoke(preset):
     fp = _qwen4_35b_fp()
     plan = auto_plan(fp, HW_8GB_32RAM, preset=preset)
@@ -177,17 +179,17 @@ def test_colab_l4_scaling():
 
     hw_l4 = HardwareProfile("NVIDIA L4", 22.5, 22.0, 53.0, 48.0, 8, 9, True, 60.5, 300.0, 24.0, 2.0)
 
-    p_q4 = auto_plan(_qwen4_35b_fp(), hw_l4, preset="exact")
+    p_q4 = auto_plan(_qwen4_35b_fp(), hw_l4, preset="standard")
     assert p_q4.expert_tier == "gpu"
-    assert p_q4.use_f16 is False  # exact preset keeps lossless native BF16 on sm_89
+    assert p_q4.use_f16 is False  # standard preset keeps lossless native BF16 on sm_89
     assert p_q4.ple_ram_resident is True
     assert p_q4.est_vram_gb <= hw_l4.vram_total_gb
 
-    p_ink = auto_plan(_inkling2_mini_fp(), hw_l4, preset="exact")
+    p_ink = auto_plan(_inkling2_mini_fp(), hw_l4, preset="standard")
     assert p_ink.expert_tier == "gpu"
     assert p_ink.est_vram_gb <= hw_l4.vram_total_gb
 
-    p_397 = auto_plan(_qwen35_397b_fp(), hw_l4, preset="exact")
+    p_397 = auto_plan(_qwen35_397b_fp(), hw_l4, preset="standard")
     assert p_397.expert_tier == "nvme"
     assert p_397.dense_offload is False
     assert p_397.host_cache_gb >= 20.0
@@ -252,14 +254,14 @@ def test_colab_t4_turing_plan():
     assert t4_f32 >= 30.0 and t4_dram >= 220.0 and t4_pcie <= 14.0
 
     hw_t4_hi = HardwareProfile("Tesla T4", 14.6, 14.4, 51.0, 46.0, 7, 5, False, t4_f32, t4_dram, t4_pcie, 1.6, tflops_f16=t4_f16)
-    p_q4 = auto_plan(_qwen4_35b_fp(), hw_t4_hi, preset="exact")
+    p_q4 = auto_plan(_qwen4_35b_fp(), hw_t4_hi, preset="standard")
     # Turing (sm_75) keeps BF16 activations for exponent range and always enables rowscale16 FP16-TC GEMMs
     assert p_q4.use_f16 is True
     assert p_q4.act_quant != "fp8"
     assert p_q4.expert_tier in ("pinned_ram", "page_cache")
     assert p_q4.est_vram_gb <= hw_t4_hi.vram_total_gb
 
-    p_ink = auto_plan(_inkling2_mini_fp(), hw_t4_hi, preset="exact")
+    p_ink = auto_plan(_inkling2_mini_fp(), hw_t4_hi, preset="standard")
     assert p_ink.use_f16 is True
     assert p_ink.act_quant != "fp8"
     assert p_ink.est_vram_gb <= hw_t4_hi.vram_total_gb
@@ -275,8 +277,8 @@ def test_colab_t4_turing_plan():
     p_turing_fast = auto_plan(_qwen4_35b_fp(), hw_t4_8cpu, preset="fast")
     p_ada_fast = auto_plan(_qwen4_35b_fp(), hw_ada_8cpu, preset="fast")
     assert p_turing_fast.est_tok_s < p_ada_fast.est_tok_s * 0.75
-    p_2cpu_nvme = auto_plan(_qwen4_35b_fp(), hw_t4_2cpu, preset="exact", tokens_per_step=8192)
-    p_8cpu_nvme = auto_plan(_qwen4_35b_fp(), hw_t4_8cpu, preset="exact", tokens_per_step=8192)
+    p_2cpu_nvme = auto_plan(_qwen4_35b_fp(), hw_t4_2cpu, preset="standard", tokens_per_step=8192)
+    p_8cpu_nvme = auto_plan(_qwen4_35b_fp(), hw_t4_8cpu, preset="standard", tokens_per_step=8192)
     assert p_2cpu_nvme.est_tok_s < p_8cpu_nvme.est_tok_s * 0.85
 
 
@@ -285,34 +287,38 @@ def test_max_ram_gb_flag_and_env_cap(monkeypatch):
     fp_397 = _qwen35_397b_fp()
 
     # Without cap on 64 GB RAM, Qwen4 pins experts and keeps PLE in RAM
-    p_uncapped = auto_plan(fp_q4, HW_16GB_64RAM, preset="exact")
+    p_uncapped = auto_plan(fp_q4, HW_16GB_64RAM, preset="standard")
     assert p_uncapped.expert_tier == "pinned_ram"
     assert p_uncapped.ple_ram_resident is True
 
-    # Explicit max_ram_gb=10 forces NVMe tier with bounded host_cache_gb and disk PLE
-    p_tight = auto_plan(fp_q4, HW_16GB_64RAM, preset="exact", max_ram_gb=10.0)
+    # max_ram_gb=10 still holds the experts that do not fit on the GPU; a cap below that forces the NVMe tier
+    p_split = auto_plan(fp_q4, HW_16GB_64RAM, preset="standard", max_ram_gb=10.0)
+    assert p_split.expert_tier == "split" and p_split.pin_gguf is False
+    assert 0 < p_split.host_cache_gb < fp_q4.expert_bytes / GiB - p_split.slots * fp_q4.slot_bytes / GiB + 3
+    assert p_split.est_ram_gb <= 10.0
+    p_tight = auto_plan(fp_q4, HW_16GB_64RAM, preset="standard", max_ram_gb=6.0)
     assert p_tight.expert_tier == "nvme"
     assert p_tight.pin_gguf is False
     assert p_tight.ple_ram_resident is False
-    assert p_tight.est_ram_gb <= 10.0
+    assert p_tight.ram_overcommit_gb() <= 0.25
 
     # Very tight cap scales host_cache_gb below the old 2.0 GB floor
-    p_tiny = auto_plan(fp_397, HW_8GB_32RAM, preset="exact", max_ram_gb=9.0)
+    p_tiny = auto_plan(fp_397, HW_8GB_32RAM, preset="standard", max_ram_gb=9.0)
     assert p_tiny.expert_tier == "nvme"
     assert p_tiny.host_cache_gb < 2.0
 
     # RUSKIN_MAX_RAM_GB env var applies when max_ram_gb is unset, and explicit kwarg overrides it
-    monkeypatch.setenv("RUSKIN_MAX_RAM_GB", "10")
-    p_env = auto_plan(fp_q4, HW_16GB_64RAM, preset="exact")
+    monkeypatch.setenv("RUSKIN_MAX_RAM_GB", "6")
+    p_env = auto_plan(fp_q4, HW_16GB_64RAM, preset="standard")
     assert p_env.expert_tier == "nvme"
-    assert p_env.est_ram_gb <= 10.0
+    assert p_env.ram_overcommit_gb() <= 0.25
 
-    p_override = auto_plan(fp_q4, HW_16GB_64RAM, preset="exact", max_ram_gb=50.0)
+    p_override = auto_plan(fp_q4, HW_16GB_64RAM, preset="standard", max_ram_gb=50.0)
     assert p_override.expert_tier == "pinned_ram"
 
     # Blank env var (e.g. unset Compose variable) is safely ignored
     monkeypatch.setenv("RUSKIN_MAX_RAM_GB", "")
-    p_blank = auto_plan(fp_q4, HW_16GB_64RAM, preset="exact")
+    p_blank = auto_plan(fp_q4, HW_16GB_64RAM, preset="standard")
     assert p_blank.expert_tier == "pinned_ram"
 
 
@@ -338,7 +344,7 @@ def test_mixed_quant_padded_pool_prevents_l4_inkling2_oom():
         n_shards=1,
     )
     hw_l4 = HardwareProfile("NVIDIA L4", 22.03, 21.84, 53.0, 50.8, 8, 9, False, 71.9, 230.3, 12.25, 3.59, tflops_f16=81.7)
-    for preset in ("exact", "fast"):
+    for preset in ("standard", "fast"):
         plan = auto_plan(fp_mixed, hw_l4, preset=preset)
         assert plan.act_device == "cpu"
         assert plan.tokens_per_micro == 2048
@@ -464,45 +470,45 @@ def _qfn_fp() -> ModelFootprint:
 
 def test_plans_fit_the_ram_budget_or_say_how_many_tokens_would():
     fp = _qfn_fp()
-    fits = auto_plan(fp, HW_8GB_32RAM, preset="exact", max_ram_gb=18)
+    fits = auto_plan(fp, HW_8GB_32RAM, preset="standard", max_ram_gb=18)
     assert fits.ram_budget_gb == 18 and fits.ram_overcommit_gb() <= 0.25
     # an explicit step past the budget (activations are stashed for the whole step) is returned flagged, not silently
-    big = auto_plan(fp, HW_8GB_32RAM, preset="exact", max_ram_gb=18, tokens_per_step=65536)
+    big = auto_plan(fp, HW_8GB_32RAM, preset="standard", max_ram_gb=18, tokens_per_step=65536)
     assert big.ram_overcommit_gb() > 0.25 and big.est_act_ram_gb > 0
     fit = big.max_fitting_tokens_per_step()
     assert 16384 <= fit < 65536
-    assert auto_plan(fp, HW_8GB_32RAM, preset="exact", max_ram_gb=18, tokens_per_step=fit).ram_overcommit_gb() <= 0.25
+    assert auto_plan(fp, HW_8GB_32RAM, preset="standard", max_ram_gb=18, tokens_per_step=fit).ram_overcommit_gb() <= 0.25
 
 
 def test_6gb_vram_and_inkling2_micro_and_page_cache_ux():
     from ruskin.planner import format_plan_summary
 
     # 6 GB VRAM cap selects micro=1024, moe_chunk=4096, and fits within 6.05 GiB
-    p6_q4 = auto_plan(_qwen4_35b_fp(), HW_8GB_32RAM, preset="exact", max_vram_gb=6.0)
+    p6_q4 = auto_plan(_qwen4_35b_fp(), HW_8GB_32RAM, preset="standard", max_vram_gb=6.0)
     assert p6_q4.tokens_per_micro == 1024
     assert p6_q4.moe_chunk == 4096
     assert p6_q4.est_vram_gb <= 6.05
     assert p6_q4.use_f16 is False
 
     # Inkling 2 Mini on 8 GB card defaults to micro=2048 (prevents O(T^2) SDPA OOM)
-    p8_ink = auto_plan(_inkling2_mini_fp(), HW_8GB_32RAM, preset="exact")
+    p8_ink = auto_plan(_inkling2_mini_fp(), HW_8GB_32RAM, preset="standard")
     assert p8_ink.tokens_per_micro == 2048
 
     # Tight RAM automatically steps down tokens_per_step instead of crashing when unset
-    p_tight_qfn = auto_plan(_qfn_fp(), HW_8GB_32RAM, preset="exact", max_ram_gb=10.0)
+    p_tight_qfn = auto_plan(_qfn_fp(), HW_8GB_32RAM, preset="standard", max_ram_gb=10.0)
     assert p_tight_qfn.ram_overcommit_gb() <= 0.25
     assert p_tight_qfn.tokens_per_step in (4096, 8192)
 
     # page_cache tier separately tracks reclaimable OS page cache
-    p_pgc = auto_plan(_qwen4_35b_fp(), HW_8GB_32RAM, preset="exact", max_ram_gb=22.0)
+    p_pgc = auto_plan(_qwen4_35b_fp(), HW_8GB_32RAM, preset="standard", max_ram_gb=22.0)
     if p_pgc.expert_tier == "page_cache":
         assert p_pgc.est_page_cache_gb > 10.0
 
     # format_plan_summary prints header once and includes both active presets
-    plans = [auto_plan(_qwen4_35b_fp(), HW_8GB_32RAM, preset=pr) for pr in ("exact", "fast")]
+    plans = [auto_plan(_qwen4_35b_fp(), HW_8GB_32RAM, preset=pr) for pr in ("standard", "fast")]
     summary = format_plan_summary(_qwen4_35b_fp(), HW_8GB_32RAM, plans)
     assert summary.count("Hardware :") == 1
-    assert "exact" in summary and "fast" in summary and "turbo" not in summary
+    assert "standard" in summary and "fast" in summary and "turbo" not in summary
     assert "Placement :" in summary
 
 
@@ -523,8 +529,8 @@ def test_precision_rule_planner_wiring():
     assert p_fast.use_f16 is (s > 1.1)
     p_slow = auto_plan(fp, HW_8GB_32RAM, preset="fast", f16_probe=probe(s))  # wall-clock tie -> BF16
     assert p_slow.use_f16 is False
-    # exact never considers fp16-acc on Ampere+, probe or not
-    assert auto_plan(fp, HW_8GB_32RAM, preset="exact", f16_probe=probe(1.0)).use_f16 is False
+    # standard never considers fp16-acc on Ampere+, probe or not
+    assert auto_plan(fp, HW_8GB_32RAM, preset="standard", f16_probe=probe(1.0)).use_f16 is False
 
 
 def test_bench_rates_converted_to_gib():
@@ -538,14 +544,14 @@ def test_bench_rates_converted_to_gib():
     assert bench_rates_gib(cur) == cur
 
 
-def test_exact_reserves_more_vram_than_fast_on_8gb():
-    """Full backprop (exact, sel_bp=1) OOMed on Qwen4 at 16k tokens with fast's
-    reserve; the planner must reserve more for exact and give it fewer expert slots."""
+def test_standard_reserves_more_vram_than_fast_on_8gb():
+    """Full backprop (standard, sel_bp=1) OOMed on Qwen4 at 16k tokens with fast's
+    reserve; the planner must reserve more for standard and give it fewer expert slots."""
     fp = _qwen4_35b_fp()
-    exact = auto_plan(fp, HW_8GB_32RAM, preset="exact", tokens_per_step=16384)
+    std = auto_plan(fp, HW_8GB_32RAM, preset="standard", tokens_per_step=16384)
     fast = auto_plan(fp, HW_8GB_32RAM, preset="fast", tokens_per_step=16384)
-    assert exact.reserve_gb >= fast.reserve_gb + 0.5
-    assert exact.slots < fast.slots
+    assert std.reserve_gb >= fast.reserve_gb + 0.5
+    assert std.slots < fast.slots
 
 
 def test_colab_l4_qwen4_fast_avoids_unnecessary_pin_gguf_and_clamps_micro():
@@ -564,12 +570,37 @@ def test_colab_l4_qwen4_fast_avoids_unnecessary_pin_gguf_and_clamps_micro():
         head_bytes=int(0.39 * GiB), ple_bytes=int(10.73 * GiB),
         slot_bytes=int(16.25 * GiB // 10240), n_shards=2, expert_qtype=23,
     )
-    p_exact = auto_plan(fp, hw_l4, preset="exact")
+    p_standard = auto_plan(fp, hw_l4, preset="standard")
     p_fast = auto_plan(fp, hw_l4, preset="fast")
-    assert p_exact.tokens_per_micro <= p_exact.tokens_per_step
-    assert p_exact.expert_tier == "gpu"
-    assert p_exact.pin_gguf is False
+    assert p_standard.tokens_per_micro <= p_standard.tokens_per_step
+    assert p_standard.expert_tier == "gpu"
+    assert p_standard.pin_gguf is False
     assert p_fast.tokens_per_micro <= p_fast.tokens_per_step
     assert p_fast.pin_gguf is False
     assert p_fast.ple_ram_resident is True
-    assert p_fast.est_tok_s > p_exact.est_tok_s
+    assert p_fast.est_tok_s > p_standard.est_tok_s
+
+
+def test_nvme_plan_does_not_trade_expert_cache_for_lossless_activations():
+    """Qwen4 standard on an RTX 4060 Laptop with 22.6 GiB of RAM free (measured): keeping bf16 activations in RAM leaves a
+    4 GiB expert cache and 20 GiB/step of NVMe reads (408 tok/s); int4 activations leave 12 GiB (654 tok/s). The simulated
+    drive used to read arbitrarily far ahead, which made both look equal and flipped the plan with the free RAM."""
+    fp = dataclasses.replace(
+        _qwen4_35b_fp(), total_bytes=int(29.84 * GiB), expert_bytes=int(16.25 * GiB), expert_shard_bytes=int(19.1 * GiB),
+        dense_bytes=int(1.58 * GiB), head_bytes=int(0.39 * GiB), ple_bytes=int(10.73 * GiB), slot_bytes=1703936,
+    )
+    plans = []
+    for avail in (16.0, 18.0, 20.0, 21.0, 22.0, 22.6):
+        hw = HardwareProfile("NVIDIA GeForce RTX 4060 Laptop GPU", 7.62, 7.5, 30.6, avail, 8, 9, True, 29.4, 212.2, 12.35, 2.08,
+                             tflops_f16=58.3, page_copy_gbs=12.35, launch_us=6.7, cpu_count=12)
+        plans.append(auto_plan(fp, hw, preset="standard", tokens_per_step=8192))
+    assert {(p.expert_tier, p.act_quant) for p in plans} == {("nvme", "int4")}
+    assert [p.host_cache_gb for p in plans] == sorted(p.host_cache_gb for p in plans)
+    assert [p.est_tok_s for p in plans] == sorted(p.est_tok_s for p in plans)
+
+
+def test_exact_is_still_accepted_as_the_old_name_of_standard():
+    """0.1.0 called the default preset ``exact``; its commands, saved runs and API callers must keep working."""
+    old, new = (auto_plan(_qwen4_35b_fp(), HW_8GB_32RAM, preset=p) for p in ("exact", "standard"))
+    assert old == new and old.preset == "standard"
+    assert "lossy" in format_plan_summary(_qwen4_35b_fp(), HW_8GB_32RAM, [new, auto_plan(_qwen4_35b_fp(), HW_8GB_32RAM, preset="fast")])

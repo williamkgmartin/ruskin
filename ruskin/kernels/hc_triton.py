@@ -55,7 +55,7 @@ def _group_rms_fwd(X, W, Y, R, D, G: tl.constexpr, eps, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _group_rms_bwd(X, W, R, GY, DX, D, G: tl.constexpr, eps, BLOCK: tl.constexpr):
+def _group_rms_bwd(X, W, GR, GY, DX, D, G: tl.constexpr, eps, BLOCK: tl.constexpr, ACC: tl.constexpr):
     pid = tl.program_id(0).to(tl.int64)
     row = pid // G
     grp = pid % G
@@ -67,7 +67,30 @@ def _group_rms_bwd(X, W, R, GY, DX, D, G: tl.constexpr, eps, BLOCK: tl.constexpr
     w = tl.load(W + off_w, mask=m, other=0.0).to(tl.float32)
     g = tl.load(GY + off_x, mask=m, other=0.0).to(tl.float32) * w
     dx = rms_bwd(x, g, D, eps)
+    if ACC:
+        dx += tl.load(GR + off_x, mask=m, other=0.0).to(tl.float32)
     tl.store(DX + off_x, dx.to(DX.dtype.element_ty), mask=m)
+
+
+@triton.jit
+def _hc_gate_mix_bwd_raw(X, W, R, GATE, GX, DRN, DGATE, D, HC: tl.constexpr, BLOCK: tl.constexpr):
+    """``_hc_gate_mix_bwd`` with the normed stream rebuilt from ``X`` exactly as ``_group_rms_fwd`` stores it."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    m = cols < D
+    g = tl.div_rn(tl.load(GX + row * D + cols, mask=m, other=0.0).to(tl.float32), HC * 1.0)
+    base = row * (HC * D)
+    for c in tl.static_range(HC):
+        off = base + c * D + cols
+        x = tl.load(X + off, mask=m, other=0.0).to(tl.float32)
+        w = tl.load(W + c * D + cols, mask=m, other=0.0).to(tl.float32)
+        r_val = (x * tl.load(R + row * HC + c) * w).to(X.dtype.element_ty).to(tl.float32)
+        gate_val = tl.load(GATE + off, mask=m, other=0.0).to(tl.float32)
+        sig, sig_neg = _sig2(gate_val)
+        drn = g * sig
+        dgate = drn * r_val * sig_neg
+        tl.store(DRN + off, drn.to(DRN.dtype.element_ty), mask=m)
+        tl.store(DGATE + off, dgate.to(DGATE.dtype.element_ty), mask=m)
 
 
 @triton.jit
@@ -189,7 +212,34 @@ class GroupedRMSNormFn(torch.autograd.Function):
         dx = torch.empty_like(xc)
         block, nw = _cfg(D)
         if rows:
-            _group_rms_bwd[(rows * num_groups,)](xc, wc, r, gyc, dx, D, num_groups, ctx.eps, BLOCK=block, num_warps=nw)
+            _group_rms_bwd[(rows * num_groups,)](xc, wc, gyc, gyc, dx, D, num_groups, ctx.eps, BLOCK=block,
+                                                    ACC=False, num_warps=nw)
+        return dx, None, None, None
+
+
+class ResidualGroupedRMSNormFn(torch.autograd.Function):
+    """``(x, grouped_rms_norm(x))`` for a stream that also bypasses the norm: the backward adds the bypass gradient
+    inside the norm's kernel (one rounding, one pass) instead of in a separate full-width add."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, w: torch.Tensor, eps: float, num_groups: int):
+        ctx.set_materialize_grads(False)
+        return x.view_as(x), GroupedRMSNormFn.forward(ctx, x, w, eps, num_groups)
+
+    @staticmethod
+    def backward(ctx, gr, gy):
+        if gy is None:
+            return gr, None, None, None
+        if gr is None:
+            return GroupedRMSNormFn.backward(ctx, gy)
+        xc, wc, _ = ctx.saved_tensors
+        W, G = xc.shape[-1], ctx.num_groups
+        rows = xc.numel() // W
+        dx = torch.empty_like(xc)
+        block, nw = _cfg(W // G)
+        if rows:
+            _group_rms_bwd[(rows * G,)](xc, wc, gr.contiguous(), gy.contiguous(), dx, W // G, G, ctx.eps, BLOCK=block,
+                                        ACC=True, num_warps=nw)
         return dx, None, None, None
 
 
@@ -228,8 +278,12 @@ class HCGateMixFn(torch.autograd.Function):
 
 
 class HCCombineFn(torch.autograd.Function):
+    """``grad_only``: the caller only runs the backward, so the output's value is not computed (it is ``r``'s).
+    ``into``: contiguous memory for the output, without autograd."""
+
     @staticmethod
-    def forward(ctx, r: torch.Tensor, y: torch.Tensor, s: torch.Tensor, hc_count: int):
+    def forward(ctx, r: torch.Tensor, y: torch.Tensor, s: torch.Tensor, hc_count: int, grad_only: bool = False,
+                into: torch.Tensor | None = None):
         rc = r.contiguous()
         yc = y.contiguous()
         sc = s.contiguous()
@@ -239,13 +293,14 @@ class HCCombineFn(torch.autograd.Function):
         if yc.numel() != rows * D or sc.numel() != rows * hc_count:
             raise ValueError(f"HCCombine: y {tuple(yc.shape)} / s {tuple(sc.shape)} do not match r {tuple(rc.shape)} "
                              f"with hc_count={hc_count}")
-        out = torch.empty_like(rc)
+        out = rc.view_as(rc) if grad_only else torch.empty_like(rc) if into is None else into.view(rc.shape)
         n = rows * hc_count
         alpha = torch.empty(3 * n, device=rc.device, dtype=torch.float32)
         block, nw = _cfg(D)
         if rows:
             _hc_alpha[(triton.cdiv(n, 1024),)](sc, alpha, n, hc_count, BLOCK=1024, num_warps=4)
-            _hc_combine_fwd[(rows,)](rc, yc, alpha, out, D, n, hc_count, BLOCK=block, num_warps=nw)
+            if not grad_only:
+                _hc_combine_fwd[(rows,)](rc, yc, alpha, out, D, n, hc_count, BLOCK=block, num_warps=nw)
         ctx.save_for_backward(yc, sc, alpha)
         ctx.hc_count = hc_count
         return out
@@ -264,4 +319,4 @@ class HCCombineFn(torch.autograd.Function):
         if rows:
             _hc_combine_bwd[(rows,)](yc, alpha, goc, dy, ds, D, rows * hc_count, hc_count, BLOCK=block,
                                      num_warps=nw)
-        return gout, dy, ds, None
+        return gout, dy, ds, None, None, None
