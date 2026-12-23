@@ -56,6 +56,8 @@ Two things to know:
 
 - Qwen4's linear-attention input is one matrix in the GGUF and two in Unsloth. We tie the two LoRA A matrices so both engines train
   the same adapter and one evaluator can score it.
+- Unsloth's layer-major mode was available but had nothing to do: it saves transfers when a step is split into several micro-batches,
+  and here each step is one batch, so every offloaded layer already moves only once per pass.
 - Unsloth reads part of a large lookup table from disk at each step, and every run here starts with an empty page cache. It tends to
   speed up as the table gets cached, so a longer run would narrow the gap: at its final speed Ruskin is about 1.5× (4-bit) and 1.6×
   (8-bit) faster per step. `log.jsonl` has every step. In a 24-step 4-bit test with the table already in memory, Unsloth reached
