@@ -30,7 +30,7 @@ READ_S = 1.5  # keep reading at least this long, so a fast drive's rate is not a
 MIN_BYTES = 1 << 30  # ...and at least this much...
 MAX_S = 5.0  # ...but stop here on a slow drive
 RAND_S = 0.5
-MISS_FRACTION = 0.6  # share of a layer's experts one pass reads (as in a Qwen4 `exact` run with a 4 GiB host cache)
+MISS_FRACTION = 0.6  # share of a layer's experts one pass reads (as in a Qwen4 `standard` run with a 4 GiB host cache)
 MIN_EXPERT_BYTES = 256 << 20  # smaller models have nothing worth streaming
 
 

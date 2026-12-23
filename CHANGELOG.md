@@ -9,6 +9,10 @@ All notable changes to **Ruskin** (`ruskin`) are documented in this file.
 - `ruskin[serve]` extra that installs the companion **RuskInfer** (`ruskinfer`) package.
 
 ### Changed
+- **`--preset exact` is now `--preset standard`.** The preset trains every layer and every routed expert, but it may store activations rounded (`fp8`/`int4`) when memory is short, so the old name promised too much. `exact` still works as an alias, including for saved runs and `--resume`. `ruskin plan` now says when stored activations are lossy.
+- Faster Qwen4-35B-A3B training on both the GPU-resident and streamed tiers: no hidden host syncs in the forward pass, packed micro-batches, saved gate/up products where memory allows, and an expert kernel that decodes blocks on demand.
+- The first `plan`, `train` or `sample` of an MoE model times about 2 s of reads on its own file, so NVMe plans use the drive's real speed. `ruskin bench --disk-file` repeats the measurement.
+- Pinned host buffers no longer request transparent huge pages by default, which stalled start-up when free RAM was fragmented. `RUSKIN_HUGE_PAGES=1` turns them back on.
 - `torch` is pinned to `>=2.14,<2.15`, the tested range.
 - `ruskin serve` install hints point to `pip install ruskinfer` / `ruskinfer[accel]` from PyPI instead of a source build from git.
 - `--prefix-cache-layer` is now marked **experimental**: it prints a notice when used and is no longer documented in the README. In fixed-time tests on Qwen4-35B-A3B it reached higher eval loss than full-depth `--preset fast`.

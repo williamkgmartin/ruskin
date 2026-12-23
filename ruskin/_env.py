@@ -106,3 +106,8 @@ def read_cgroup_memory_bytes() -> tuple[int | None, int | None]:
     _consider(_read_cgroup_pair("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"))
     _consider(_read_cgroup_pair("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"))
     return best_lim, best_cur
+
+
+def resolve_preset(preset: str) -> str:
+    """``standard`` was called ``exact`` in 0.1.0; old commands and saved runs keep working."""
+    return "standard" if preset == "exact" else preset

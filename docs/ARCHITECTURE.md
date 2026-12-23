@@ -64,7 +64,7 @@ Forward compute runs on the GPU in the active compute precision (BF16 by default
 
 ### Empirical Quality & Cost Benchmark (Colab L4)
 
-To quantify whether lossy activation storage harms gradient quality or convergence, we benchmarked all four configurations on **Qwen4-35B-A3B (`UD-IQ4_XS`)** on a Google Colab L4 (`22.0 GiB` VRAM, `53.0 GiB` RAM, `sm_89`) with `--preset exact --no-f16` (pure BF16 matmuls, full routing, full backprop), `HuggingFaceH4/ultrachat_200k` (`1,963` train / `125` exact-routed eval examples, `max_len=1024`, `--truncate`), `50` optimizer steps (`398,081` tokens, `8,192` tok/step), and identical seeds/batches/plans (`10,240/10,240` experts in VRAM, `step-0 eval = 1.0357`). Reproduce with [`notebooks/colab_l4_act_quant_benchmark.ipynb`](../notebooks/colab_l4_act_quant_benchmark.ipynb).
+To quantify whether lossy activation storage harms gradient quality or convergence, we benchmarked all four configurations on **Qwen4-35B-A3B (`UD-IQ4_XS`)** on a Google Colab L4 (`22.0 GiB` VRAM, `53.0 GiB` RAM, `sm_89`) with `--preset standard --no-f16` (pure BF16 matmuls, full routing, full backprop), `HuggingFaceH4/ultrachat_200k` (`1,963` train / `125` exact-routed eval examples, `max_len=1024`, `--truncate`), `50` optimizer steps (`398,081` tokens, `8,192` tok/step), and identical seeds/batches/plans (`10,240/10,240` experts in VRAM, `step-0 eval = 1.0357`). Reproduce with [`notebooks/colab_l4_act_quant_benchmark.ipynb`](../notebooks/colab_l4_act_quant_benchmark.ipynb).
 
 | Arm | 1-Step Grad CosSim / Rel L2 *(vs BF16 no-rec)* | Steady `tok/s` | Eval Loss *(step 50)* | ΔEval *(vs BF16 rec)* | Token Mult. `k` | Final Weight CosSim | Pinned Act *(GiB)* | Host RSS *(GiB)* |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|

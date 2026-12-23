@@ -42,7 +42,7 @@ from .doctor import check_cuda_support, default_compute_dtype, parse_device
 from .export import export_gguf_lora, load_adapter_weights, save_adapter_weights
 from .gguf_file import GGUFModel
 from .hf_hub import resolve_model_path
-from ._env import env_bool, env_float, env_int
+from ._env import env_bool, env_float, env_int, resolve_preset
 from .kernels import f16 as f16_mod
 from .precision import load_probe, probe_key
 from .disk_probe import with_model_disk
@@ -180,7 +180,7 @@ class TrainConfig:
     data: str
     out: str
     eval_data: str = ""
-    preset: str = "exact"
+    preset: str = "standard"
     thinking: bool = False
     layers: int = 0
     steps: int = 0
@@ -266,7 +266,7 @@ def _extra_step_reserve_gb(
     if extra_toks <= 0:
         return 0.0
     # Live layer-boundary activations/grads + MoE/allocator drift proportional to tail token excess. Peak VRAM
-    # grows ~1.6x faster per token under full backprop (Qwen4 exact vs fast: 2.15 vs 1.38 GiB per 16k tokens).
+    # grows ~1.6x faster per token under full backprop (Qwen4 standard vs fast: 2.15 vs 1.38 GiB per 16k tokens).
     bwd_scale = 1.0 + 0.6 * max(0.0, min(1.0, sel_bp) - 0.5)
     extra_bytes = extra_toks * (10 * stream_dim + 4 * hidden) * 1.25 * bwd_scale
     extra_gb = extra_bytes / (1 << 30)
@@ -523,14 +523,15 @@ def _load_examples(cfg: TrainConfig, tok):
 
 
 def _validate_train_config(cfg: TrainConfig) -> None:
+    cfg.preset = resolve_preset(cfg.preset)
     if cfg.preset == "turbo":
         raise ValueError(
             "Preset 'turbo' (upper-half suffix-only training) was retired because full-depth '--preset fast' "
             "reaches lower loss faster in wall-clock time. Use '--preset fast' instead "
             "(or pass '--preset fast --prefix-cache-layer <N>' to explicitly freeze lower layers)."
         )
-    if cfg.preset not in ("exact", "fast"):
-        raise ValueError(f"Unknown preset {cfg.preset!r}; expected 'exact' or 'fast'.")
+    if cfg.preset not in ("standard", "fast"):
+        raise ValueError(f"Unknown preset {cfg.preset!r}; expected 'standard' or 'fast'.")
     if cfg.rank < 1:
         raise ValueError(f"--rank must be >= 1, got {cfg.rank}")
     if cfg.alpha < 0:
@@ -600,7 +601,7 @@ def run_train(cfg: TrainConfig) -> dict:
     g = GGUFModel(resolved_model)
     fingerprint = _run_fingerprint(cfg, g)
     if ckpt is not None and "fingerprint" in ckpt and not cfg.force:
-        prev_fp = ckpt["fingerprint"]
+        prev_fp = {**ckpt["fingerprint"], "preset": resolve_preset(ckpt["fingerprint"].get("preset", ""))}
         diffs = [k for k in fingerprint if prev_fp.get(k) != fingerprint[k]]
         if diffs:
             detail = "; ".join(f"{k}: checkpoint={prev_fp.get(k)!r} vs current={fingerprint[k]!r}" for k in diffs)

@@ -19,8 +19,8 @@
   # Fast preset (auto-exports adapter.gguf on finish)
   ruskin train --model unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS --data train.jsonl --preset fast --out runs/qwen4
 
-  # Lossless exact + top-8 routed experts (auto-exports compact adapter_sparse.gguf for RuskInfer)
-  ruskin train --model unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS --data train.jsonl --preset exact --expert-lora-k 8 --out runs/qwen4_exp
+  # Standard preset + top-8 routed experts (auto-exports compact adapter_sparse.gguf for RuskInfer)
+  ruskin train --model unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS --data train.jsonl --preset standard --expert-lora-k 8 --out runs/qwen4_exp
   ```
 
 ---
@@ -36,7 +36,7 @@
 - **Recommended command**:
   ```bash
   # Auto-exports compact adapter_sparse.gguf (with .lora_map for RuskInfer)
-  ruskin train --model unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_XL --data train.jsonl --preset exact --expert-lora-k 8 --out runs/inkling2
+  ruskin train --model unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_XL --data train.jsonl --preset standard --expert-lora-k 8 --out runs/inkling2
   ```
 
 ---

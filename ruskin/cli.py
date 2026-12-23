@@ -15,6 +15,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 
 from . import __version__
+from ._env import resolve_preset
 
 
 def _cmd_plan(args) -> None:
@@ -32,7 +33,7 @@ def _cmd_plan(args) -> None:
     layers = list(range(args.layers)) if args.layers else None
     hw = with_model_disk(hw, g, layers)
     fp = inspect_gguf(g, layers)
-    presets = ("exact", "fast") if args.preset == "all" else (args.preset,)
+    presets = ("standard", "fast") if args.preset == "all" else (args.preset,)
     from .precision import load_probe, probe_key
     plans = [
         auto_plan(fp, hw, preset=p, max_ram_gb=args.max_ram_gb, max_vram_gb=args.max_vram_gb,
@@ -50,7 +51,7 @@ def _cmd_plan(args) -> None:
         return
     print(format_plan_summary(fp, hw, plans))
     st = Style()
-    chosen_preset = "exact" if args.preset == "all" else args.preset
+    chosen_preset = "standard" if args.preset == "all" else args.preset
     print()
     print(st.hint("Next:", f"ruskin train --model {args.model} --data <dataset.jsonl> --preset {chosen_preset} --out runs/my_run"))
 
@@ -881,7 +882,7 @@ def main(argv: list[str] | None = None) -> None:
     # plan
     p_plan = sub.add_parser("plan", help="Inspect a GGUF and show auto-tuned training plans for this machine")
     p_plan.add_argument("model", help="Path to GGUF (shard 1) or hf:<repo>:<quant>")
-    p_plan.add_argument("--preset", default="all", choices=["all", "exact", "fast"])
+    p_plan.add_argument("--preset", default="all", type=resolve_preset, choices=["all", "standard", "fast"])
     p_plan.add_argument("--device", default="cuda", help="CUDA device (e.g. cuda:0, cuda:1)")
     p_plan.add_argument("--max-ram-gb", type=float, default=0.0,
                         help="Cap planner system RAM budget in GiB (0 = auto; env: RUSKIN_MAX_RAM_GB)")
@@ -909,8 +910,8 @@ def main(argv: list[str] | None = None) -> None:
     g_io.add_argument("--truncate", action="store_true", help="Truncate examples longer than --max-len instead of dropping them")
 
     g_tr = p_tr.add_argument_group("Training")
-    g_tr.add_argument("--preset", default="exact", choices=["exact", "fast"],
-                      help="exact (lossless QLoRA), fast (near-lossless, ~1.5-2.4x faster)")
+    g_tr.add_argument("--preset", default="standard", type=resolve_preset, choices=["standard", "fast"],
+                      help="standard (every routed expert, every layer) or fast (fewer experts per token: more tok/s, less precise training)")
     g_tr.add_argument("--steps", type=int, default=0, help="Optimizer steps (default: 1 epoch unless --epochs set)")
     g_tr.add_argument("--time-budget-min", type=float, default=0.0,
                       help="Stop after N minutes of wall time (load and prefix build count, eval does not); "
@@ -1013,7 +1014,7 @@ def main(argv: list[str] | None = None) -> None:
     p_pp.add_argument("--data", required=True, help="Training JSONL/Parquet or hf:<dataset>")
     p_pp.add_argument("--eval-data", default="", help="Held-out eval set (recommended)")
     p_pp.add_argument("--preset", default="fast", choices=["fast"],
-                      help="Preset to probe (k is cached per model + preset; exact always uses BF16)")
+                      help="Preset to probe (k is cached per model + preset; standard always uses BF16)")
     p_pp.add_argument("--steps", type=int, default=30, help="Steps per arm (default: 30)")
     p_pp.add_argument("--eval-every", type=int, default=5, help="Eval interval; needs >= 2 evals after step 0 (default: 5)")
     p_pp.add_argument("--eval-n", type=int, default=64)

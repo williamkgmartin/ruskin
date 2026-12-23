@@ -124,7 +124,7 @@ def test_qwen35moe_gguf_parse_plan_and_export_cpu(tmp_path: Path):
 
     fp = inspect_gguf(g)
     hw_ampere = HardwareProfile("NVIDIA RTX A6000", 48.0, 46.0, 64.0, 56.0, 8, 6, False, 150.0, 768.0, 24.0, 3.5)
-    plan = auto_plan(fp, hw_ampere, preset="exact")
+    plan = auto_plan(fp, hw_ampere, preset="standard")
     assert plan.act_quant != "fp8"  # Ampere sm_86 must never auto-select fp8
     est_s, est_disk = estimate_run(fp, plan, total_steps=10, tokens_per_step=4096)
     assert est_s > 0 and est_disk >= 0

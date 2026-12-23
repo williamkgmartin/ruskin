@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass
 import psutil
 import torch
 
-from ._env import cache_dir, env_float, read_cgroup_memory_bytes
+from ._env import cache_dir, env_float, read_cgroup_memory_bytes, resolve_preset
 from .gguf_file import GGUFModel
 from .precision import choose_f16
 from .runtime.streaming import split_host_slots
@@ -403,7 +403,7 @@ class TrainingPlan:
     moe_chunk: int
     ple_ram_resident: bool
     ple_cache_mb: int
-    # Preset approximation knobs (all 0 / 1.0 in "exact" preset)
+    # Preset approximation knobs (all 0 / 1.0 in "standard" preset)
     bwd_topk_mass: int = 0
     fwd_topm: int = 0
     train_topk: int = 0
@@ -966,7 +966,7 @@ def _estimate_reserve_gb(
 ) -> float:
     """Estimate transient GPU workspace + allocator cushion needed beyond fixed weights, pool, and saved acts.
 
-    ``sel_bp`` is the fraction of tokens that backpropagate: full backprop (exact) keeps more step-wide
+    ``sel_bp`` is the fraction of tokens that backpropagate: full backprop (standard) keeps more step-wide
     gradient tensors live than fast/turbo's sel_bp=0.5."""
     H = fp.hidden
     S_dim = fp.stream_dim
@@ -976,7 +976,7 @@ def _estimate_reserve_gb(
     live_step_b = 5.0 * tokens_per_step * S_dim * 2.0
     # 1b. Full backprop runs the FFN/hyper-connection backward over the whole step (model.py full-G path): more
     #     step-wide [T, stream] grads live at once than under sel_bp=0.5. Calibrated on Qwen4-35B, RTX 4060 Laptop,
-    #     16k tok/step: exact OOMed at 3.20 GiB total reserve on an 18.2k-token step, ran at 3.96 (peak 6.53 GiB)
+    #     16k tok/step: standard OOMed at 3.20 GiB total reserve on an 18.2k-token step, ran at 3.96 (peak 6.53 GiB)
     #     and at 4.54 (peak 5.95 GiB); this term puts it at ~3.9.
     live_step_b += 4.6 * max(0.0, sel_bp - 0.5) * tokens_per_step * S_dim * 2.0
     # 2. Single-microbatch autograd scratch (GDN/Attn q,k,v,z,o + intermediates)
@@ -1006,7 +1006,7 @@ def _estimate_reserve_gb(
     min_floor = 1.55 if vram_budget <= 6.5 else 2.0 if vram_budget <= 9.0 else 2.5 if vram_budget <= 17.0 else (3.4 if sel_bp > 0.5 else 3.0)
     if H >= 3072:
         min_floor = max(min_floor, 3.2 if vram_budget > 6.5 else 2.4)
-    # the cap keeps room for the expert pool; at 0.45 it cut exact's full-backprop reserve below what it needs
+    # the cap keeps room for the expert pool; at 0.45 it cut standard's full-backprop reserve below what it needs
     return round(max(min_floor, min(reserve, vram_budget * 0.55)), 2)
 
 
@@ -1014,7 +1014,7 @@ def auto_plan(
     fp: ModelFootprint,
     hw: HardwareProfile,
     *,
-    preset: str = "exact",
+    preset: str = "standard",
     max_ram_gb: float = 0.0,
     max_vram_gb: float = 0.0,
     tokens_per_step: int = 0,
@@ -1028,14 +1028,15 @@ def auto_plan(
     ``f16_probe`` is the cached ``ruskin precision-probe`` result for this model + preset (see ``precision.py``);
     ``horizon_tokens`` is the planned run length in train tokens, used to read the probe's k at the right point.
     """
+    preset = resolve_preset(preset)
     if preset == "turbo":
         raise ValueError(
             "Preset 'turbo' (upper-half suffix-only training) was retired because full-depth '--preset fast' "
             "reaches lower loss faster in wall-clock time. Use '--preset fast' instead "
             "(or pass '--preset fast --prefix-cache-layer <N>' to explicitly freeze lower layers)."
         )
-    if preset not in ("exact", "fast"):
-        raise ValueError(f"Unknown preset {preset!r}; expected 'exact' or 'fast'.")
+    if preset not in ("standard", "fast"):
+        raise ValueError(f"Unknown preset {preset!r}; expected 'standard' or 'fast'.")
     dims = _resolved_arch_dims(fp)
 
     # 1. Preset approximation knobs
@@ -1081,14 +1082,14 @@ def auto_plan(
 
     # Precision policy:
     # - Turing (sm_75, cc < 8.0) lacks native BF16 Tensor Cores: always use rowscale16 + FP16-in/FP32-acc (use_f16=True).
-    # - Ampere+ (cc >= 8.0) in `--preset exact`: always use native BF16 with FP32 accumulation (use_f16=False) for
+    # - Ampere+ (cc >= 8.0) in `--preset standard`: always use native BF16 with FP32 accumulation (use_f16=False) for
     #   lossless numerical stability.
     # - Ampere+ consumer GPUs in `fast` / `turbo`: evaluate both BF16 (False) and FP16-acc (True) in simulate_step()
     #   and only enable FP16-acc when end-to-end throughput improves by >= 20% (avoids precision loss on I/O- or
     #   VRAM-BW-bound setups where FP16-acc yields <10% end-to-end gain).
     if hw.cc_major < 8:
         f16_candidates = (True,)
-    elif preset == "exact" or not hw.is_consumer_geforce:
+    elif preset == "standard" or not hw.is_consumer_geforce:
         f16_candidates = (False,)
     else:
         f16_candidates = (False, True)
@@ -1496,7 +1497,7 @@ def format_plan(fp: ModelFootprint, hw: HardwareProfile, plan: TrainingPlan) -> 
         f"  Step   : target ~{plan.tokens_per_step} tok/step (micro={plan.tokens_per_micro}, moe_chunk={plan.moe_chunk})"
         + (f" | prefix_cache=L{plan.prefix_cache_layer}" if plan.prefix_cache_layer else "")
         + (f" | bwd_topk={plan.bwd_topk_mass} fwd_topm={plan.fwd_topm} train_topk={plan.train_topk} sel_bp={plan.sel_bp}"
-           if plan.preset != "exact" else ""),
+           if plan.preset != "standard" else ""),
         f"  Est    : ~{plan.est_tok_s:.0f} tok/s (pipeline model; bottleneck={plan.bottleneck}"
         + (f", ~{plan.est_disk_gb_per_step:.0f} GiB/step NVMe)" if plan.est_disk_gb_per_step > 0 else ")"),
     ]
@@ -1516,10 +1517,12 @@ def format_plan_summary(fp: ModelFootprint, hw: HardwareProfile, plans: list[Tra
         prec = _precision_label(hw, p)
         nvme = f"~{p.est_disk_gb_per_step:.0f} GiB" if p.est_disk_gb_per_step > 0 else "0 GiB"
         notes = []
-        if p.preset == "exact":
-            notes.append("lossless")
+        if p.preset == "standard":
+            notes.append("full routing")
         elif p.preset == "fast":
-            notes.append("full-depth, near-lossless")
+            notes.append("full depth, fewer experts per token")
+        if p.act_quant != "bf16":
+            notes.append(f"{p.act_quant} stored activations (lossy)")
         if p.f16_speedup > 0 and p.f16_k > 0:
             notes.append(f"fp16-acc {p.f16_speedup:.2f}x vs 1.1*k={1.1 * p.f16_k:.2f}")
         if p.est_page_cache_gb > 0:

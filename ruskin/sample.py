@@ -108,7 +108,7 @@ def run_sample(
     layers = list(range(total_layers))
     hw = with_model_disk(detect_hardware(dev_idx), g, layers)
     fp = inspect_gguf(g, layers)
-    plan = auto_plan(fp, hw, preset="exact", max_ram_gb=max_ram_gb, max_vram_gb=max_vram_gb)
+    plan = auto_plan(fp, hw, preset="standard", max_ram_gb=max_ram_gb, max_vram_gb=max_vram_gb)
 
     compute_dtype = default_compute_dtype(dev_idx)
     if compute_dtype == torch.float16 or plan.use_f16:
