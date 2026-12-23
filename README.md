@@ -199,7 +199,7 @@ Qwen4-35B-A3B on ChemProt relation classification: 80 steps of about 7,400 token
 | | Ruskin `fast` | 12.1 min | 1,373 tok/s | 0.088 | 83.6% |
 | | Unsloth | 24.1 min | 609 tok/s | 0.085 | 84.2% |
 
-Ruskin `standard` finishes the same training **1.7× sooner in 4-bit and 1.8× sooner in 8-bit**. The loss and accuracy differences between it and Unsloth are within the spread between seeds, so read quality as a tie.
+Ruskin `standard` is **1.7× faster in 4-bit and 1.8× faster in 8-bit** over the whole run. The loss and accuracy differences between it and Unsloth are within the spread between seeds, so read quality as a tie.
 
 ¹ *Mean over seeds, from process start: model load, compilation, every step and saving adapters.*
 ² *Tokens divided by step time over steps 11–80.*
@@ -351,6 +351,7 @@ Ruskin builds on ideas and tooling from the open-source MoE and GGUF ecosystem:
 - **[FreeToken](https://github.com/FlashML-org/FreeToken)** — foundation for RuskInfer's low-VRAM MoE serving engine.
 - **[experts4bit-qlora](https://github.com/pjordanandrsn/experts4bit-qlora)** — earlier 4-bit MoE expert offloading system introducing layer-major execution.
 - **[llama.cpp / ggml](https://github.com/ggml-org/llama.cpp)** — GGUF container format, quantization layouts, and LoRA adapter specification.
+- **[Unsloth](https://github.com/unslothai/unsloth)** — efficient open-source fine-tuning, and the dynamic GGUF quants used in our examples and benchmarks.
 
 ## Documentation & Testing
 
