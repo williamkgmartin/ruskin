@@ -36,7 +36,7 @@ Hot LUTs (`IQ4`, `FP4` codebooks) are bit-packed into 64-bit integer registers; 
 1. **`gpu` (VRAM-resident)**: All active experts fit in the GPU pool (`slots == n_layers * n_experts`). Zero PCIe expert traffic after step 1.
 2. **`pinned_ram` (`--pin-gguf`)**: Page-locks expert GGUF shards via `cudaHostRegister` (`pinned.py`, skipping Qwen4's 10.7 GiB per-layer embedding (PLE) shard automatically) for asynchronous DMA onto the GPU copy stream.
 3. **`page_cache`**: Streams experts from the OS page cache through a pinned double-buffered staging ring using parallel C memcpy (`csrc/_copy.c`).
-4. **`nvme` (`HostTier`)**: When experts exceed host RAM (such as Qwen3.5-397B on 32 GB RAM), `HostTier` issues offset-sorted `O_DIRECT` reads into a hugepage-backed pinned host pool using raw Linux `io_uring` (`csrc/_io.c`) on `ext4`/`xfs`/`btrfs`, with automatic fallback to a persistent pthread `pread` pool on `ntfs3` or restricted containers.
+4. **`nvme` (`HostTier`)**: When experts exceed host RAM (such as Qwen3.5-397B on 32 GB RAM), `HostTier` issues offset-sorted `O_DIRECT` reads into a pinned host pool using raw Linux `io_uring` (`csrc/_io.c`) on `ext4`/`xfs`/`btrfs`, with automatic fallback to a persistent pthread `pread` pool on `ntfs3` or restricted containers.
 
 Dense weights (`DenseOffload`) and AdamW optimizer moments (`OffloadAdamW`) can also reside in pinned host RAM and stream on demand when VRAM is tight.
 

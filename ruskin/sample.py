@@ -12,6 +12,7 @@ from .doctor import check_cuda_support, default_compute_dtype, parse_device
 from .export import load_adapter_weights
 from .gguf_file import GGUFModel
 from .hf_hub import resolve_model_path
+from .disk_probe import with_model_disk
 from .planner import auto_plan, detect_hardware, inspect_gguf
 from .runtime.host_tier import HostTier
 from .runtime.streaming import StreamingExperts
@@ -105,7 +106,7 @@ def run_sample(
 
     total_layers = args.get("layers") or g.config.n_layers
     layers = list(range(total_layers))
-    hw = detect_hardware(dev_idx)
+    hw = with_model_disk(detect_hardware(dev_idx), g, layers)
     fp = inspect_gguf(g, layers)
     plan = auto_plan(fp, hw, preset="exact", max_ram_gb=max_ram_gb, max_vram_gb=max_vram_gb)
 
@@ -130,12 +131,13 @@ def run_sample(
             if str(L.layer) in sel["layers"]:
                 L.mlp.add_expert_lora(sel["layers"][str(L.layer)]["experts"], sel["rank"], alpha)
 
-    host = None
+    host, split = None, False
     if plan.host_cache_gb > 0:
         hsb = HostTier.compute_slot_bytes(g, layers)
+        split = plan.expert_tier == "split"
         host = HostTier(g, layers, n_slots=max(g.config.top_k * 2, int(plan.host_cache_gb * (1 << 30) // hsb)), threads=4)
 
-    provider = StreamingExperts(g, layers, n_slots=plan.slots, device=dev, host=host, pin_gguf=plan.pin_gguf)
+    provider = StreamingExperts(g, layers, n_slots=plan.slots, device=dev, host=host, pin_gguf=plan.pin_gguf, split=split)
     model.set_experts(provider)
 
     results: dict[str, str] = {}

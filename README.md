@@ -286,7 +286,7 @@ Fixed wall-clock races on UltraChat (same GGUF, `max_len=1024, r=16, α=32, lr=2
 | Command | Purpose |
 |---|---|
 | `ruskin doctor [--model ...]` | Check GPU, driver, `gcc`, `io_uring`, `O_DIRECT`, cgroup RAM, `ruskin-serve`, and disk space |
-| `ruskin bench [--disk-dir ...]` | Benchmark GPU TFLOPS, PCIe H2D, and disk read speed (cached for planner) |
+| `ruskin bench [--disk-file model.gguf]` | Benchmark GPU TFLOPS, PCIe H2D, and disk read speed (cached for planner). The first `plan`, `train` or `sample` of an MoE model also times ~2 s of reads on its own file; `--disk-file` repeats that measurement |
 | `ruskin plan <model>` | Inspect GGUF footprint and display auto-tuned `exact` and `fast` plans |
 | `ruskin precision-probe --model ... --data ...` | Compare BF16 vs. FP16-acc eval loss on consumer GeForce GPUs (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#4-precision-qlora-on-gguf-weights-ruskinkernelsf16py-ruskinprecisionpy)) |
 | `ruskin train --model ... --data ... --out ...` | Run QLoRA fine-tuning (auto-checkpoints every 25 steps, auto-exports GGUF LoRA) |

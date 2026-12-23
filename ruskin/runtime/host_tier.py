@@ -125,8 +125,23 @@ def _open_direct(path: str) -> int:
         return os.open(path, os.O_RDONLY)
 
 
+def expert_sources(g: GGUFModel, layers, fds: dict) -> dict:
+    """(layer, proj) -> (fd, file offset of expert 0, stride between experts, bytes per expert)."""
+    src = {}
+    for l in layers:
+        merged_gu = g.has(f"blk.{l}.ffn_gate_up_exps")
+        for proj in ("gate", "up", "down"):
+            merged = merged_gu and proj != "down"
+            t = g.tensors[f"blk.{l}.ffn_gate_up_exps.weight" if merged else f"blk.{l}.ffn_{proj}_exps.weight"]
+            stride = int(t.n_bytes) // int(t.shape[2])
+            per = stride // 2 if merged else stride
+            src[l, proj] = (fds[g.tensor_path[t.name]], int(t.data_offset) + (per if merged and proj == "up" else 0), stride, per)
+    return src
+
+
 class HostTier:
     working_set: set | None = None  # class default so partially-constructed instances (tests) behave as before
+    gpu_static: frozenset = frozenset()  # keys the GPU pool never evicts: their host copy is dead once uploaded
 
     @staticmethod
     def compute_slot_bytes(g: GGUFModel, layers) -> int:
@@ -147,24 +162,11 @@ class HostTier:
     def __init__(self, g: GGUFModel, layers, n_slots: int, threads: int = 8):
         self.path = g.path
         self.fds = {p: _open_direct(p) for p in g.shards}
-        self.src = {}  # (layer, proj) -> (fd, base_offset_of_expert0, expert_stride, nbytes)
+        self.src = expert_sources(g, layers, self.fds)
         region = [0, 0, 0]
-        for l in layers:
-            merged_gu = g.has(f"blk.{l}.ffn_gate_up_exps")
-            for j, proj in enumerate(("gate", "up", "down")):
-                if merged_gu and proj in ("gate", "up"):
-                    t = g.tensors[f"blk.{l}.ffn_gate_up_exps.weight"]
-                    stride = int(t.n_bytes) // int(t.shape[2])
-                    half = stride // 2
-                    base = int(t.data_offset) + (half if proj == "up" else 0)
-                    per = half
-                else:
-                    t = g.tensors[f"blk.{l}.ffn_{proj}_exps.weight"]
-                    per = int(t.n_bytes) // int(t.shape[2])
-                    stride = per
-                    base = int(t.data_offset)
-                self.src[l, proj] = (self.fds[g.tensor_path[t.name]], base, stride, per)
-                region[j] = max(region[j], (per + 2 * ALIGN - 1) // ALIGN * ALIGN)
+        for (_, proj), (_, _, _, per) in self.src.items():
+            j = ("gate", "up", "down").index(proj)
+            region[j] = max(region[j], (per + 2 * ALIGN - 1) // ALIGN * ALIGN)
         self.region_off = [0, region[0], region[0] + region[1]]
         self.slot_bytes = sum(region)
         self.n_slots = n_slots
@@ -281,13 +283,18 @@ class HostTier:
     def set_working_set(self, allowed: dict | None) -> None:
         """Install the fwd_topm working set ({layer: [experts]}); None disables stale-first eviction."""
         with self.lock:
-            if not allowed:
+            if not allowed and not self.gpu_static:
                 self.working_set = None
                 self.stale_q.clear()
                 return
-            self.working_set = {(l, e) for l, es in allowed.items() for e in es}
+            keys = {(l, e) for l, es in allowed.items() for e in es} if allowed else set(self._all_keys)
+            self.working_set = keys - self.gpu_static
             self.stale_q = collections.deque(
                 k for od in (self.cold, self.cold_gpu) for k in od if k not in self.working_set)
+
+    def set_gpu_static(self, keys, all_keys) -> None:
+        self.gpu_static, self._all_keys = frozenset(keys), all_keys
+        self.set_working_set(None)
 
     def _slot(self) -> int | None:
         if self.free:

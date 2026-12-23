@@ -33,8 +33,19 @@ def flag(name: str, bad: torch.Tensor) -> None:
 
 
 def nonfinite(name: str, t: torch.Tensor | None) -> None:
-    if ENABLED and t is not None and t.numel():
-        flag(name, ~torch.isfinite(t.float().abs().amax()))
+    nonfinite_many(name, (t,))
+
+
+def nonfinite_many(name: str, ts) -> None:
+    """``nonfinite`` over a list of tensors with one kernel per tensor instead of six (the inf-norm propagates NaN)."""
+    if not ENABLED:
+        return
+    groups: dict = {}
+    for t in ts:
+        if t is not None and t.numel():
+            groups.setdefault((t.device, t.dtype), []).append(t)
+    for g in groups.values():
+        flag(name, ~torch.isfinite(torch.stack(torch._foreach_norm(g, float("inf")))))
 
 
 def check() -> None:

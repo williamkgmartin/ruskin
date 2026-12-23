@@ -19,6 +19,7 @@ from . import __version__
 
 def _cmd_plan(args) -> None:
     from ._ui import Style
+    from .disk_probe import with_model_disk
     from .doctor import parse_device
     from .gguf_file import GGUFModel
     from .hf_hub import resolve_model_path
@@ -29,6 +30,7 @@ def _cmd_plan(args) -> None:
     g = GGUFModel(model_path)
     hw = detect_hardware(dev_idx)
     layers = list(range(args.layers)) if args.layers else None
+    hw = with_model_disk(hw, g, layers)
     fp = inspect_gguf(g, layers)
     presets = ("exact", "fast") if args.preset == "all" else (args.preset,)
     from .precision import load_probe, probe_key
@@ -268,6 +270,19 @@ def _is_virtual_fs(target_dir: Path) -> bool:
         except OSError:
             pass
     return False
+
+
+def _bench_model_disk(path: Path):
+    """The engine's own expert-read pattern on a MoE GGUF, re-measured and stored for the planner; None for other files."""
+    if path.suffix != ".gguf" or not path.is_file():
+        return None
+    from .disk_probe import disk_rate
+    from .gguf_file import GGUFModel
+    try:
+        g = GGUFModel(str(path))
+    except Exception:  # not a (first shard of a) readable GGUF: time it as a plain file
+        return None
+    return disk_rate(g, refresh=True)
 
 
 def _finalize_disk_gbs(
@@ -607,7 +622,13 @@ def _cmd_bench(args) -> None:
     disk_dir = (disk_file.parent if disk_file is not None else (Path(args.disk_dir).expanduser().resolve() if args.disk_dir else Path.cwd()))
     if not as_json:
         print_status("Benchmarking disk read throughput...")
-    disk_gbs, odirect_ok, disk_backend, disk_warn = _bench_disk_read_gbs(disk_dir, size_mb=args.disk_mb, disk_file=disk_file)
+    rate = _bench_model_disk(disk_file) if disk_file is not None else None
+    if rate is not None:
+        disk_gbs, odirect_ok, disk_backend, disk_warn = rate.gbs, rate.odirect_ok, rate.backend, ""
+        if rate.busy:
+            disk_warn = " [WARN: another process was using the drive; run again when it is idle]"
+    else:
+        disk_gbs, odirect_ok, disk_backend, disk_warn = _bench_disk_read_gbs(disk_dir, size_mb=args.disk_mb, disk_file=disk_file)
     if not as_json:
         clear_status()
     od_note = "" if odirect_ok else " [WARN: O_DIRECT unsupported here; buffered read may reflect RAM cache]"
@@ -1010,7 +1031,7 @@ def main(argv: list[str] | None = None) -> None:
     p_bn = sub.add_parser("bench", help="Benchmark GPU compute, PCIe H2D, and disk read speed (cached for planner)")
     p_bn.add_argument("--device", default="cuda", help="CUDA device (e.g. cuda:0, cuda:1)")
     p_bn.add_argument("--disk-dir", default="", help="Directory/filesystem to benchmark disk reads on (default: cwd)")
-    p_bn.add_argument("--disk-file", default="", help="Optional existing large file (e.g. GGUF) to benchmark cold reads directly")
+    p_bn.add_argument("--disk-file", default="", help="Existing large file to benchmark cold reads on; for an MoE GGUF this re-measures and stores the read speed its plans use")
     p_bn.add_argument("--disk-mb", type=int, default=512, help="Temporary file size in MiB for disk benchmark (default: 512)")
     p_bn.add_argument("--json", action="store_true", help="Emit benchmark results as JSON")
     p_bn.set_defaults(func=_cmd_bench)

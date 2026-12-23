@@ -155,6 +155,7 @@ def build_prefix_cache(g: GGUFModel, prefix_layer: int, cache_dir: Path, meta_ke
                   ple_cache_mb=ple_cache_mb, ple_ram_resident=ple_ram_resident)
     for L in model.layers:
         L.mlp.token_chunk = moe_chunk
+    del L  # it would keep the last layer, and through its provider the whole expert pool, alive past the cleanup below
     torch.cuda.synchronize()
     free, _ = torch.cuda.mem_get_info()
     slot_bytes = max(sum(g.expert_slices(l, p)[0].shape[1] for p in ("gate", "up", "down")) for l in layers)

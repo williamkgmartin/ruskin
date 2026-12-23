@@ -22,12 +22,17 @@ import psutil
 import torch
 
 from . import ggml
+from .arch import qwen4
+from .arch.layers import FLA_FUSED, _gpu_supports_fla
 from .arch.model import (
+    GU_KEEP_LAYERS,
+    TAPE_LAYERS,
     Model,
     Timer,
     layer_major_eval,
     layer_major_step,
     lm_loss,
+    loss_rows,
     load_lora_state,
     row_losses,
     save_lora_state,
@@ -37,13 +42,16 @@ from .doctor import check_cuda_support, default_compute_dtype, parse_device
 from .export import export_gguf_lora, load_adapter_weights, save_adapter_weights
 from .gguf_file import GGUFModel
 from .hf_hub import resolve_model_path
+from ._env import env_bool, env_float, env_int
 from .kernels import f16 as f16_mod
 from .precision import load_probe, probe_key
+from .disk_probe import with_model_disk
 from .planner import auto_plan, detect_hardware, estimate_run, format_duration, format_plan, inspect_gguf
 from .runtime.host_tier import HostTier
 from .runtime.offload_adam import OffloadAdamW
+from .runtime.packed import pack_micros
 from .runtime.prefix_cache import PrefixCacheReader, build_prefix_cache, make_indexed_step
-from .runtime.streaming import StreamingExperts
+from .runtime.streaming import StreamingExperts, split_host_slots
 from .select import select as select_experts, share as select_share
 
 
@@ -119,6 +127,11 @@ def head_argmax(model: Model, h: torch.Tensor, chunk: int = 16384, blocks=None) 
         better = v > best_v
         best_v, best_i = torch.where(better, v, best_v), torch.where(better, i + v0, best_i)
     return best_i
+
+
+PACK_MICROS = env_bool("PACK_MICROS", True)  # padding-free training rows where the model supports them
+PLE_ROWS_GB = env_float("PLE_ROWS_GB", 4.0)  # at most this much RAM for the dataset's own PLE table rows; 0 disables
+PACK_TOKENS = env_int("PACK_TOKENS", 4096)  # per packed row: longer ones save little time and raise peak VRAM
 
 
 def evaluate(model: Model, provider, examples, tokens_per_micro: int, pad_id: int, micro_cost: int = 256,
@@ -349,6 +362,28 @@ def _should_auto_pin_gguf(
     return shard_gb <= safe_pin_budget_gb
 
 
+def _spare_ram_layers(
+    n_layers: int,
+    layer_bytes: int,
+    act_bytes: int,
+    pending_bytes: int,
+    available_bytes: int,
+    reserve_bytes: int,
+    limit_bytes: int = 0,
+    own_bytes: int = 0,
+) -> int:
+    """Layers whose extra ``layer_bytes`` of saved results fit in spare RAM; they only save time, so when in doubt none.
+
+    ``act_bytes`` (the activation arena) and ``pending_bytes`` are still to be allocated. ``available_bytes`` counts page
+    cache as free. ``limit_bytes``: the tightest cgroup or user limit (0: none), of which this process already uses
+    ``own_bytes``. ``reserve_bytes`` of the machine, and 2 GiB below the limit, stay free."""
+    free = available_bytes - reserve_bytes
+    if limit_bytes > 0:
+        free = min(free, limit_bytes - own_bytes - (2 << 30))
+    free -= int(1.1 * act_bytes) + pending_bytes  # 1.1: PinnedArena's headroom
+    return max(0, min(n_layers, int(free // max(1, int(1.1 * layer_bytes)))))
+
+
 def _select_step_batch(
     train: list,
     order: list[int],
@@ -379,6 +414,14 @@ def _select_step_batch(
         tok_sum += ex_len
         pos += 1
     return batch_indices, pos
+
+
+def _peek_step_batch(train: list, order: list[int], pos: int, examples_per_step: int, max_step_tokens: int = 0) -> list[int]:
+    """The indices the next ``_select_step_batch`` call will return, without touching the RNG or ``order`` (both are
+    checkpointed); empty when that call would reshuffle first."""
+    if pos >= len(order) or (max_step_tokens <= 0 and pos + examples_per_step > len(order)):
+        return []
+    return _select_step_batch(train, order, pos, examples_per_step, max_step_tokens)[0]
 
 
 def _data_fingerprint(spec: str) -> str:
@@ -572,7 +615,7 @@ def run_train(cfg: TrainConfig) -> dict:
     out.mkdir(parents=True, exist_ok=True)
 
     total_layers = cfg.layers or g.config.n_layers
-    hw = detect_hardware(dev_idx)
+    hw = with_model_disk(detect_hardware(dev_idx), g, list(range(total_layers)))
     fp = inspect_gguf(g, list(range(total_layers)))
     # Planned run length in train tokens, so the precision rule reads the probe's k at the right horizon.
     train_tokens = sum(len(ids) for ids, _ in train)
@@ -797,10 +840,13 @@ def run_train(cfg: TrainConfig) -> dict:
         pin_gguf = True
         print(f"note: live VRAM fits {n_slots}/{max_slots} expert slots; auto-enabling pin_gguf=True for fast DMA streaming", flush=True)
 
-    host = None
+    host, split = None, False
     if host_cache_gb > 0:
         hsb = HostTier.compute_slot_bytes(g, layers)
-        host = HostTier(g, layers, n_slots=max(c.top_k * 2, int(host_cache_gb * (1 << 30) // max(1, hsb))), threads=cfg.disk_threads)
+        split = plan.expert_tier == "split" and cfg.host_cache_gb is None
+        host_slots = (split_host_slots(n_slots, len(layers), c.n_experts) if split
+                      else max(c.top_k * 2, int(host_cache_gb * (1 << 30) // max(1, hsb))))
+        host = HostTier(g, layers, n_slots=host_slots, threads=cfg.disk_threads)
         print(f"host tier: {host.n_slots} slots ({host.nbytes / (1 << 30):.1f} GiB pinned, "
               f"{host.n_slots / c.n_experts:.1f} layers)", flush=True)
 
@@ -818,11 +864,45 @@ def run_train(cfg: TrainConfig) -> dict:
             est += int(n_depth_blks * c.hidden * bpe * 1.05 * step_tok)
         if g.config.arch == "qwen4exp":  # each layer keeps its MoE output [T, hidden] bf16 on host for backward (_hc_y)
             est += int(len(layers) * c.hidden * 2 * 1.05 * step_tok)
+            if qwen4.HC_TAPE and act_quant == "bf16" and not recompute_mids:  # and two hyper-connection mixes' results (_HCMixFn)
+                est += int(2 * len(layers) * (c.hidden + c.hc_lowrank + 3 * c.hc_count) * 2 * 1.05 * step_tok)
+                est += int(len(layers) * (c.hidden - c.stream_dim) * 2 * 1.05 * step_tok)  # mixer outputs instead of mids
+        if g.config.arch == "qwen4exp" and act_device == "cpu":
+            # With RAM to spare, more of the forward's results stay there for the backward instead of being computed twice.
+            # Read it now: the host tier above is allocated, unlike when vm_non_cache_used was taken.
+            cg_limit, _ = read_cgroup_memory_bytes()
+            limits = [lim for lim in (cg_limit, int(cfg.max_ram_gb * (1 << 30))) if lim]
+            avail = psutil.virtual_memory().available
+            ple = 0
+            if model._ple_table is not None:  # the dataset's own table rows, preloaded below: at most one per token and head
+                t = model._ple_table
+                ple = sum(len(ex[0]) for ex in (*train, *(test or []))) * len(t.head_sizes) * (t.rb + 8)
+                ple = int(min(ple, PLE_ROWS_GB * (1 << 30), 0.25 * max(0, avail - est)))
+            spare = dict(act_bytes=est, pending_bytes=(fp.expert_shard_bytes if pin_gguf else 0) + ple, available_bytes=avail,
+                         limit_bytes=min(limits, default=0), own_bytes=int(_rss_anon_gb() * (1 << 30)))
+            exact_acts = act_quant == "bf16" and not recompute_mids
+            pinned = plan.expert_tier in ("gpu", "split", "pinned_ram")  # else experts are read through the page cache
+            if not exact_acts:
+                per = int((3 * c.hidden * 1.005 + 4 * (c.hc_lowrank + 3 * c.hc_count)) * 1.05 * step_tok)
+                if TAPE_LAYERS[0] < 0:
+                    TAPE_LAYERS[0] = (_spare_ram_layers(len(layers), per, reserve_bytes=2 << 30, **spare)
+                                      if pinned and qwen4.HC_TAPE else 0)
+                first = max(0, len(layers) - TAPE_LAYERS[0])
+                kept = sum(getattr(layer, "ple", None) is None for layer in model.layers[first:])  # as layer_major_step picks them
+                est += kept * per
+                print(f"mixer results kept for the backward: {kept}/{len(layers)} layers (fp8)", flush=True)
+            per = int(c.top_k * 2 * c.expert_dim * 2 * 1.05 * step_tok)
+            if GU_KEEP_LAYERS[0] < 0 and exact_acts and pinned and bwd_topk_mass == 0:
+                GU_KEEP_LAYERS[0] = _spare_ram_layers(len(layers), per, reserve_bytes=max(8 << 30, vm_total // 5), **spare)
+                print(f"expert projections kept for the backward: {GU_KEEP_LAYERS[0]}/{len(layers)} layers", flush=True)
+            est += min(max(0, GU_KEEP_LAYERS[0]), len(layers)) * per
         if est > 0:
             model.act_arena.reserve(est)
 
-    provider = StreamingExperts(g, layers, n_slots=n_slots, device=dev, host=host, pin_gguf=pin_gguf)
+    provider = StreamingExperts(g, layers, n_slots=n_slots, device=dev, host=host, pin_gguf=pin_gguf, split=split)
     model.set_experts(provider)
+    if split and model._ple_table is not None:
+        model._ple_table.keep_pages = True
     print(f"expert pool: {n_slots}/{max_slots} slots ({n_slots * provider.slot_bytes / (1 << 30):.2f} GiB)", flush=True)
 
     # Optional routed-expert LoRA selection
@@ -984,16 +1064,34 @@ def run_train(cfg: TrainConfig) -> dict:
 
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
+    # Padding-free rows need the whole step back-propagated (row selection indexes padded rows) and fla's varlen kernels.
+    packed = (PACK_MICROS and g.config.arch == "qwen4exp" and train_cache is None and sel_bp >= 1.0
+              and FLA_FUSED and _gpu_supports_fla(torch.device(dev)))
     last_rec = {}
     try:
         train_t0[0] = train_clock()
+        if model._ple_table is not None and train_cache is None and PLE_ROWS_GB > 0:
+            todo = order[pos:] + order[:pos]
+            model._ple_table.preload([train[i][0] for i in todo] + [t[0] for t in (test or [])],
+                                     int(min(PLE_ROWS_GB * (1 << 30), 0.25 * psutil.virtual_memory().available)))
+        # Everything alive now (dataset, model, imported modules) stays alive for the whole run. Keep the garbage collector
+        # from walking it again: under RAM pressure the kernel swaps this cold heap out, and one automatic full collection
+        # then reads it back a page at a time with the GIL held and the GPU idle.
+        gc.collect()
+        gc.freeze()
         for step in range(start, total_steps + 1):
             batch_indices, pos = _select_step_batch(train, order, pos, examples_per_step, effective_max_step_tokens)
             batch = [train[i] for i in batch_indices]
+            if model._ple_table is not None and step < total_steps:
+                model._ple_table.hint_next([train[i][0] for i in _peek_step_batch(
+                    train, order, pos, examples_per_step, effective_max_step_tokens)])
 
             max_oom_retries = 4
             for oom_attempt in range(max_oom_retries + 1):
                 micros, micro_ex_ids = make_indexed_step(batch, batch_indices, tokens_per_micro, pad, cfg.token_mean, cfg.micro_cost)
+                max_micro_rows = max(mb.ids.shape[0] for mb in micros)
+                if packed:
+                    micros = pack_micros(micros, min(tokens_per_micro, PACK_TOKENS))
                 step_inputs = ([train_cache.load_microbatch(ex_ids) for ex_ids in micro_ex_ids]
                                if train_cache is not None else [mb.ids for mb in micros])
                 provider.stats.reset()
@@ -1077,6 +1175,7 @@ def run_train(cfg: TrainConfig) -> dict:
                         provider=provider, act_device=act_device, timer=timer, batched_ffn=True, pad_id=pad,
                         lengths=[mb.lengths for mb in micros], recompute_mids=recompute_mids,
                         select=use_select, act_quant=act_quant,
+                        live=[loss_rows(mb.weights) for mb in micros] if use_select is None else None,
                     )
                     break
                 except Exception as exc:
@@ -1088,7 +1187,6 @@ def run_train(cfg: TrainConfig) -> dict:
                         provider.release_all_pending()
                     gc.collect()
                     torch.cuda.empty_cache()
-                    max_micro_rows = max(mb.ids.shape[0] for mb in micros)
                     step_tok = sum(len(ex[0]) for ex in batch)
                     if oom_attempt >= 1 and len(batch) > 1 and target_tps > 0 and step_tok > target_tps:
                         # Step-wide tensors ([step tokens, stream]) don't shrink with tokens_per_micro: after one
@@ -1165,6 +1263,7 @@ def run_train(cfg: TrainConfig) -> dict:
                 "tokens": ntok, "step_s": dt, "tok_s": ntok / dt,
                 "t_forward": timer.t["forward"], "t_backward": timer.t["backward"], "t_loss": timer.t["loss"],
                 "h2d_gb": st.bytes_h2d / (1 << 30), "hit_rate": st.hits / max(1, st.hits + st.misses),
+                "expert_stall_s": st.stall_s, "expert_host_copy_s": st.host_copy_s,
                 "peak_vram_gb": torch.cuda.max_memory_allocated() / (1 << 30),
                 "rss_anon_gb": _rss_anon_gb(), "disk_gb": disk_gb, "host_read_gbs": host_read_gbs,
                 # the step's pinned host stash (activations, Qwen4 _hc_y): bytes used vs the arena's size
@@ -1237,6 +1336,7 @@ def run_train(cfg: TrainConfig) -> dict:
             if not (out / "adapter.safetensors").exists():
                 save_adapter_weights(save_lora_state(model), out / "adapter.safetensors")
     finally:
+        gc.unfreeze()
         signal.signal(signal.SIGINT, prev_sigint)
         signal.signal(signal.SIGTERM, prev_sigterm)
         log.close()

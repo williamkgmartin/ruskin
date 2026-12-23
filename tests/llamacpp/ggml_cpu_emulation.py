@@ -66,6 +66,14 @@ def _patch() -> None:
 
     RL._QLinearFn.forward = staticmethod(qlinear_forward)
 
+    bypass = Q4._QLinearBypassFn.forward  # the hyper-connection's down + inject projection: (x, x @ W.t())
+
+    def qlinear_bypass_forward(ctx, x, qw):
+        CALLS[qw.qtype] = CALLS.get(qw.qtype, 0) + 1
+        return x, bypass(ctx, activation(x, qw.qtype), qw)[1]
+
+    Q4._QLinearBypassFn.forward = staticmethod(qlinear_bypass_forward)
+
     class _F:
         def __getattr__(self, k):
             return getattr(TF, k)

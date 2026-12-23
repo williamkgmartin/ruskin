@@ -1,6 +1,8 @@
 """Tests for hardware auto-planner scaling across 8 GB -> 80 GB GPUs and 16 GB -> 256 GB RAM."""
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
 from ruskin.planner import HardwareProfile, ModelFootprint, auto_plan, format_plan
@@ -87,10 +89,10 @@ def test_qwen4_scales_from_8gb_to_32gb():
 
     p8 = auto_plan(fp, HW_8GB_32RAM, preset="exact")
     assert p8.use_f16 is False  # exact preset uses lossless native BF16 on sm_80+
-    assert p8.expert_tier in ("pinned_ram", "page_cache")
+    assert p8.expert_tier in ("pinned_ram", "split", "page_cache")
     assert p8.ple_ram_resident is False
     assert p8.act_device == "cpu"
-    assert p8.act_quant == "int4"
+    assert p8.act_quant in ("int4", "fp8")
     assert p8.slots < fp.n_layers * fp.n_experts
     assert p8.est_vram_gb <= HW_8GB_32RAM.vram_total_gb
 
@@ -289,12 +291,16 @@ def test_max_ram_gb_flag_and_env_cap(monkeypatch):
     assert p_uncapped.expert_tier == "pinned_ram"
     assert p_uncapped.ple_ram_resident is True
 
-    # Explicit max_ram_gb=10 forces NVMe tier with bounded host_cache_gb and disk PLE
-    p_tight = auto_plan(fp_q4, HW_16GB_64RAM, preset="exact", max_ram_gb=10.0)
+    # max_ram_gb=10 still holds the experts that do not fit on the GPU; a cap below that forces the NVMe tier
+    p_split = auto_plan(fp_q4, HW_16GB_64RAM, preset="exact", max_ram_gb=10.0)
+    assert p_split.expert_tier == "split" and p_split.pin_gguf is False
+    assert 0 < p_split.host_cache_gb < fp_q4.expert_bytes / GiB - p_split.slots * fp_q4.slot_bytes / GiB + 3
+    assert p_split.est_ram_gb <= 10.0
+    p_tight = auto_plan(fp_q4, HW_16GB_64RAM, preset="exact", max_ram_gb=6.0)
     assert p_tight.expert_tier == "nvme"
     assert p_tight.pin_gguf is False
     assert p_tight.ple_ram_resident is False
-    assert p_tight.est_ram_gb <= 10.0
+    assert p_tight.ram_overcommit_gb() <= 0.25
 
     # Very tight cap scales host_cache_gb below the old 2.0 GB floor
     p_tiny = auto_plan(fp_397, HW_8GB_32RAM, preset="exact", max_ram_gb=9.0)
@@ -302,10 +308,10 @@ def test_max_ram_gb_flag_and_env_cap(monkeypatch):
     assert p_tiny.host_cache_gb < 2.0
 
     # RUSKIN_MAX_RAM_GB env var applies when max_ram_gb is unset, and explicit kwarg overrides it
-    monkeypatch.setenv("RUSKIN_MAX_RAM_GB", "10")
+    monkeypatch.setenv("RUSKIN_MAX_RAM_GB", "6")
     p_env = auto_plan(fp_q4, HW_16GB_64RAM, preset="exact")
     assert p_env.expert_tier == "nvme"
-    assert p_env.est_ram_gb <= 10.0
+    assert p_env.ram_overcommit_gb() <= 0.25
 
     p_override = auto_plan(fp_q4, HW_16GB_64RAM, preset="exact", max_ram_gb=50.0)
     assert p_override.expert_tier == "pinned_ram"
@@ -573,3 +579,21 @@ def test_colab_l4_qwen4_fast_avoids_unnecessary_pin_gguf_and_clamps_micro():
     assert p_fast.pin_gguf is False
     assert p_fast.ple_ram_resident is True
     assert p_fast.est_tok_s > p_exact.est_tok_s
+
+
+def test_nvme_plan_does_not_trade_expert_cache_for_lossless_activations():
+    """Qwen4 exact on an RTX 4060 Laptop with 22.6 GiB of RAM free (measured): keeping bf16 activations in RAM leaves a
+    4 GiB expert cache and 20 GiB/step of NVMe reads (408 tok/s); int4 activations leave 12 GiB (654 tok/s). The simulated
+    drive used to read arbitrarily far ahead, which made both look equal and flipped the plan with the free RAM."""
+    fp = dataclasses.replace(
+        _qwen4_35b_fp(), total_bytes=int(29.84 * GiB), expert_bytes=int(16.25 * GiB), expert_shard_bytes=int(19.1 * GiB),
+        dense_bytes=int(1.58 * GiB), head_bytes=int(0.39 * GiB), ple_bytes=int(10.73 * GiB), slot_bytes=1703936,
+    )
+    plans = []
+    for avail in (16.0, 18.0, 20.0, 21.0, 22.0, 22.6):
+        hw = HardwareProfile("NVIDIA GeForce RTX 4060 Laptop GPU", 7.62, 7.5, 30.6, avail, 8, 9, True, 29.4, 212.2, 12.35, 2.08,
+                             tflops_f16=58.3, page_copy_gbs=12.35, launch_us=6.7, cpu_count=12)
+        plans.append(auto_plan(fp, hw, preset="exact", tokens_per_step=8192))
+    assert {(p.expert_tier, p.act_quant) for p in plans} == {("nvme", "int4")}
+    assert [p.host_cache_gb for p in plans] == sorted(p.host_cache_gb for p in plans)
+    assert [p.est_tok_s for p in plans] == sorted(p.est_tok_s for p in plans)

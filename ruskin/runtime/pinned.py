@@ -1,17 +1,21 @@
-"""Exact-size pinned host memory with 2 MiB hugepage hints.
+"""Exact-size pinned host memory.
 
 ``torch.empty(..., pin_memory=True)`` goes through PyTorch's caching host allocator, which rounds every allocation up
 to a power of two. Here a plain tensor is page-locked in place with ``cudaHostRegister`` so it costs exactly its size.
-Large allocations (>= 2 MiB) are 2 MiB-aligned and hinted with ``MADV_HUGEPAGE`` to reduce TLB and O_DIRECT overhead.
+Large allocations (>= 2 MiB) are 2 MiB-aligned. ``RUSKIN_HUGE_PAGES=1`` also hints them with ``MADV_HUGEPAGE``. That is off
+by default: with little free RAM each fault can stall on memory compaction, and systemd-oomd kills apps on that pressure.
 """
 from __future__ import annotations
 
 import ctypes
 import torch
 
+from .._env import env_bool
+
 _PORTABLE = 1  # cudaHostRegisterPortable
 _HUGE = 2 * 1024 * 1024
 _MADV_HUGEPAGE = 14
+HUGE_PAGES = env_bool("HUGE_PAGES", False)
 
 try:
     _libc = ctypes.CDLL("libc.so.6")
@@ -29,7 +33,7 @@ class _Registered:
             base = self.buf.data_ptr()
             skip = (_HUGE - (base % _HUGE)) % _HUGE
             self.view = self.buf[skip:skip + n]
-            if _libc is not None:
+            if _libc is not None and HUGE_PAGES:
                 _libc.madvise(ctypes.c_void_p(self.view.data_ptr()), n, _MADV_HUGEPAGE)
             self.ptr = base  # register from storage base so torch Tensor.is_pinned() is True for views
             reg_len = skip + n

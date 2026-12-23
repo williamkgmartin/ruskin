@@ -5,6 +5,7 @@ import torch
 
 import ruskin.cli as ruskin_cli
 from ruskin.trainer import (
+    _spare_ram_layers,
     _extra_step_reserve_gb,
     _resolve_expert_slots,
     _select_step_batch,
@@ -177,3 +178,19 @@ def test_get_act_stream_reuses_persistent_stream():
     s4 = _get_act_stream(m, torch.device("cuda"))
     assert isinstance(s4, torch.cuda.Stream)
     assert m._act_stream is s4
+
+
+def test_saved_results_only_use_spare_ram():
+    G = 1 << 30
+    keep = lambda **kw: _spare_ram_layers(**{**dict(
+        n_layers=40, layer_bytes=G // 8, act_bytes=12 * G, pending_bytes=4 * G, available_bytes=47 * G, reserve_bytes=11 * G), **kw})
+    assert keep() == 40  # a 53 GB cloud machine with every expert on the GPU
+    # a 32 GB laptop whose 14.5 GiB host tier is allocated already, under a 27 GB limit
+    laptop = dict(available_bytes=12 * G, limit_bytes=27 * G, own_bytes=15 * G, pending_bytes=2 * G)
+    assert keep(**laptop, act_bytes=6 * G, reserve_bytes=8 * G) == 0
+    # the same with int4 activations and the smaller fp8 results
+    n = keep(**laptop, act_bytes=int(3.5 * G), reserve_bytes=4 * G, layer_bytes=int(0.075 * G))
+    assert 20 <= n < 40 and 12 - 2 - 1.1 * (3.5 + 0.075 * n) >= 4 - 0.01
+    assert keep(**{**laptop, "pending_bytes": G // 2}, act_bytes=int(3.5 * G), reserve_bytes=2 * G, layer_bytes=int(0.075 * G)) == 40
+    assert keep(limit_bytes=20 * G, own_bytes=3 * G) == 0  # plenty of RAM in the machine, little left under the limit
+    assert keep(pending_bytes=20 * G) == 20 and keep(pending_bytes=24 * G) == 0  # the GGUF is about to be pinned

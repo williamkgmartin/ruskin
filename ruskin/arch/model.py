@@ -8,6 +8,7 @@ from __future__ import annotations
 import time
 from collections import defaultdict, deque
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -24,10 +25,19 @@ from ..runtime.pinned import PinnedArena, copy_to_pinned
 from . import layers as ruskin_layers
 from .inkling2 import Inkling2Layer, depth_attention, depth_normalized
 from .layers import DecoderLayer, ExpertProvider, QWeight, rms_norm
-from .qwen4 import GatedResidual, PLETable, Qwen4Layer
+from .qwen4 import HC_TAPE, GatedResidual, PLETable, Qwen4Layer
 
 ACTIVE_PREFETCH = env_bool("ACTIVE_PREFETCH", True)
 ACTIVE_WINDOW = env_int("ACTIVE_WINDOW", 4)
+# How many of the last layers keep their experts' gate/up projections in host RAM for the backward (-1: the trainer sets it from
+# free RAM: 4 * top_k * expert_dim bytes per token and layer).
+GU_KEEP_LAYERS = [env_int("GU_KEEP_LAYERS", -1)]
+LIVE_ROWS = env_bool("LIVE_ROWS", True)  # the last FFN runs only on the positions the loss reads
+JOIN_ROWS = env_bool("JOIN_ROWS", True)  # micro-batches write into one step-wide tensor instead of being copied together
+# When activations are stored as int4/fp8 or mids are recomputed, this many of the last layers still keep the forward's own
+# mix results, as fp8, instead of recomputing them from the stored input (-1: the trainer sets it from free RAM).
+TAPE_LAYERS = [env_int("TAPE_LAYERS", -1)]
+ACT_PREFETCH_EARLY = env_bool("ACT_PREFETCH_EARLY", True)
 
 
 class Model(nn.Module):
@@ -67,7 +77,8 @@ class Model(nn.Module):
 
         emb = g.ref("token_embd")
         self.embed_q, self.embed_k = emb.qtype, emb.k
-        self.embed_rows = g.raw_bytes(emb).reshape(c.vocab, -1)
+        # A private copy: as a file mapping it can be evicted, and then every token of a step is a synchronous page fault.
+        self.embed_rows = np.array(g.raw_bytes(emb).reshape(c.vocab, -1), copy=True)
 
         if c.arch == "qwen4exp":
             self.embed_norm = None
@@ -347,6 +358,13 @@ def row_losses(model: Model, h, ids, weights, chunk=16384, blocks=None) -> torch
     return per.sum(1) / mask.sum(1).clamp_min(1)
 
 
+def loss_rows(weights: torch.Tensor) -> torch.Tensor:
+    """[B, T] mask of the positions whose hidden state ``lm_loss`` reads."""
+    m = torch.zeros(weights.shape, dtype=torch.bool)
+    m[:, :-1] = weights[:, 1:] > 0
+    return m
+
+
 def lm_loss(model: Model, h, ids, weights, grad: bool = True, blocks=None):
     """Next-token loss. For Inkling 2 Mini (``blocks is not None``), returns ``(loss, (dh, [d_blk...]))``."""
     h = h.detach().requires_grad_(grad)
@@ -414,9 +432,65 @@ def _mask_idx(mk: torch.Tensor) -> torch.Tensor:
     return idx
 
 
+def _full(mk: torch.Tensor) -> bool:
+    return _mask_idx(mk).numel() == mk.numel()
+
+
 def _mtake(x: torch.Tensor, mk: torch.Tensor) -> torch.Tensor:
     """== x[mk] for x [B, T, ...] and a [B, T] bool mask, without a host sync."""
     return x.reshape(-1, *x.shape[2:]).index_select(0, _mask_idx(mk))
+
+
+def _row_slots(M: int, like: torch.Tensor, masks) -> list:
+    """Adjacent uninitialized memory, shaped like ``[*mask, width of like]``, for M padding-free micro-batches: results
+    written there need no copy in ``_mtake_cat``. ``[None] * M`` where that does not apply."""
+    if not JOIN_ROWS or M < 2 or not like.is_cuda or not all(_full(mk) for mk in masks):
+        return [None] * M
+    ns = [mk.numel() for mk in masks]
+    return [b.view(*mk.shape, -1) for b, mk in zip(like.new_empty(sum(ns), like.shape[-1]).split(ns), masks)]
+
+
+def _joined(xs) -> torch.Tensor | None:
+    """The rows of ``xs`` as one tensor without a copy, if they lie next to each other in one storage."""
+    end, x0 = None, xs[0]
+    for x in xs:
+        if not x.is_contiguous() or x.dtype != x0.dtype or x.shape[2:] != x0.shape[2:] or (
+                end is not None and (x.data_ptr() != end or x.untyped_storage().data_ptr() != x0.untyped_storage().data_ptr())):
+            return None
+        end = x.data_ptr() + x.numel() * x.element_size()
+    n, w = sum(x.shape[0] * x.shape[1] for x in xs), x0.shape[2:].numel()
+    return x0.detach().as_strided((n * w,), (1,)).view(n, *x0.shape[2:])
+
+
+def _mtake_cat(xs, masks) -> torch.Tensor:
+    """== torch.cat([_mtake(x, mk) ...]) for tensors that need no gradient, written once instead of twice; may alias xs."""
+    if all(_full(mk) for mk in masks):
+        if len(xs) == 1:
+            return xs[0].reshape(-1, *xs[0].shape[2:])
+        if (y := _joined(xs)) is not None:
+            return y
+    idx = [_mask_idx(mk) for mk in masks]
+    out = xs[0].new_empty(sum(i.numel() for i in idx), *xs[0].shape[2:])
+    o = 0
+    for x, i in zip(xs, idx):
+        torch.index_select(x.reshape(-1, *x.shape[2:]), 0, i, out=out[o:o + i.numel()])
+        o += i.numel()
+    return out
+
+
+def _mmerge(old: torch.Tensor, mk: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
+    """== a clone of ``old`` [B, T, ...] with ``[mk] = src``; only the rows outside the mask are read from ``old``.
+    Without any such rows it is ``src`` itself."""
+    if _full(mk):
+        return src.view(old.shape)
+    out = torch.empty_like(old, memory_format=torch.contiguous_format)
+    _mput(out, mk, src)
+    pad = getattr(mk, "_ruskin_pad_idx", None)
+    if pad is None:
+        pad = mk._ruskin_pad_idx = torch.nonzero(~mk.reshape(-1), as_tuple=False)[:, 0]
+    if pad.numel():
+        out.view(-1, *old.shape[2:]).index_copy_(0, pad, old.reshape(-1, *old.shape[2:]).index_select(0, pad))
+    return out
 
 
 def _mput(dst: torch.Tensor, mk: torch.Tensor, src: torch.Tensor) -> None:
@@ -791,8 +865,7 @@ def _inkling2_layer_major_step(model: Model, inputs: list, loss_grad, provider, 
                 if prev_li != li:
                     model.dense.release(li)
 
-    for p in model.lora_parameters():
-        guards.nonfinite("LoRA gradients", p.grad)
+    guards.nonfinite_many("LoRA gradients", [p.grad for p in model.lora_parameters()])
     guards.check()
     return torch.stack(losses).sum()
 
@@ -800,7 +873,8 @@ def _inkling2_layer_major_step(model: Model, inputs: list, loss_grad, provider, 
 # --------------------------------------------------------------------------------------------- Standard (Qwen) layer-major driver
 
 def _forward_phase(model: Model, inputs: list, provider, act_device, timer, keep: bool, batched_ffn: bool, masks,
-                   keep_mids: bool = True, keep_from: int = 0, act_quant: str = "bf16", update_active: bool = False):
+                   keep_mids: bool = True, keep_from: int = 0, act_quant: str = "bf16", update_active: bool = False,
+                   last_masks=None):
     counts = [int(mk.sum()) for mk in masks]
     L = model.layers
     M = len(inputs)
@@ -822,7 +896,7 @@ def _forward_phase(model: Model, inputs: list, provider, act_device, timer, keep
     bwd_raw = [set() for _ in L]
     try:
         _forward_layers(model, L, M, cur, acts, mids, used, bwd_raw, provider, act_device, timer, keep, batched_ffn, masks,
-                        counts, arena, keep_mids, keep_from, act_quant, inputs=inputs)
+                        counts, arena, keep_mids, keep_from, act_quant, inputs=inputs, last_masks=last_masks)
     finally:
         for layer in L:
             layer.mlp.record_used = None
@@ -841,12 +915,14 @@ def _forward_phase(model: Model, inputs: list, provider, act_device, timer, keep
 
 
 def _forward_layers(model, L, M, cur, acts, mids, used, bwd_raw, provider, act_device, timer, keep, batched_ffn, masks,
-                    counts, arena, keep_mids, keep_from, act_quant, inputs=None):
+                    counts, arena, keep_mids, keep_from, act_quant, inputs=None, last_masks=None):
     ids_list = [_input_ids(inputs[m]) if inputs is not None else None for m in range(M)]
     with timer("forward"), torch.no_grad():
         for i, layer in enumerate(L):
             layer.mlp.record_used = used[i]
             layer.mlp.record_bwd_used = bwd_raw[i]
+            if i == len(L) - 1 and last_masks is not None:
+                masks, counts = last_masks, [_mask_idx(mk).numel() for mk in last_masks]
             if model.dense is not None:
                 model.dense.ensure(i)
                 if i + 1 < len(L):
@@ -863,24 +939,26 @@ def _forward_layers(model, L, M, cur, acts, mids, used, bwd_raw, provider, act_d
                                 if 0 < L[i - 1].mlp.bwd_topk_mass < model.c.n_experts else sorted(used[i - 1]))
                     provider.prefetch_host(L[i - 1].layer, prev_bwd)
             if batched_ffn:
-                hs = [layer.mix(cur[m], ids=ids_list[m]) for m in range(M)]
-                Y = layer.ffn(torch.cat([_mtake(h, mk) for h, mk in zip(hs, masks)]))
+                if hasattr(layer, "attn_hc"):
+                    hs = [layer.mix(cur[m], ids=ids_list[m], into=t) for m, t in enumerate(_row_slots(M, cur[0], masks))]
+                else:
+                    hs = [layer.mix(cur[m], ids=ids_list[m]) for m in range(M)]
+                Y = layer.ffn(_mtake_cat(hs, masks))
                 o = 0
                 for m, (h, mk) in enumerate(zip(hs, masks)):
                     n = counts[m]
-                    y = h.clone()
-                    _mput(y, mk, Y[o:o + n])
+                    y = _mmerge(h, mk, Y[o:o + n])
                     o += n
                     cur[m] = y
-                    if keep and i + 1 >= keep_from:
+                    if keep and keep_from <= i + 1 < len(L):  # the last output goes to the loss, not to a backward
                         acts[i + 1][m] = _to_host(y, act_device, arena, act_quant)
-                    if keep and keep_mids and i >= keep_from:
+                    if keep and keep_mids and i >= keep_from and not getattr(layer, "rebuilds_mid", False):
                         mids[i][m] = _to_host(h, act_device, arena, act_quant)
                 del hs, Y
             else:
                 for m in range(M):
                     cur[m] = layer(cur[m], ids=ids_list[m])
-                    if keep and i + 1 >= keep_from:
+                    if keep and keep_from <= i + 1 < len(L):
                         acts[i + 1][m] = _to_host(cur[m], act_device, arena, act_quant)
             layer.mlp.record_used = None
             layer.mlp.record_bwd_used = None
@@ -935,7 +1013,9 @@ def roulette(norms: torch.Tensor, frac: float, gen: torch.Generator | None = Non
 def layer_major_step(model: Model, inputs: list, loss_grad, provider=None, act_device="cpu", timer: Timer | None = None,
                      batched_ffn: bool = True, pad_id: int | None = None, recompute_mids: bool = False,
                      stop_layer: int = 0, select=None, rr_tok: float = 1.0, rr_seq: float = 1.0, rr_stats: dict | None = None,
-                     suffix: list | None = None, lengths: list | None = None, act_quant: str = "bf16"):
+                     suffix: list | None = None, lengths: list | None = None, act_quant: str = "bf16", live: list | None = None):
+    """``live``: per micro-batch, the [B, T] mask of the last layer's outputs that ``loss_grad`` uses (``loss_rows``). The
+    others are not computed: ``loss_grad`` sees their value before the last FFN, and must return no gradient for them."""
     assert act_quant in ACT_FORMATS, act_quant
     timer = timer or Timer()
     L = model.layers
@@ -951,13 +1031,15 @@ def layer_major_step(model: Model, inputs: list, loss_grad, provider=None, act_d
         if model.c.arch == "inkling2_loop":
             return _inkling2_layer_major_step(model, inputs, loss_grad, provider, act_device, timer, batched_ffn, masks, act_quant)
         return _layer_major_step(model, inputs, loss_grad, provider, act_device, timer, batched_ffn, masks, counts,
-                                 recompute_mids, stop_layer, select, rr_tok, rr_seq, rr_stats, suffix, act_quant)
+                                 recompute_mids, stop_layer, select, rr_tok, rr_seq, rr_stats, suffix, act_quant, live)
     finally:
         for layer in L:
             layer.mlp.skip_expert_forward = False
             layer.mlp.plans = None
             layer.mlp.record_used = None
             layer.host_arena = None
+            if hasattr(layer, "set_tape"):
+                layer.set_tape(None)
         ruskin_layers.GRAD_ROW_MASK[0] = None
         pinned_mod.D2H_STREAM[0] = None
 
@@ -972,21 +1054,40 @@ def _get_act_stream(model: Model, dev: torch.device) -> torch.cuda.Stream:
 
 
 def _layer_major_step(model, inputs, loss_grad, provider, act_device, timer, batched_ffn, masks, counts, recompute_mids,
-                      stop_layer, select, rr_tok, rr_seq, rr_stats, suffix, act_quant):
+                      stop_layer, select, rr_tok, rr_seq, rr_stats, suffix, act_quant, live=None):
     L = model.layers
     M = len(inputs)
     dev = model._device
-    for layer in L:
+    last_masks = None
+    if live is not None and LIVE_ROWS and batched_ffn and select is None and rr_tok >= 1.0 and rr_seq >= 1.0:
+        last_masks = [mk & lv.to(mk.device) for mk, lv in zip(masks, live)]
+        if not any(_mask_idx(mk).numel() for mk in last_masks):
+            last_masks = None
+    for li, layer in enumerate(L):
         layer.mlp.plans = {} if batched_ffn else None
         # host copies a layer keeps for its backward (Qwen4's _hc_y) go in the step's arena: exact-size, budgeted, and
         # reset with the step (the finally above clears this, so eval forwards never bump the arena)
         layer.host_arena = model.act_arena
+        if batched_ffn and select is None and rr_tok >= 1.0 and li >= len(L) - max(0, GU_KEEP_LAYERS[0]):
+            layer.mlp.plans["gu_arena"] = model.act_arena
+    # The backward replays a layer's hyper-connection mixes only when it runs exactly the forward's rows, once. On
+    # activations stored as they were that is exact; on rounded ones it is closer to exact than recomputing from them.
+    tape = HC_TAPE and batched_ffn and select is None and rr_tok >= 1.0 and rr_seq >= 1.0
+    exact_acts = act_quant == "bf16" and not recompute_mids
+    taped = {li for li, layer in enumerate(L) if tape and li >= stop_layer and hasattr(layer, "set_tape")
+             and (exact_acts or (li >= len(L) - max(0, TAPE_LAYERS[0]) and layer.ple is None))}
+    for li in taped:
+        L[li].set_tape("record", model.act_arena, "bf16" if exact_acts else "fp8")
     d2h = _get_act_stream(model, dev) if (act_device != "cuda" and dev.type == "cuda") else None
+    if model._ple_table is not None:
+        model._ple_table.prefetch([_input_ids(x) for x in inputs])
     pinned_mod.D2H_STREAM[0] = d2h  # activation offload copies leave the compute stream (cleared in layer_major_step)
     acts, mids, used, last, bwd_used = _forward_phase(model, inputs, provider, act_device, timer, True, batched_ffn, masks,
                                                       keep_mids=not (batched_ffn and recompute_mids), keep_from=stop_layer,
-                                                      act_quant=act_quant)
+                                                      act_quant=act_quant, last_masks=last_masks)
     pinned_mod.D2H_STREAM[0] = None
+    for li in taped:
+        L[li].set_tape("replay")
     if d2h is not None:
         # host copies read back on the compute stream (Qwen4's _hc_y) must follow the offload copies
         torch.cuda.current_stream(dev).wait_stream(d2h)
@@ -1079,9 +1180,18 @@ def _layer_major_step(model, inputs, loss_grad, provider, act_device, timer, bat
         with torch.cuda.stream(act_stream):
             a = [_dev_and_unpack(acts[i][m], m) for m in range(M)]
             md = [_dev_and_unpack(mids[i][m], m) for m in range(M)]
+            plans = L[i].mlp.plans
+            hc_y = plans.get("_hc_y") if plans is not None else None
+            if hc_y is not None:
+                hc_y = plans["_hc_y"] = hc_y.to(dev, non_blocking=True)
+            gus = [k for k in plans or () if isinstance(k, tuple)]
+            for k in gus:
+                plans[k] = plans[k].to(dev, non_blocking=True)
+            gus = [plans[k] for k in gus]
+            tapes = L[i].fetch_tape(dev) if i in taped else []
             ev = torch.cuda.Event()
             ev.record(act_stream)
-        for t in a + md:
+        for t in (*a, *md, hc_y, *gus, *tapes):
             if t is not None:
                 t.record_stream(comp)
         return a, md, ev
@@ -1090,6 +1200,9 @@ def _layer_major_step(model, inputs, loss_grad, provider, act_device, timer, bat
         nxt = fetch(len(L) - 1) if stop_layer < len(L) else None
         for i in range(len(L) - 1, stop_layer - 1, -1):
             layer = L[i]
+            all_masks, all_counts = masks, counts
+            if i == len(L) - 1 and last_masks is not None:
+                masks, counts = last_masks, [_mask_idx(mk).numel() for mk in last_masks]
             a_dev, m_dev, ev = nxt
             if ev is not None:
                 comp.wait_event(ev)
@@ -1105,14 +1218,23 @@ def _layer_major_step(model, inputs, loss_grad, provider, act_device, timer, bat
             layer.mlp.skip_expert_forward = hasattr(layer, "post_norm") or (
                 batched_ffn and rr_tok >= 1.0 and layer.mlp.plans is not None and "_hc_y" in layer.mlp.plans
             )
+            if ACT_PREFETCH_EARLY and act_stream is not None and i > stop_layer:
+                nxt = fetch(i - 1)  # overlaps this layer's whole backward, at the cost of one more layer of activations
             if batched_ffn:
-                if recompute_mids:
+                if recompute_mids and not (i in taped and layer.rebuilds_mid):
                     with torch.no_grad():
-                        X = torch.cat([_mtake(layer.mix(a_dev[m], ids=ids_bwd[m]), mk) for m, mk in enumerate(masks)])
+                        if hasattr(layer, "attn_hc"):
+                            slots = _row_slots(M, a_dev[0], masks)
+                            X = _mtake_cat([layer.mix(a_dev[m], ids=ids_bwd[m], into=slots[m]) for m in range(M)], masks)
+                            del slots
+                        else:
+                            X = _mtake_cat([layer.mix(a_dev[m], ids=ids_bwd[m]) for m in range(M)], masks)
                 else:
-                    X = torch.cat([_mtake(m_dev[m], mk) for m, mk in enumerate(masks)])
+                    slots = _row_slots(M, a_dev[0], masks) if m_dev[0] is None else [None] * M
+                    X = _mtake_cat([layer.mid(a_dev[m], m, t) if md is None else md for m, (md, t) in enumerate(zip(m_dev, slots))], masks)
+                    del slots
                 del m_dev
-                G = torch.cat([_mtake(g, mk) for g, mk in zip(grads, masks)])
+                G = _mtake_cat(grads, masks)
                 if rr_tok < 1.0:
                     keep, wgt = roulette(torch.linalg.vector_norm(G.float(), dim=1), rr_tok)
                     Xs = X[keep].requires_grad_()
@@ -1132,15 +1254,15 @@ def _layer_major_step(model, inputs, loss_grad, provider, act_device, timer, bat
                     layer.ffn(X).backward(G)
                     dX = X.grad
                 del X, G
-                nxt = fetch(i - 1) if i > stop_layer else None
+                nxt = nxt or (fetch(i - 1) if i > stop_layer else None)
                 ghs, o = [], 0
                 for m, mk in enumerate(masks):
                     n = counts[m]
-                    gh = grads[m].clone()
-                    _mput(gh, mk, dX[o:o + n])
+                    gh = _mmerge(grads[m], mk, dX[o:o + n])
                     o += n
                     ghs.append(gh)
                 del dX
+                masks, counts = all_masks, all_counts
                 sk = None
                 if rr_seq < 1.0:
                     sn = torch.cat([torch.linalg.vector_norm(gh.float().flatten(1), dim=1) for gh in ghs])
@@ -1151,7 +1273,10 @@ def _layer_major_step(model, inputs, loss_grad, provider, act_device, timer, bat
                     if rr_stats is not None:
                         rr_stats["seq_kept"] = rr_stats.get("seq_kept", 0) + keep.numel()
                         rr_stats["seq_all"] = rr_stats.get("seq_all", 0) + sn.numel()
+                slots = _row_slots(M, ghs[0], masks) if i in taped else [None] * M
                 for m, gh in enumerate(ghs):
+                    if slots[m] is not None:
+                        layer.attn_hc.grad_into, slots[m] = slots[m], None
                     if suffix is not None:
                         sm = suffix[m].to(gh.device)
                         x = a_dev[m].requires_grad_()
@@ -1180,7 +1305,7 @@ def _layer_major_step(model, inputs, loss_grad, provider, act_device, timer, bat
                     acts[i][m] = mids[i][m] = None
                 del ghs
             else:
-                nxt = fetch(i - 1) if i > stop_layer else None
+                nxt = nxt or (fetch(i - 1) if i > stop_layer else None)
                 for m in range(M):
                     x = a_dev[m].requires_grad_()
                     y = layer(x, ids=ids_bwd[m])
@@ -1197,7 +1322,6 @@ def _layer_major_step(model, inputs, loss_grad, provider, act_device, timer, bat
                 model.dense.release(i)
     for layer in L:
         layer.mlp.plans = None
-    for p in model.lora_parameters():
-        guards.nonfinite("LoRA gradients", p.grad)
+    guards.nonfinite_many("LoRA gradients", [p.grad for p in model.lora_parameters()])
     guards.check()
     return torch.stack(losses).sum()

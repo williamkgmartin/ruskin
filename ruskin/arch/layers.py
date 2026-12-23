@@ -19,6 +19,8 @@ from .._env import env_bool, env_float, env_int, env_str
 from ..gguf_file import Config, GGUFModel
 from ..kernels import f16 as f16_mod
 from ..kernels.f16 import check_fp16_range, mm_scaled, rowscale16, shared_input, unscale
+from ..kernels.upload import upload_small
+from ..runtime.pinned import copy_to_pinned
 
 
 # --------------------------------------------------------------------------------------------- frozen weights + LoRA
@@ -98,6 +100,109 @@ class _QLinearFn(torch.autograd.Function):
             return gy @ ctx.qw.get(gy.dtype), None
 
 
+class _QLinearBypassFn(torch.autograd.Function):
+    """``(x, x W^T)`` for an ``x`` that also has one other consumer: the backward accumulates the linear's input gradient
+    into the other consumer's instead of adding two full-width tensors. That gradient is overwritten, so the other
+    consumer's backward must return a tensor nothing else holds."""
+
+    @staticmethod
+    def forward(ctx, x, qw: QWeight):
+        ctx.set_materialize_grads(False)
+        ctx.qw, ctx.shape = qw, x.shape
+        with _fp32_split_k():
+            return x.view_as(x), F.linear(x, qw.get(x.dtype))
+
+    @staticmethod
+    def backward(ctx, gx, gy):
+        if gy is None:
+            return gx, None
+        with _fp32_split_k():
+            g, W = gy.reshape(-1, gy.shape[-1]), ctx.qw.get(gy.dtype)
+            if gx is None:
+                return (g @ W).view(ctx.shape), None
+            gx = gx.contiguous()
+            gx.view(-1, gx.shape[-1]).addmm_(g, W)
+        return gx, None
+
+
+class _LoRALinearFn(torch.autograd.Function):
+    """``x W^T + scale (x A^T) B^T`` as one node: the LoRA parts of the output and of the input gradient are accumulated
+    into the frozen part's GEMM result, instead of a second full-size tensor and an add."""
+
+    @staticmethod
+    def forward(ctx, x, A, B, qw: QWeight, scale: float, y=None):
+        x2, a, b = x.reshape(-1, x.shape[-1]), A.to(x.dtype), B.to(x.dtype)
+        xa = F.linear(x2, a)
+        if y is None:
+            with _fp32_split_k():
+                y = F.linear(x2, qw.get(x.dtype))
+            y.addmm_(xa, b.t(), alpha=scale)
+        ctx.save_for_backward(x2, xa, a, b)
+        ctx.qw, ctx.scale, ctx.shape, ctx.param_dtype = qw, scale, x.shape, A.dtype
+        return y.view(*x.shape[:-1], y.shape[-1])
+
+    @staticmethod
+    def backward(ctx, gy):
+        x2, xa, a, b = ctx.saved_tensors
+        g = gy.reshape(-1, gy.shape[-1])
+        gx = gA = gB = None
+        if ctx.needs_input_grad[2]:
+            gB = (g.t() @ xa).mul_(ctx.scale).to(ctx.param_dtype)
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
+            gxa = (g @ b).mul_(ctx.scale)
+            if ctx.needs_input_grad[1]:
+                gA = (gxa.t() @ x2).to(ctx.param_dtype)
+            if ctx.needs_input_grad[0]:
+                with _fp32_split_k():
+                    gx = g @ ctx.qw.get(g.dtype)
+                gx = gx.addmm_(gxa, a).view(ctx.shape)
+        return gx, gA, gB, None, None, None
+
+
+class _LoRALinearSplitFn(torch.autograd.Function):
+    """``LoRALinear(x).split([n1, n - n1], -1)`` with two contiguous outputs: no copy after the split, and no
+    concatenation of the two output gradients."""
+
+    @staticmethod
+    def forward(ctx, x, A, B, qw: QWeight, scale: float, n1: int):
+        ctx.set_materialize_grads(False)
+        x2, a, b = x.reshape(-1, x.shape[-1]), A.to(x.dtype), B.to(x.dtype)
+        xa, W, ys = F.linear(x2, a), qw.get(x.dtype), []
+        for sl in (slice(0, n1), slice(n1, None)):
+            with _fp32_split_k():
+                y = F.linear(x2, W[sl])
+            ys.append(y.addmm_(xa, b[sl].t(), alpha=scale).view(*x.shape[:-1], -1))
+        ctx.save_for_backward(x2, xa, a, b)
+        ctx.qw, ctx.scale, ctx.shape, ctx.param_dtype, ctx.n1 = qw, scale, x.shape, A.dtype, n1
+        return tuple(ys)
+
+    @staticmethod
+    def backward(ctx, g1, g2):
+        x2, xa, a, b = ctx.saved_tensors
+        gs = [(g.reshape(-1, g.shape[-1]), sl) for g, sl in ((g1, slice(0, ctx.n1)), (g2, slice(ctx.n1, None))) if g is not None]
+        if not gs:
+            return (None,) * 6
+        gx = gA = gB = None
+        if ctx.needs_input_grad[2]:
+            gB = b.new_zeros(b.shape, dtype=ctx.param_dtype)
+            for g, sl in gs:
+                gB[sl] = (g.t() @ xa).mul_(ctx.scale).to(ctx.param_dtype)
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
+            gxa = None
+            for g, sl in gs:
+                gxa = g @ b[sl] if gxa is None else gxa.addmm_(g, b[sl])
+            gxa.mul_(ctx.scale)
+            if ctx.needs_input_grad[1]:
+                gA = (gxa.t() @ x2).to(ctx.param_dtype)
+            if ctx.needs_input_grad[0]:
+                W = ctx.qw.get(gs[0][0].dtype)
+                with _fp32_split_k():
+                    for g, sl in gs:
+                        gx = g @ W[sl] if gx is None else gx.addmm_(g, W[sl])
+                gx = gx.addmm_(gxa, a).view(ctx.shape)
+        return gx, gA, gB, None, None, None
+
+
 class QLinear(nn.Module):
     """Frozen quantized linear layer without LoRA (auto-handled by ``DenseOffload`` via ``self.qw``)."""
 
@@ -112,6 +217,8 @@ class QLinear(nn.Module):
 class LoRALinear(nn.Module):
     """``x W^T + scale * (x A^T) B^T`` with W frozen and quantized. LoRA params are fp32 masters."""
 
+    known = None  # this input's output from an earlier run, for the next forward to return (one use)
+
     def __init__(self, qw: QWeight, rank: int = 0, alpha: float = 32.0):
         super().__init__()
         self.qw = qw
@@ -123,8 +230,10 @@ class LoRALinear(nn.Module):
             self.scale = alpha / rank
 
     def forward(self, x):
-        y = _QLinearFn.apply(x, self.qw)
-        if self.rank:
+        fused = LORA_FUSED and self.rank and x.is_cuda and not f16_mod.ENABLED
+        known, self.known = self.known, None
+        y = _LoRALinearFn.apply(x, self.A, self.B, self.qw, self.scale, known) if fused else _QLinearFn.apply(x, self.qw)
+        if self.rank and not fused:
             xa = F.linear(x, self.A.to(x.dtype))
             y = torch.addmm(y.reshape(-1, y.shape[-1]), xa.reshape(-1, self.rank), self.B.to(x.dtype).t(),
                             alpha=self.scale).view(y.shape)
@@ -134,9 +243,18 @@ class LoRALinear(nn.Module):
         return y
 
 
+    def split2(self, x, n1: int):
+        """``self(x).split([n1, n - n1], -1)``"""
+        if LORA_FUSED and self.rank and x.is_cuda and not f16_mod.ENABLED and GRAD_ROW_MASK[0] is None:
+            return _LoRALinearSplitFn.apply(x, self.A, self.B, self.qw, self.scale, n1)
+        return self(x).split([n1, self.qw.n - n1], dim=-1)
+
+
 GRAD_ROW_MASK = [None]
+LORA_FUSED = env_bool("LORA_FUSED", True)
 _FUSED_RMS = env_bool("FUSED_RMS", True)
 FLA_FUSED = env_bool("FLA_FUSED", True)
+GDN_KEEP_STATES = env_bool("GDN_KEEP_STATES", True)
 
 
 def rms_norm(x, w, eps):
@@ -237,6 +355,14 @@ def _gpu_supports_fla(device: torch.device) -> bool:
     return torch.cuda.get_device_properties(device).shared_memory_per_block_optin >= 80000
 
 
+def _fla_l2norm():
+    try:
+        from fla.modules.norm.l2norm import l2norm
+    except ImportError:  # other fla versions keep it elsewhere: use the GDN kernel's own
+        return None
+    return l2norm
+
+
 class GatedDeltaNet(nn.Module):
     def __init__(self, g: GGUFModel, layer: int, rank: int, dtype, device="cuda"):
         super().__init__()
@@ -266,13 +392,14 @@ class GatedDeltaNet(nn.Module):
         self.register_buffer("dt_bias", g.dequant(p + "ssm_dt.bias", torch.float32, device).reshape(-1), persistent=False)
         self.register_buffer("norm_w", g.dequant(p + "ssm_norm", dtype, device).reshape(-1), persistent=False)
 
-    def forward(self, x):
+    def forward(self, x, seqs=None):
+        """``seqs``: x is one packed row holding these examples (needs fla; see runtime/packed.py)."""
         c = self.c
         B, T, _ = x.shape
         nk, nv, dk, dv = c.n_k_heads, c.n_v_heads, c.k_head_dim, c.v_head_dim
         r = nv // nk
         if self.fused_qkv_gate:
-            qkv, z = self.qkvz(x).split([2 * nk * dk + nv * dv, nv * dv], dim=-1)
+            qkv, z = self.qkvz.split2(x, 2 * nk * dk + nv * dv)
         elif self.fused_in:
             q, k, v, z = self.qkvz(x).view(B, T, nk, 2 * dk + 2 * r * dv).split([dk, dk, r * dv, r * dv], dim=-1)
             qkv = torch.cat([q.reshape(B, T, -1), k.reshape(B, T, -1), v.reshape(B, T, -1)], -1)
@@ -287,15 +414,20 @@ class GatedDeltaNet(nn.Module):
         else:
             b, a = F.linear(x, self.w_beta), F.linear(x, self.w_alpha)
         use_fla = x.is_cuda and _gpu_supports_fla(x.device)
+        var = {} if seqs is None else seqs.fla(x.device)
+        assert not var or (FLA_FUSED and use_fla)
         if FLA_FUSED and use_fla:
             from fla.modules.causal_conv1d import causal_conv1d
-            qkv = causal_conv1d(qkv.contiguous(), weight=self.conv_w, activation="silu")[0]
+            qkv = causal_conv1d(qkv.contiguous(), weight=self.conv_w, activation="silu", **var)[0]
         else:
             qkv = qkv.transpose(1, 2)
             C = qkv.shape[1]
             qkv = F.silu(F.conv1d(qkv, self.conv_w.unsqueeze(1), padding=c.conv_kernel - 1, groups=C)[..., :T]).transpose(1, 2)
         q, k, v = qkv.split([nk * dk, nk * dk, nv * dv], dim=-1)
         q, k = q.reshape(B, T, nk, dk), k.reshape(B, T, nk, dk)
+        l2norm = _fla_l2norm() if use_fla and r > 1 else None
+        if l2norm is not None:  # the r copies of a head have one norm: normalize before copying, not after
+            q, k = l2norm(q.contiguous()), l2norm(k.contiguous())
         if self.grouped:
             q, k = q.repeat_interleave(r, dim=2), k.repeat_interleave(r, dim=2)
         else:
@@ -306,7 +438,9 @@ class GatedDeltaNet(nn.Module):
         gdecay = self.ssm_a * F.softplus(a.float() + self.dt_bias)
         if use_fla:
             from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-            o, _ = chunk_gated_delta_rule(q, k, v, g=gdecay, beta=beta, use_qk_l2norm_in_kernel=True)
+            # Under autograd the backward follows at once: keep the chunk states instead of computing them a second time.
+            o, _ = chunk_gated_delta_rule(q, k, v, g=gdecay, beta=beta, use_qk_l2norm_in_kernel=l2norm is None,
+                                          disable_recompute=GDN_KEEP_STATES and torch.is_grad_enabled(), **var)
         elif x.is_cuda:
             o = _gdn_chunk_torch(q, k, v, gdecay, beta)
         else:
@@ -403,10 +537,15 @@ class ResidentExperts(ExpertProvider):
         return torch.cat([deq("gate"), deq("up")]) if part == "gu" else deq("down")
 
 
+def _bincount(flat: torch.Tensor, n: int) -> torch.Tensor:
+    """``torch.bincount(flat, minlength=n)`` for values < n, without its device->host syncs (it reads min and max)."""
+    return torch.zeros(n, dtype=torch.int64, device=flat.device).scatter_add_(0, flat.long(), torch.ones_like(flat, dtype=torch.int64))
+
+
 def _group(idx: torch.Tensor, n_experts: int):
     flat = idx.reshape(-1)
     order = torch.argsort(flat, stable=True)
-    counts = torch.bincount(flat, minlength=n_experts).tolist()
+    counts = _bincount(flat, n_experts).tolist()
     segs, s = [], 0
     for e, n in enumerate(counts):
         if n:
@@ -417,12 +556,15 @@ def _group(idx: torch.Tensor, n_experts: int):
 
 def _group_by_count(idx: torch.Tensor, n_experts: int):
     flat = idx.reshape(-1)
-    counts = torch.bincount(flat, minlength=n_experts)
+    counts = _bincount(flat, n_experts)
     rank = torch.empty_like(counts)
-    by = torch.argsort(counts * n_experts + torch.arange(n_experts, device=idx.device), stable=True)
-    rank[by] = torch.arange(n_experts, device=idx.device)
+    ids = torch.arange(n_experts, device=idx.device)
+    by = torch.argsort(counts * n_experts + ids, stable=True)
+    # one device->host sync instead of two, and the row sort runs on the device while the host builds the chunks
+    read = _d2h_async(torch.stack((counts, by)))
+    rank[by] = ids
     order = torch.argsort(rank[flat], stable=True)
-    cl, bl = torch.stack((counts, by)).tolist()  # one device->host sync instead of two
+    cl, bl = read()
     segs, s = [], 0
     for e in bl:
         if cl[e]:
@@ -572,20 +714,29 @@ EXPERTS_MODE = env_str("EXPERTS", "fused")
 assert EXPERTS_MODE in ("loop", "grouped", "fused"), EXPERTS_MODE
 HOST_SEQ = env_bool("HOST_SEQ", True)
 FUSED_MAX_N = env_int("FUSED_MAX_N", 128)
-GROUP_BYTES = int(env_float("GROUP_MB", 128.0) * (1 << 20))
-CHUNK_ROWS = env_int("CHUNK_ROWS", 4096)
+FUSED_SPLITS = tuple(int(t) for t in env_str("FUSED_SPLITS", "32").split(",") if t)
+GROUP_BYTES = int(env_float("GROUP_MB", 32.0) * (1 << 20))
+GROUP_BYTES_FWD = int(env_float("GROUP_MB_FWD", GROUP_BYTES / (1 << 20)) * (1 << 20))
+CHUNK_ROWS = env_int("CHUNK_ROWS", 16384)
 STREAM_MOE = env_bool("STREAM_MOE", True)
+DIRECT_MOE = env_bool("DIRECT_MOE", True)
 
 
-def _chunks(segs, c: Config, device: torch.device | str = "cuda"):
-    C = max(1, GROUP_BYTES // (2 * c.expert_dim * c.hidden * 2))
-    groups, ch, rows = [], [], 0
+def _chunks(segs, c: Config, device: torch.device | str = "cuda", fused: bool = False, group_bytes: int | None = None):
+    """Split ``segs`` into launch groups ``(segments, first row, end row, row offsets [len + 1])``. A group's experts are
+    limited by the bytes of their dequantized weights. ``fused``: groups whose segments are all <= FUSED_MAX_N rows
+    never materialize weights, so only CHUNK_ROWS limits them (needs a pool that holds the whole layer)."""
+    C = max(1, (group_bytes or GROUP_BYTES) // (2 * c.expert_dim * c.hidden * 2))
+    groups, ch, rows, small = [], [], 0, 0
     dev = torch.device(device)
 
     for seg in segs:
-        if ch and (len(ch) >= C or rows + seg[2] > CHUNK_ROWS):
+        # 0: weights materialized; else fused, one launch per size class (a launch pads every expert to its row tile)
+        sm = 1 + sum(seg[2] > t for t in FUSED_SPLITS) if fused and seg[2] <= FUSED_MAX_N else 0
+        if ch and (sm != small or (not sm and len(ch) >= C) or rows + seg[2] > CHUNK_ROWS):
             groups.append(ch)
             ch, rows = [], 0
+        small = sm
         ch.append(seg)
         rows += seg[2]
     if ch:
@@ -595,12 +746,43 @@ def _chunks(segs, c: Config, device: torch.device | str = "cuda"):
     flat, spans = [], []
     for g in groups:
         s0 = g[0][1]
-        spans.append((len(flat), len(flat) + len(g)))
+        spans.append((len(flat), len(flat) + len(g) + 1))
+        flat.append(0)
         flat.extend(s + n - s0 for _, s, n in g)
     allo = _h2d_i32(flat, dev)
     return [(g, g[0][1], g[-1][1] + g[-1][2], allo[a:b]) for g, (a, b) in zip(groups, spans)]
 
 
+class _LayerSlots:
+    """Pool slots and byte offsets of the experts of ``es``: one acquire, one release and one small host->device copy.
+    ``off[0/1/2]`` are the gate / up / down byte offsets into the pool."""
+
+    def __init__(self, provider, layer, es):
+        self.p, self.layer, self.es = provider, layer, es
+        self.slots = provider.acquire_many(layer, es)
+        sb = provider.slot_bytes
+        (og, *_), (ou, *_), (od, *_) = provider.layout[layer]
+        self.off = _h2d_i32([sl * sb + o for o in (og, ou, od) for sl in self.slots], provider.pool.device,
+                            torch.int64).view(3, -1)
+        self.at = 0
+
+    def take(self, n):
+        """Offsets of the next ``n`` experts, in ``es`` order."""
+        self.at += n
+        return self.off[:, self.at - n:self.at]
+
+    def release(self):
+        self.p.release_many(self.layer, self.es, self.slots)
+
+
+def _layer_slots(provider, layer, segs, scales):
+    """All of a layer's experts at once, if the pool holds the whole model (nothing can be evicted for them)."""
+    if scales is not None or not getattr(provider, "holds_all", False):
+        return None
+    return _LayerSlots(provider, layer, [e for e, _, _ in segs])
+
+
+UPLOAD_KERNEL = env_bool("UPLOAD_KERNEL", True)
 _SMALL_PIN = {"buf": None, "pos": 0}
 _SMALL_PIN_BYTES = 8 << 20
 
@@ -626,7 +808,30 @@ def _h2d_i32(vals, dev, dtype=torch.int32):
     st["pos"] = a + nb
     h = st["buf"][a:a + nb].view(dtype)
     h.copy_(t)
-    return h.to(dev, non_blocking=True)
+    return upload_small(h, dev) if UPLOAD_KERNEL else h.to(dev, non_blocking=True)
+
+
+def _d2h_async(t):
+    """Start copying ``t`` to the host; the returned function waits for that copy only and gives ``t.tolist()``."""
+    if t.device.type != "cuda":
+        return t.tolist
+    nb = t.numel() * t.element_size()
+    st = _SMALL_PIN
+    if st["buf"] is None:
+        st["buf"] = torch.empty(_SMALL_PIN_BYTES, dtype=torch.uint8, pin_memory=True)
+    a = -(-st["pos"] // 16) * 16
+    if a + nb > _SMALL_PIN_BYTES:
+        return t.tolist
+    st["pos"] = a + nb
+    h = st["buf"][a:a + nb].view(t.dtype).view(t.shape)
+    h.copy_(t, non_blocking=True)
+    ev = torch.cuda.Event()
+    ev.record()
+
+    def read():
+        ev.synchronize()
+        return h.tolist()
+    return read
 
 
 _F16_CHECKED: set = set()
@@ -642,7 +847,7 @@ def _check_experts(layer, es, Ws, part, dtype):
 
 
 class _DenseChunk:
-    def __init__(self, provider, layer, es, dtype, ch, s0, offs, scales=None):
+    def __init__(self, provider, layer, es, dtype, ch, s0, offs, scales=None, woff=None):
         self.p, self.layer, self.es, self.dtype, self.ch, self.s0 = provider, layer, es, dtype, ch, s0
         self.scale_gu, self.scale_d = scales if scales is not None else (None, None)
         self.Wgu = self.Wd = None
@@ -664,26 +869,28 @@ class _DenseChunk:
             _check_experts(self.layer, self.es, self.Wd, "d", self.dtype)
         return self.Wd
 
-    def _mm(self, x, Ws, trans):
+    def _mm(self, x, Ws, trans, out=None, sel=None):
+        x = x if sel is None else x[sel]
         if len(Ws) == 1:
-            return torch.mm(x, Ws[0].t() if trans else Ws[0])
-        out = x.new_empty(x.shape[0], Ws[0].shape[0] if trans else Ws[0].shape[1])
+            return torch.mm(x, Ws[0].t() if trans else Ws[0], out=out)
+        if out is None:
+            out = x.new_empty(x.shape[0], Ws[0].shape[0] if trans else Ws[0].shape[1])
         for (_, s, n), W in zip(self.ch, Ws):
             a = s - self.s0
             torch.mm(x[a:a + n], W.t() if trans else W, out=out[a:a + n])
         return out
 
-    def gu(self, x):
-        return self._mm(x, self._w("gu"), True)
+    def gu(self, x, out=None, sel=None):
+        return self._mm(x, self._w("gu"), True, out, sel)
 
-    def gu_t(self, x):
-        return self._mm(x, self._w("gu"), False)
+    def gu_t(self, x, out=None, sel=None):
+        return self._mm(x, self._w("gu"), False, out, sel)
 
-    def d(self, x):
-        return self._mm(x, self._w("d"), True)
+    def d(self, x, out=None, sel=None):
+        return self._mm(x, self._w("d"), True, out, sel)
 
-    def d_t(self, x):
-        return self._mm(x, self._w("d"), False)
+    def d_t(self, x, out=None, sel=None):
+        return self._mm(x, self._w("d"), False, out, sel)
 
     def release_gu(self):
         self.Wgu = None
@@ -698,7 +905,7 @@ class _DenseChunk:
 class _PoolChunk(_DenseChunk):
     """Dequantizes a chunk straight from ``StreamingExperts.pool`` into contiguous GPU buffers."""
 
-    def __init__(self, provider, layer, es, dtype, ch, s0, offs, scales=None):
+    def __init__(self, provider, layer, es, dtype, ch, s0, offs, scales=None, woff=None):
         super().__init__(provider, layer, es, dtype, ch, s0, offs, scales=scales)
         p = provider
         (og, ng, qg, kg, rg), (ou, nu, qu, ku, ru), (od, nd, qd, kd, rd) = p.layout[layer]
@@ -733,6 +940,33 @@ class _PoolChunk(_DenseChunk):
         return self.Wgu if part == "gu" else self.Wd
 
 
+class _BatchChunk(_DenseChunk):
+    """``_PoolChunk`` with one dequant launch and one grouped GEMM per chunk instead of one of each per expert."""
+
+    def __init__(self, provider, layer, es, dtype, ch, s0, offs, scales=None, woff=None):
+        from ..kernels.qgemm import dequant_many, ggemm
+        super().__init__(provider, layer, es, dtype, ch, s0, offs, scales=scales)
+        self.ggemm = ggemm
+        p = provider
+        (_, _, qg, kg, rg), (_, _, _, _, ru), (_, _, qd, kd, rd) = p.layout[layer]
+        own = _LayerSlots(p, layer, es) if woff is None else None
+        woff = own.off if own is not None else woff
+        self.Wgu = dequant_many(p.pool, woff[0], rg + ru, kg, qg, dtype)
+        self.Wd = dequant_many(p.pool, woff[2], rd, kd, qd, dtype)
+        if own is not None:
+            own.release()
+        self.xoff = offs
+        self.max_n = max(n for _, _, n in ch)
+        _check_experts(layer, es, self.Wgu, "gu", dtype)
+        _check_experts(layer, es, self.Wd, "d", dtype)
+
+    def _w(self, part):
+        return self.Wgu if part == "gu" else self.Wd
+
+    def _mm(self, x, Ws, trans, out=None, sel=None):
+        return self.ggemm(x.contiguous(), Ws, self.xoff, self.max_n, trans, out, sel)
+
+
 def _pool_ok(provider, layer) -> bool:
     if not hasattr(provider, "acquire_many"):
         return False
@@ -741,40 +975,40 @@ def _pool_ok(provider, layer) -> bool:
 
 
 class _FusedChunk:
-    def __init__(self, provider, layer, es, dtype, ch, s0, offs, scales=None):
+    def __init__(self, provider, layer, es, dtype, ch, s0, offs, scales=None, woff=None):
         from ..kernels.qgemm import qgemm
         self.qgemm = qgemm
         self.p, self.layer, self.es = provider, layer, es
-        self.slots = provider.acquire_many(layer, es)
-        self.base = _h2d_i32(self.slots, torch.device("cuda"), torch.int64) * provider.slot_bytes
-        self.xoff = torch.cat([offs.new_zeros(1), offs])
+        self.own = _LayerSlots(provider, layer, es) if woff is None else None
+        self.woff = self.own.off if woff is None else woff
+        self.xoff = offs
         self.max_n = max(n for _, _, n in ch)
         (self.og, self.ng, self.qg, self.kg, self.rg), (self.ou, self.nu, self.qu, self.ku, self.ru), \
             (self.od, self.nd, self.qd, self.kd, self.rd) = provider.layout[layer]
         self.joint = self.qg == self.qu and self.kg == self.ku and self.og + self.ng == self.ou
 
-    def _q(self, x, off, R, K, qt, trans, out=None):
-        return self.qgemm(x.contiguous(), self.p.pool, self.base + off, self.xoff, self.max_n, R, K, qt, trans, out)
+    def _q(self, x, off, R, K, qt, trans, out=None, sel=None):
+        return self.qgemm(x.contiguous(), self.p.pool, off, self.xoff, self.max_n, R, K, qt, trans, out, sel)
 
-    def gu(self, x):
+    def gu(self, x, out=None, sel=None):
         if self.joint:
-            return self._q(x, self.og, self.rg + self.ru, self.kg, self.qg, True)
-        y = x.new_empty(x.shape[0], self.rg + self.ru)
-        self._q(x, self.og, self.rg, self.kg, self.qg, True, y[:, :self.rg])
-        self._q(x, self.ou, self.ru, self.ku, self.qu, True, y[:, self.rg:])
+            return self._q(x, self.woff[0], self.rg + self.ru, self.kg, self.qg, True, out, sel)
+        y = out if out is not None else x.new_empty(x.shape[0] if sel is None else sel.numel(), self.rg + self.ru)
+        self._q(x, self.woff[0], self.rg, self.kg, self.qg, True, y[:, :self.rg], sel)
+        self._q(x, self.woff[1], self.ru, self.ku, self.qu, True, y[:, self.rg:], sel)
         return y
 
-    def gu_t(self, x):
+    def gu_t(self, x, out=None, sel=None):
         if self.joint:
-            return self._q(x, self.og, self.rg + self.ru, self.kg, self.qg, False)
-        return self._q(x[:, :self.rg], self.og, self.rg, self.kg, self.qg, False) + \
-            self._q(x[:, self.rg:], self.ou, self.ru, self.ku, self.qu, False)
+            return self._q(x, self.woff[0], self.rg + self.ru, self.kg, self.qg, False, out, sel)
+        y = self._q(x[:, :self.rg], self.woff[0], self.rg, self.kg, self.qg, False, out, sel)
+        return y.add_(self._q(x[:, self.rg:], self.woff[1], self.ru, self.ku, self.qu, False, None, sel))
 
-    def d(self, x):
-        return self._q(x, self.od, self.rd, self.kd, self.qd, True)
+    def d(self, x, out=None, sel=None):
+        return self._q(x, self.woff[2], self.rd, self.kd, self.qd, True, out, sel)
 
-    def d_t(self, x):
-        return self._q(x, self.od, self.rd, self.kd, self.qd, False)
+    def d_t(self, x, out=None, sel=None):
+        return self._q(x, self.woff[2], self.rd, self.kd, self.qd, False, out, sel)
 
     def release_gu(self):
         pass
@@ -783,7 +1017,8 @@ class _FusedChunk:
         pass
 
     def close(self):
-        self.p.release_many(self.layer, self.es, self.slots)
+        if self.own is not None:
+            self.own.release()
 
 
 def _fused_ok(provider, layer, scales=None) -> bool:
@@ -810,11 +1045,14 @@ def _combine_rows(rows, order, w, k, dtype=None, scale=None):
 
 POOL_CHUNK = env_bool("POOL_CHUNK", True)
 BALANCE_CHUNKS = env_bool("BALANCE_CHUNKS", True)
+BATCH_CHUNK = env_bool("BATCH_CHUNK", True)
 
 
-def _chunk_kind(fused: bool, ch, pool: bool = False):
+def _chunk_kind(fused: bool, ch, pool: bool = False, dtype=torch.bfloat16):
     if fused and max(n for _, _, n in ch) <= FUSED_MAX_N:
         return _FusedChunk
+    if fused and pool and BATCH_CHUNK and len(ch) > 1 and dtype.itemsize == 2:
+        return _BatchChunk
     return _PoolChunk if pool else _DenseChunk
 
 
@@ -823,6 +1061,54 @@ def _subchunks(ch, s0, s1, fused):
         e = ch[0][0]
         return [(a, min(a + CHUNK_ROWS, s1), [(e, a, min(a + CHUNK_ROWS, s1) - a)]) for a in range(s0, s1, CHUNK_ROWS)]
     return [(s0, s1, ch)]
+
+
+def _direct_ok(x, f16: bool, lora) -> bool:
+    return DIRECT_MOE and x.is_cuda and not f16 and lora is None
+
+
+def _direct_forward(x, w, order, segs, layer, provider, c, k, scales, fused, pool, gu_all=None):
+    """Every routed row is read straight from ``x`` inside the expert GEMM and written once to ``rows``; one kernel then
+    weights and sums the k rows of each token. No per-chunk gather, fp32 conversion or scatter-add. The gate/up
+    projections are left in ``gu_all`` [rows, 2 * expert_dim] if given."""
+    tok = order // k
+    rows = x.new_empty(order.numel(), x.shape[1])
+    slots = _layer_slots(provider, layer, segs, scales)
+    for ch, s0, s1, offs in _chunks(segs, c, x.device, fused and slots is not None, GROUP_BYTES_FWD):
+        kind = _chunk_kind(fused, ch, pool, x.dtype)
+        woff = slots.take(len(ch)) if slots is not None else None
+        W = kind(provider, layer, [e for e, _, _ in ch], x.dtype, ch, s0, offs, scales=scales, woff=woff)
+        gu = W.gu(x, sel=tok[s0:s1], out=None if gu_all is None else gu_all[s0:s1])
+        W.release_gu()
+        h = _act_fwd(gu, c)
+        del gu
+        W.d(h, out=rows[s0:s1])
+        W.close()
+    if slots is not None:
+        slots.release()
+    return _combine_rows(rows, order, w, k, x.dtype)
+
+
+def _direct_backward(x, gy, ws, order, segs, layer, provider, c, k, scales, fused, pool, gu_all=None):
+    tok = order // k
+    gy = gy.to(x.dtype)
+    rows, dws = x.new_empty(order.numel(), x.shape[1]), ws.new_empty(order.numel())
+    slots = _layer_slots(provider, layer, segs, scales)
+    for ch, s0, s1, offs in _chunks(segs, c, x.device, fused and slots is not None):
+        kind = _chunk_kind(fused, ch, pool, x.dtype)
+        woff = slots.take(len(ch)) if slots is not None else None
+        W = kind(provider, layer, [e for e, _, _ in ch], x.dtype, ch, s0, offs, scales=scales, woff=woff)
+        sel = tok[s0:s1]
+        gu, p = W.gu(x, sel=sel) if gu_all is None else gu_all[s0:s1], W.d_t(gy, sel=sel)
+        W.release_d()
+        dgu, dws[s0:s1] = _act_bwd(gu, p, ws[s0:s1], c)
+        del gu, p
+        W.gu_t(dgu, out=rows[s0:s1])
+        del dgu
+        W.close()
+    if slots is not None:
+        slots.release()
+    return rows, dws
 
 
 class ExpertsFn(torch.autograd.Function):
@@ -836,15 +1122,16 @@ class ExpertsFn(torch.autograd.Function):
         ctx.layer, ctx.provider, ctx.c, ctx.lora = layer, provider, c, lora
         ctx.bwd_keep = None if bwd_keep is None else (bwd_keep if isinstance(bwd_keep, (set, frozenset)) else set(bwd_keep))
         ctx.scales = scales
-        ctx.plan = None
+        ctx.plan = ctx.gu = None
         if skip:
             if plans is not None:
-                plan = plans.pop(key, None)
+                plan, gu = plans.pop(key, None), plans.pop(("gu", key), None)
                 if plan is not None:
                     order, segs, idx16 = plan
                     if idx16.shape == idx.shape:
                         guards.flag(f"layer {layer}: backward-phase routing differs from forward", idx16 != idx.to(torch.int16))
                         ctx.plan = (order, segs)
+                        ctx.gu = gu
                     else:
                         guards.flag(f"layer {layer}: backward-phase MoE chunk shape differs from forward",
                                     torch.ones((), dtype=torch.bool, device=x.device))
@@ -855,6 +1142,15 @@ class ExpertsFn(torch.autograd.Function):
             plans[key] = (order, segs, idx.to(torch.int16))
         f16 = f16_mod.ENABLED and x.is_cuda and x.dtype != torch.float32
         xdtype = torch.float16 if f16 else x.dtype
+        if _direct_ok(x, f16, lora):
+            provider.prepare(layer, [e for e, _, _ in segs])
+            keep = plans is not None and "gu_arena" in plans  # for the backward, which would compute them again
+            gu_all = x.new_empty(order.numel(), 2 * c.expert_dim) if keep else None
+            y = _direct_forward(x, w, order, segs, layer, provider, c, k, scales, _fused_ok(provider, layer, scales),
+                                POOL_CHUNK and _pool_ok(provider, layer), gu_all)
+            if keep:
+                plans["gu", key] = copy_to_pinned(gu_all, plans["gu_arena"])
+            return y
         lw = _lora_cast(lora, xdtype)
         tok = order // k
         if STREAM_MOE:
@@ -872,7 +1168,7 @@ class ExpertsFn(torch.autograd.Function):
         pool = POOL_CHUNK and _pool_ok(provider, layer)
         for ch, s0, s1, offs in _chunks(segs, c, x.device):
             es = [e for e, _, _ in ch]
-            W = _chunk_kind(fused, ch, pool)(provider, layer, es, xdtype, ch, s0, offs, scales=scales)
+            W = _chunk_kind(fused, ch, pool, xdtype)(provider, layer, es, xdtype, ch, s0, offs, scales=scales)
             sub = _subchunks(ch, s0, s1, fused)
             for si, (ss0, ss1, sch) in enumerate(sub):
                 if STREAM_MOE:
@@ -924,7 +1220,7 @@ class ExpertsFn(torch.autograd.Function):
         layer, provider, lora, scales = ctx.layer, ctx.provider, ctx.lora, ctx.scales
         group = _group if (HOST_SEQ and not _fused_ok(provider, layer, scales)) else _group_by_count
         order, segs = ctx.plan if ctx.plan is not None else group(idx, ctx.c.n_experts)
-        ctx.plan = None
+        gu_all, ctx.plan, ctx.gu = ctx.gu, None, None
         if ctx.bwd_keep is not None:
             kept_segs, chunks, pos = [], [], 0
             for e, s, n in segs:
@@ -944,6 +1240,14 @@ class ExpertsFn(torch.autograd.Function):
         if not segs:
             ga = g if g else [None] * 4
             return (torch.zeros_like(x), torch.zeros_like(w), None, *ga, None, None, None, None, None, None, None, None, None)
+        if R == N * k and _direct_ok(x, f16, lora):
+            provider.prepare(layer, [e for e, _, _ in segs])
+            rows, dws = _direct_backward(x, gy, ws, order, segs, layer, provider, ctx.c, k, scales,
+                                         _fused_ok(provider, layer, scales), POOL_CHUNK and _pool_ok(provider, layer),
+                                         None if gu_all is None else gu_all.to(x.device, non_blocking=True))
+            dw = torch.empty_like(dws)
+            dw[order] = dws
+            return (_combine_rows(rows, order, None, k, x.dtype), dw.view(N, k).to(w.dtype), None, *[None] * 13)
         dws = ws.new_empty(R)
         if STREAM_MOE:
             dx_tok = torch.zeros(N, H, dtype=torch.float32, device=x.device)
@@ -960,7 +1264,7 @@ class ExpertsFn(torch.autograd.Function):
         pool = POOL_CHUNK and _pool_ok(provider, layer)
         for ch, s0, s1, offs in _chunks(segs, ctx.c, x.device):
             es = [e for e, _, _ in ch]
-            W = _chunk_kind(fused, ch, pool)(provider, layer, es, xdtype, ch, s0, offs, scales=scales)
+            W = _chunk_kind(fused, ch, pool, xdtype)(provider, layer, es, xdtype, ch, s0, offs, scales=scales)
             sub = _subchunks(ch, s0, s1, fused)
             for si, (ss0, ss1, sch) in enumerate(sub):
                 wc = ws[ss0:ss1]
