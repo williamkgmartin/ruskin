@@ -230,7 +230,9 @@ ruskin train \
   --data my_sft_data.jsonl \
   --preset standard \
   --max-len 1024 \
-  --steps 50 \
+  --tokens-per-step 32768 \
+  --token-mean \
+  --steps 60 \
   --out runs/qwen397b_standard
 ```
 Training reads the experts from the SSD and does not write them, so it does not use up the drive's write endurance. `ruskin` logs the drive's temperature and the GiB read per step.
