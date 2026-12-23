@@ -29,6 +29,23 @@ preset was still called `exact`.
 - **The clock.** It starts with the process and includes model load, compilation, every step and saving the adapters. The page
   cache is emptied first. Neither engine evaluates during training.
 
+## Results
+
+Mean of three seeds, with the lowest and highest seed in brackets. Speed is tokens divided by step time over steps 11–80.
+
+| GGUF | Engine | Time for 80 steps (min) | Speed (tok/s) | Held-out loss | Accuracy (%) |
+|---|---|---:|---:|---:|---:|
+| 4-bit | *(base model)* | — | — | 0.3226 | 52.0 |
+| | Ruskin `standard` | 10.1 (9.9–10.2) | 1,266 (1,264–1,268) | 0.0809 (0.0791–0.0828) | 84.6 (84.4–85.0) |
+| | Unsloth | 17.1 (16.2–17.7) | 776 (750–812) | 0.0840 (0.0796–0.0867) | 84.2 (83.6–85.2) |
+| 8-bit | *(base model)* | — | — | 0.3505 | 51.5 |
+| | Ruskin `standard` | 13.7 (13.5–14.0) | 1,136 (1,136–1,137) | 0.0827 (0.0800–0.0866) | 84.4 (84.1–84.7) |
+| | Ruskin `fast` | 12.1 (11.9–12.6) | 1,373 (1,332–1,398) | 0.0877 (0.0845–0.0928) | 83.6 (81.8–85.3) |
+| | Unsloth | 24.1 (23.9–24.3) | 609 (604–613) | 0.0848 (0.0819–0.0901) | 84.2 (83.5–85.4) |
+
+`standard` and Unsloth reach the same quality within the spread between seeds; `standard` gets there 1.7× (4-bit) and 1.8× (8-bit) sooner.
+Unsloth's 8-bit speed rose from 521 tok/s over steps 11–20 to 700 over steps 71–80.
+
 ## Unsloth's settings
 
 We tuned Unsloth with its own options and kept the fastest: its padding-free packing, layer-major training with
@@ -39,7 +56,7 @@ Two things to know:
 
 - Qwen4's linear-attention input is one matrix in the GGUF and two in Unsloth. We tie the two LoRA A matrices so both engines train
   the same adapter and one evaluator can score it.
-- Unsloth's 8-bit speed rises during a run, so a longer run would narrow the gap somewhat. `log.jsonl` has every step.
+- Unsloth's 8-bit speed rises during a run, so a longer run would narrow the gap: at its final speed Ruskin is 1.6× faster per step. `log.jsonl` has every step.
 
 ## Ruskin's settings
 
