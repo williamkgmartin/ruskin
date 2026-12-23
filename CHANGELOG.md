@@ -21,6 +21,7 @@ All notable changes to **Ruskin** (`ruskin`) are documented in this file.
 - `--prefix-cache-layer` is now marked **experimental**: it prints a notice when used and is no longer documented in the README. In fixed-time tests on Qwen4-35B-A3B it reached higher eval loss than full-depth `--preset fast`.
 
 ### Fixed
+- Pinned expert buffers under 2 MiB are page-aligned. Before, `O_DIRECT` reads into them could fail with `Invalid argument` on some disks, such as Colab's. Only very small models have buffers of that size.
 - Activation offload reuses one CUDA stream per model instead of creating a new `torch.cuda.Stream()` on every training step, and takes the current stream of the model's own device.
 - A step that ran out of VRAM and was retried now reports its full time, failed attempts included. The log adds `oom_retry_s` and `tokens_per_micro`.
 
