@@ -130,7 +130,8 @@ def eval_loss_ruskin(
     if model._ple_table is not None:  # the rows' table entries in one sequential pass, as the trainer does
         t0 = time.perf_counter()
         model._ple_table.preload([t[0] for t in test], 4 << 30)
-        model._ple_table._preloader.join()
+        if model._ple_table._preloader is not None:  # None: the whole table is already in RAM
+            model._ple_table._preloader.join()
         held = model._ple_table._held
         print(f"PLE rows preloaded: {0 if held is None else len(held[0])} in {time.perf_counter() - t0:.0f}s", flush=True)
     model.set_experts(provider)
