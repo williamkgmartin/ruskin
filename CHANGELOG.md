@@ -19,6 +19,7 @@ All notable changes to **Ruskin** (`ruskin`) are documented in this file.
 
 ### Fixed
 - Activation offload reuses one CUDA stream per model instead of creating a new `torch.cuda.Stream()` on every training step, and takes the current stream of the model's own device.
+- A step that ran out of VRAM and was retried now reports its full time, failed attempts included. The log adds `oom_retry_s` and `tokens_per_micro`.
 
 ## [0.1.0] - 2026-12-13
 

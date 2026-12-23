@@ -1088,6 +1088,7 @@ def run_train(cfg: TrainConfig) -> dict:
                     train, order, pos, examples_per_step, effective_max_step_tokens)])
 
             max_oom_retries = 4
+            t_step = time.perf_counter()  # includes attempts that ran out of VRAM; ``t`` restarts on every attempt
             for oom_attempt in range(max_oom_retries + 1):
                 micros, micro_ex_ids = make_indexed_step(batch, batch_indices, tokens_per_micro, pad, cfg.token_mean, cfg.micro_cost)
                 max_micro_rows = max(mb.ids.shape[0] for mb in micros)
@@ -1247,9 +1248,11 @@ def run_train(cfg: TrainConfig) -> dict:
                 opt.step()
                 sched.step()
 
-            dt = time.perf_counter() - t
+            now = time.perf_counter()
+            dt = now - t_step
+            retry_s = t - t_step
             st = provider.stats
-            provider.tune(dt)
+            provider.tune(dt - retry_s)
             ntok = sum(mb.n_tokens for mb in micros)
             disk_gb = _nvme_read_gb(nvme_dev) - disk0
             host_read_gbs = float("nan")
@@ -1262,6 +1265,7 @@ def run_train(cfg: TrainConfig) -> dict:
                 "train_clock_s": train_clock(),
                 "step": step, "loss": loss.item(), "grad_norm": gnorm.item(), "lr": sched.get_last_lr()[0],
                 "tokens": ntok, "step_s": dt, "tok_s": ntok / dt,
+                "oom_retry_s": retry_s if oom_attempt else 0.0, "tokens_per_micro": tokens_per_micro,
                 "t_forward": timer.t["forward"], "t_backward": timer.t["backward"], "t_loss": timer.t["loss"],
                 "h2d_gb": st.bytes_h2d / (1 << 30), "hit_rate": st.hits / max(1, st.hits + st.misses),
                 "expert_stall_s": st.stall_s, "expert_host_copy_s": st.host_copy_s,
