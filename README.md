@@ -351,6 +351,7 @@ Ruskin builds on ideas and tooling from the open-source MoE and GGUF ecosystem:
 - **[FreeToken](https://github.com/FlashML-org/FreeToken)** — foundation for RuskInfer's low-VRAM MoE serving engine.
 - **[experts4bit-qlora](https://github.com/pjordanandrsn/experts4bit-qlora)** — earlier 4-bit MoE expert offloading system introducing layer-major execution.
 - **[llama.cpp / ggml](https://github.com/ggml-org/llama.cpp)** — GGUF container format, quantization layouts, and LoRA adapter specification.
+- **[Unsloth](https://github.com/unslothai/unsloth)** — efficient open-source fine-tuning, and the dynamic GGUF quants used in our examples and benchmarks.
 
 ## Documentation & Testing
 
