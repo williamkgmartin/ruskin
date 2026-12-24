@@ -38,7 +38,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "peft>=0.14", "ruff>=0.8"]
+dev = ["pytest>=8.0", "hypothesis>=6.100", "peft>=0.14", "ruff>=0.8"]
 datasets = ["datasets>=3.0"]
 serve = ["ruskinfer>=0.2.0"]
 wandb = ["wandb>=0.18"]
