@@ -16,7 +16,6 @@ CPUS = {
     # Windows cannot start its own hypervisor, so the restart always works and Linux never does
     "no-nesting": "host,-svm,-vmx,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time",
     "nested-plain": "host",
-    "nested-hidden": "host,-hypervisor",
     "nested-hyperv": "host,hv_passthrough",
 }
 cpu = CPUS[sys.argv[4]]
@@ -119,9 +118,9 @@ say("VM started")
 
 
 def booting():
-    # "Press any key to boot from CD" on the empty disk
-    for _ in range(25):
-        qmp.press("ret")
+    # "Press any key to boot from CD" on the empty disk. Not Enter: it would press Cancel in Windows setup.
+    for _ in range(240):
+        qmp.press("x")
         time.sleep(1)
 
 

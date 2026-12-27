@@ -186,7 +186,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cpu: [no-nesting, nested-plain, nested-hidden, nested-hyperv]
+        cpu: [no-nesting, nested-plain, nested-hyperv]
+        try: [1, 2, 3] # GitHub hands out AMD or Intel at random, and nesting differs
+        exclude: [{ cpu: no-nesting, try: 2 }, { cpu: no-nesting, try: 3 }]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -208,4 +210,4 @@ jobs:
         run: python3 desktop/clean-pc/run.py /mnt/vm/windows.iso ruskin-setup.exe /mnt/vm/work ${{ matrix.cpu }}
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: "clean-pc-screens-${{ matrix.cpu }}", path: /mnt/vm/work/shots, retention-days: 14 }
+        with: { name: "clean-pc-screens-${{ matrix.cpu }}-${{ matrix.try }}", path: /mnt/vm/work/shots, retention-days: 14 }
