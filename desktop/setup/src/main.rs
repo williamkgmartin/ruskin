@@ -29,10 +29,12 @@ mod app {
     use std::fs;
     use std::io::Write;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     const ROOTFS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rootfs.tar.gz"));
     const RUSKIN: &str = "0.2.0";
     const RUSKINFER: &str = "0.2.0";
+    const WSL_MSI: &str = "https://github.com/microsoft/WSL/releases/download/3.0.5/wsl.3.0.5.0.x64.msi";
     const RESTART: i32 = 3010; // Windows' own "success, restart needed"
 
     struct Opts {
@@ -82,18 +84,31 @@ mod app {
         let _ = fs::create_dir_all(&o.dir);
         let mut log = String::new();
         let mut try_run = |program: &str, args: &[&str]| {
-            let (code, out) = wsl::run_code(program, args);
+            let (code, out) = wsl::run_for(wsl::cmd(program).args(args), Duration::from_secs(1200));
             log += &format!("> {program} {}\n{out}\nexit {code}\n\n", args.join(" "));
             let _ = fs::write(o.dir.join("enable-wsl.log"), &log);
             code
         };
         // The one Windows feature WSL2 needs. 3010 says it starts working after a restart.
         let feature = try_run("dism.exe", &["/online", "/enable-feature", "/featurename:VirtualMachinePlatform", "/all", "/norestart", "/quiet"]);
-        for args in [&["--install", "--no-distribution"][..], &["--update", "--web-download"], &["--install", "--no-distribution", "--web-download"]] {
-            if wsl::present() {
-                break;
+        // Microsoft's own package, fetched directly. `wsl --install` is only the fallback: it does nothing on some PCs.
+        if !wsl::present() {
+            let dir = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into())).join("Temp").join(format!("ruskin-{}", std::process::id()));
+            let msi = dir.join("wsl.msi").to_string_lossy().into_owned();
+            let _ = fs::create_dir_all(&dir);
+            let signed = format!(
+                "$s = Get-AuthenticodeSignature '{msi}'; $s.Status; $s.SignerCertificate.Subject; \
+                 if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {{ exit 1 }}"
+            );
+            if try_run("curl.exe", &["-fsSL", "--retry", "5", "--retry-all-errors", "-o", &msi, WSL_MSI]) == 0
+                && try_run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &signed]) == 0
+            {
+                try_run("msiexec.exe", &["/i", &msi, "/quiet", "/norestart"]);
             }
-            try_run("wsl.exe", args);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        if !wsl::present() {
+            try_run("wsl.exe", &["--install", "--no-distribution"]);
         }
         match (wsl::present(), feature) {
             (false, _) => 1,
@@ -200,10 +215,9 @@ mod app {
             return Err(out);
         }
         // Booting it proves the virtual machine works, not just that files were copied.
-        match wsl::inside(&["true"]).output() {
-            Ok(r) if r.status.success() => fs::remove_file(importing).map_err(s),
-            Ok(r) => Err(String::from_utf8_lossy(&r.stdout).trim().to_string()),
-            Err(e) => Err(e.to_string()),
+        match wsl::run_for(&mut wsl::inside(&["true"]), Duration::from_secs(120)) {
+            (0, _) => fs::remove_file(importing).map_err(s),
+            (_, out) => Err(out),
         }
     }
 

@@ -43,23 +43,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: ruskin-setup, path: desktop/setup/target/release/ruskin-setup.exe }
 
-  # How a Windows without the WSL package answers. Informational.
-  stub:
-    runs-on: windows-2025
-    timeout-minutes: 12
-    steps:
-      - shell: pwsh
-        env: { WSL_UTF8: "1" }
-        run: |
-          wsl --uninstall; "uninstall exit $LASTEXITCODE"
-          foreach ($a in "--status", "--install --no-distribution", "--version", "--update --web-download", "--version", "--install --no-distribution --web-download", "--version") {
-            $p = Start-Process wsl.exe -ArgumentList $a -NoNewWindow -PassThru -RedirectStandardOutput out.txt -RedirectStandardError err.txt
-            $done = $p.WaitForExit(120000); if (-not $done) { $p.Kill() }
-            "=== wsl $a -> finished=$done exit=$($p.ExitCode)"; Get-Content out.txt, err.txt
-          }
-          Get-AppxPackage *WindowsSubsystemForLinux* | Select-Object Name, Version
-          exit 0
-
   # Same user with administrator rights stripped, as a normal double-click runs.
   not-admin:
     needs: exe
@@ -86,7 +69,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [has-wsl, no-wsl, interrupted, keeps-others]
+        case: [has-wsl, no-wsl, interrupted, keeps-others, keeps-others-2, keeps-others-3, keeps-others-4]
     defaults: { run: { shell: pwsh } }
     env: { WSL_UTF8: "1" }
     steps:
@@ -112,13 +95,18 @@ jobs:
           New-Item "$dir\importing" -ItemType File | Out-Null
           wsl -d RuskinDesktop -u root --exec rm -rf /home/ruskin
       - name: Someone else's distro
-        if: matrix.case == 'keeps-others'
+        if: startsWith(matrix.case, 'keeps-others')
+        timeout-minutes: 6
         run: |
           .\ruskin-setup.exe install --no-gpu --no-packages; if ($LASTEXITCODE) { exit 1 }
-          wsl --export RuskinDesktop other.tar; wsl --import Ruskin C:\other other.tar --version 2
+          "export"; wsl --export RuskinDesktop other.tar
+          "import"; wsl --import Ruskin C:\other other.tar --version 2
+          "touch"
           wsl -d Ruskin --exec touch /home/ruskin/precious
+          "uninstall"
           .\ruskin-setup.exe uninstall; if ($LASTEXITCODE) { exit 1 }
       - name: Install into a path with spaces
+        timeout-minutes: 8
         run: |
           $t = Measure-Command { .\ruskin-setup.exe install --no-gpu --no-packages --dir "C:\My Files\Ruskin" | Out-Default }
           $code = $LASTEXITCODE
@@ -130,16 +118,18 @@ jobs:
           if ($who -ne 'ruskin') { throw "runs as $who" }
           wsl -d RuskinDesktop --exec ls -d /home/ruskin; if ($LASTEXITCODE) { exit 1 }
       - name: Install again changes nothing
+        timeout-minutes: 8
         run: |
           wsl -d RuskinDesktop --exec touch /home/ruskin/my-run
           .\ruskin-setup.exe install --no-gpu --no-packages --dir "C:\My Files\Ruskin"; if ($LASTEXITCODE) { exit 1 }
           wsl -d RuskinDesktop --exec ls /home/ruskin/my-run; if ($LASTEXITCODE) { exit 1 }
       - name: Uninstall
+        timeout-minutes: 5
         run: |
           .\ruskin-setup.exe uninstall --dir "C:\My Files\Ruskin"; if ($LASTEXITCODE) { exit 1 }
           if (Test-Path "C:\My Files\Ruskin") { throw "files left behind" }
           if ((wsl --list --quiet) -contains 'RuskinDesktop') { throw "distro left behind" }
-          if ('${{ matrix.case }}' -eq 'keeps-others') { wsl -d Ruskin --exec ls /home/ruskin/precious; if ($LASTEXITCODE) { exit 1 } }
+          if ('${{ matrix.case }}' -like 'keeps-others*') { wsl -d Ruskin --exec ls /home/ruskin/precious; if ($LASTEXITCODE) { exit 1 } }
           $global:LASTEXITCODE = 0
 
   full:
@@ -157,9 +147,10 @@ jobs:
         with: { name: ruskin-setup }
       - name: Kill setup in the middle of the downloads
         if: matrix.case == 'killed'
+        timeout-minutes: 5
         run: |
           $p = Start-Process .\ruskin-setup.exe -ArgumentList 'install --no-gpu --dir D:\Ruskin' -PassThru -NoNewWindow
-          while (-not (Select-String -Quiet '@@packages' D:\Ruskin\setup.log -ErrorAction Ignore)) { Start-Sleep -Milliseconds 200 }
+          while (-not ((Test-Path D:\Ruskin\setup.log) -and (Get-Content D:\Ruskin\setup.log -Raw) -match 'driver CUDA')) { Start-Sleep -Milliseconds 200 }
           Start-Sleep 6; $p.Kill(); Get-Process wsl -ErrorAction Ignore | Stop-Process -Force
           wsl -d RuskinDesktop --exec cat /home/ruskin/.provisioned; "finished before the kill: $($LASTEXITCODE -eq 0)"
           exit 0
