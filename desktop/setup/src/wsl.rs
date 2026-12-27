@@ -19,13 +19,18 @@ pub fn cmd(program: &str) -> Command {
 
 /// Run a program to the end: (succeeded, stdout + stderr).
 pub fn run(program: &str, args: &[&str]) -> (bool, String) {
+    let (code, out) = run_code(program, args);
+    (code == 0, out)
+}
+
+pub fn run_code(program: &str, args: &[&str]) -> (i32, String) {
     match cmd(program).args(args).stdin(Stdio::null()).output() {
         Ok(o) => {
             let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
             s.push_str(&String::from_utf8_lossy(&o.stderr));
-            (o.status.success(), s.replace('\0', "").trim().to_string())
+            (o.status.code().unwrap_or(-1), s.replace('\0', "").trim().to_string())
         }
-        Err(e) => (false, e.to_string()),
+        Err(e) => (-1, e.to_string()),
     }
 }
 

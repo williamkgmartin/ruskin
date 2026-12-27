@@ -5,13 +5,15 @@ main() {
   local want="ruskin==$1 ruskinfer==$2" need_gpu=$3
   export UV_HTTP_TIMEOUT=120 UV_LINK_MODE=hardlink PATH=/usr/local/bin:/usr/bin:/bin
   local env=$HOME/env mark=$HOME/.provisioned
+  # Closing setup can leave its last run finishing in here: wait for it rather than race it.
+  exec 9>"$HOME/.setup.lock"; flock 9
   if [ "$(cat "$mark" 2>/dev/null)" != "$want" ]; then
     echo "@@packages"
     [ -x "$env/bin/python" ] || uv venv -q --clear --python /usr/bin/python3 "$env"
     export VIRTUAL_ENV=$env
     # CUDA 12 drivers need the cu126 torch build; PyPI's default is CUDA 13.
-    local cuda
-    cuda=$(python3 - <<'PY'
+    local cuda=${RUSKIN_CUDA:-} # set only by tests
+    [ -n "$cuda" ] || cuda=$(python3 - <<'PY'
 import ctypes
 for lib in ("/usr/lib/wsl/lib/libcuda.so.1", "libcuda.so.1"):
     try:

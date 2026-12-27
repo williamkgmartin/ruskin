@@ -70,21 +70,36 @@ mod app {
                 println!("{}", json!({"pc": pc.json(), "wsl": wsl::present(), "installed": wsl::distro_exists(), "blockers": b}));
                 (!b.is_empty()) as i32
             }
-            Some("enable-wsl") => enable_wsl(),
+            Some("enable-wsl") => enable_wsl(&o),
             Some("smoke") => smoke(&o),
             Some("uninstall") => uninstall(&o),
             None | Some("install") | Some(_) => install(&o),
         }
     }
 
-    /// The only part that needs an administrator.
-    fn enable_wsl() -> i32 {
-        let (ok, out) = wsl::run("wsl.exe", &["--install", "--no-distribution"]);
-        println!("{out}");
-        if !wsl::present() {
-            println!("{}", wsl::run("wsl.exe", &["--update", "--web-download"]).1);
+    /// The only part that needs an administrator. Its window is hidden, so it keeps a log.
+    fn enable_wsl(o: &Opts) -> i32 {
+        let _ = fs::create_dir_all(&o.dir);
+        let mut log = String::new();
+        let mut try_run = |program: &str, args: &[&str]| {
+            let (code, out) = wsl::run_code(program, args);
+            log += &format!("> {program} {}\n{out}\nexit {code}\n\n", args.join(" "));
+            let _ = fs::write(o.dir.join("enable-wsl.log"), &log);
+            code
+        };
+        // The one Windows feature WSL2 needs. 3010 says it starts working after a restart.
+        let feature = try_run("dism.exe", &["/online", "/enable-feature", "/featurename:VirtualMachinePlatform", "/all", "/norestart", "/quiet"]);
+        for args in [&["--install", "--no-distribution"][..], &["--update", "--web-download"], &["--install", "--no-distribution", "--web-download"]] {
+            if wsl::present() {
+                break;
+            }
+            try_run("wsl.exe", args);
         }
-        !(ok || wsl::present()) as i32
+        match (wsl::present(), feature) {
+            (false, _) => 1,
+            (true, RESTART) => RESTART,
+            _ => 0,
+        }
     }
 
     fn install(o: &Opts) -> i32 {
@@ -159,9 +174,10 @@ mod app {
             }
             step("permission");
             let exe = std::env::current_exe().map_err(|e| fail("setup", e.to_string()))?;
-            match win::elevate(&exe, "enable-wsl") {
+            match win::elevate(&exe, &format!("enable-wsl --dir \"{}\"", o.dir.display())) {
                 None => return Err(fail("permission", "Ruskin needs your permission to turn on a Windows feature.")),
                 Some(0) => {}
+                Some(c) if c == RESTART as u32 => return restart(o),
                 Some(_) => return Err(fail("wsl", "Windows could not turn on WSL. Check your internet connection and try again.")),
             }
             asked = true;
@@ -244,7 +260,7 @@ mod app {
                 return fail("uninstall", out);
             }
         }
-        for f in ["linux", "importing", "linux.tar.gz", "setup.log", "engine.log", "engine.json"] {
+        for f in ["linux", "importing", "linux.tar.gz", "setup.log", "enable-wsl.log", "ruskin-setup.exe", "engine.log", "engine.json"] {
             let p = o.dir.join(f);
             let _ = if p.is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
         }

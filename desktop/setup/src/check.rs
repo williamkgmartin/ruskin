@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 
 pub const MIN_BUILD: u32 = 19044; // Windows 10 21H2: first release with CUDA in WSL2
 pub const MIN_DRIVER: u32 = 550;
-pub const MIN_DISK_GB: u64 = 25;
+pub const MIN_DISK_GB: u64 = 12; // a full install measures 6.5 GB, plus downloads in flight. Models come on top.
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Pc {

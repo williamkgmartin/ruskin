@@ -43,6 +43,41 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: ruskin-setup, path: desktop/setup/target/release/ruskin-setup.exe }
 
+  # How a Windows without the WSL package answers. Informational.
+  stub:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - shell: pwsh
+        env: { WSL_UTF8: "1" }
+        run: |
+          wsl --uninstall; "uninstall exit $LASTEXITCODE"
+          foreach ($a in "--status", "--install --no-distribution", "--version", "--update --web-download", "--version", "--install --no-distribution --web-download", "--version") {
+            $p = Start-Process wsl.exe -ArgumentList $a -NoNewWindow -PassThru -RedirectStandardOutput out.txt -RedirectStandardError err.txt
+            $done = $p.WaitForExit(120000); if (-not $done) { $p.Kill() }
+            "=== wsl $a -> finished=$done exit=$($p.ExitCode)"; Get-Content out.txt, err.txt
+          }
+          Get-AppxPackage *WindowsSubsystemForLinux* | Select-Object Name, Version
+          exit 0
+
+  # Same user with administrator rights stripped, as a normal double-click runs.
+  not-admin:
+    needs: exe
+    runs-on: windows-2025
+    timeout-minutes: 10
+    env: { WSL_UTF8: "1" }
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: ruskin-setup }
+      - shell: pwsh
+        run: |
+          "@echo off`r`ncd /d $PWD`r`nnet session >nul 2>&1 && echo ADMIN || echo NOT ADMIN`r`nruskin-setup.exe install --no-gpu --no-packages`r`necho code %errorlevel%`r`nwsl -d RuskinDesktop --exec whoami`r`necho END" | Set-Content -Encoding ascii t.cmd
+          runas /trustlevel:0x20000 "cmd /c $PWD\t.cmd > $PWD\out.txt 2>&1"
+          foreach ($i in 1..90) { Start-Sleep 1; if (Select-String -Quiet '^END' out.txt -ErrorAction Ignore) { break } }
+          $out = Get-Content out.txt; $out
+          if ($out -notcontains 'NOT ADMIN ' -and $out -notcontains 'NOT ADMIN') { throw 'still admin' }
+          if ($out -notcontains 'code 0') { throw 'needs admin' }
+
   # Hosted runners have no GPU, never show UAC and cannot restart: those need a real PC.
   mechanics:
     needs: exe
@@ -86,7 +121,9 @@ jobs:
       - name: Install into a path with spaces
         run: |
           $t = Measure-Command { .\ruskin-setup.exe install --no-gpu --no-packages --dir "C:\My Files\Ruskin" | Out-Default }
-          if ($LASTEXITCODE) { exit 1 }
+          $code = $LASTEXITCODE
+          Get-Content "C:\My Files\Ruskin\enable-wsl.log" -ErrorAction Ignore
+          if ($code) { exit 1 }
           "installed in $([int]$t.TotalSeconds) s"
           wsl --list --verbose
           $who = wsl -d RuskinDesktop --exec whoami
@@ -109,11 +146,23 @@ jobs:
     needs: exe
     runs-on: windows-2025
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [cuda13, cuda12, killed]
     defaults: { run: { shell: pwsh } }
-    env: { WSL_UTF8: "1" }
+    env: { WSL_UTF8: "1", WSLENV: RUSKIN_CUDA, RUSKIN_CUDA: "${{ matrix.case == 'cuda12' && '12' || '' }}" }
     steps:
       - uses: actions/download-artifact@v4
         with: { name: ruskin-setup }
+      - name: Kill setup in the middle of the downloads
+        if: matrix.case == 'killed'
+        run: |
+          $p = Start-Process .\ruskin-setup.exe -ArgumentList 'install --no-gpu --dir D:\Ruskin' -PassThru -NoNewWindow
+          while (-not (Select-String -Quiet '@@packages' D:\Ruskin\setup.log -ErrorAction Ignore)) { Start-Sleep -Milliseconds 200 }
+          Start-Sleep 6; $p.Kill(); Get-Process wsl -ErrorAction Ignore | Stop-Process -Force
+          wsl -d RuskinDesktop --exec cat /home/ruskin/.provisioned; "finished before the kill: $($LASTEXITCODE -eq 0)"
+          exit 0
       - name: Install everything
         run: |
           $t = Measure-Command { .\ruskin-setup.exe install --no-gpu --dir D:\Ruskin | Out-Default }
