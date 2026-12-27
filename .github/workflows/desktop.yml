@@ -182,13 +182,7 @@ jobs:
   clean-pc:
     needs: exe
     runs-on: ubuntu-latest
-    timeout-minutes: 130
-    strategy:
-      fail-fast: false
-      matrix:
-        cpu: [no-nesting, nested-plain, nested-hyperv]
-        try: [1, 2, 3] # GitHub hands out AMD or Intel at random, and nesting differs
-        exclude: [{ cpu: no-nesting, try: 2 }, { cpu: no-nesting, try: 3 }]
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -207,7 +201,7 @@ jobs:
           curl -fL --retry 5 -sS -o /mnt/vm/windows.iso -w '%{url_effective}\n%{size_download} bytes\n' \
             'https://go.microsoft.com/fwlink/?linkid=2289031&clcid=0x409&culture=en-us&country=us'
       - name: Use it like a person
-        run: python3 desktop/clean-pc/run.py /mnt/vm/windows.iso ruskin-setup.exe /mnt/vm/work ${{ matrix.cpu }}
+        run: python3 desktop/clean-pc/run.py /mnt/vm/windows.iso ruskin-setup.exe /mnt/vm/work
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: "clean-pc-screens-${{ matrix.cpu }}-${{ matrix.try }}", path: /mnt/vm/work/shots, retention-days: 14 }
+        with: { name: clean-pc-screens, path: /mnt/vm/work/shots, retention-days: 14 }

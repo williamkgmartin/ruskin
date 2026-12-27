@@ -3,7 +3,7 @@
 `ruskin-setup.exe` installs Ruskin and RuskInfer into a private WSL distro called `RuskinDesktop`.
 There is no window yet: it prints one JSON line per step, which the GUI will draw.
 
-Tested exe: `ruskin-setup` artifact of <https://github.com/williamkgmartin/ruskin/actions/runs/52035692831> (commit 2506b26).
+Tested exe: `ruskin-setup` artifact of <https://github.com/williamkgmartin/ruskin/actions/runs/52058022663> (commit 2986604).
 
 ## Verified on Windows Server 2025 (`.github/workflows/desktop.yml`)
 
@@ -14,20 +14,31 @@ Tested exe: `ruskin-setup` artifact of <https://github.com/williamkgmartin/ruski
 - Uninstall removes only our distro and files
 - Daemon reachable from Windows, needs its token, survives 75 s idle, reattaches, stops
 
+## Verified on a clean Windows 11 that never had WSL (`clean-pc` job, a VM)
+
+- Runs as a normal user, one permission prompt. Declining it gives a clear error, and trying again works
+- Accepting turns the feature on, installs WSL and asks for a restart, in about a minute
+- After the restart setup continues by itself, even if the downloaded exe was deleted
+- With virtualization unavailable it says "Turn on virtualization in your PC's BIOS."
+- A browser download gets the full "Windows protected your PC" screen with only "Don't run" and "More info"
+  showing (what is behind "More info" was not clicked through).
+  The permission prompt says "Publisher: Unknown"
+
+Linux cannot start in that VM: Windows fails to boot with nested virtualization on GitHub's AMD and Intel machines.
+
 ## Not verified: needs a real PC
 
-Do 1 to 3 on any NVIDIA PC. They leave existing WSL distros alone: never run `wsl --shutdown`,
+Do 1 and 2 on any NVIDIA PC. They leave existing WSL distros alone: never run `wsl --shutdown`,
 `wsl --uninstall` or `wsl --unregister` on anything but `RuskinDesktop` there.
 
-1. **Download warning.** Download the exe in Edge and double-click it. It is unsigned, so expect SmartScreen. Note what is shown.
-2. **GPU.** `ruskin-setup.exe check`, then `ruskin-setup.exe install --dir D:\Ruskin`.
+1. **GPU.** `ruskin-setup.exe check`, then `ruskin-setup.exe install --dir D:\Ruskin`.
    `D:\Ruskin\setup.log` must say `cuda True`. Then:
    `wsl -d RuskinDesktop --exec /home/ruskin/env/bin/ruskin doctor`
-3. **Chat.** Serve a model from inside the distro and call `http://127.0.0.1:8000/v1/chat/completions` from Windows:
+2. **Chat.** Serve a model from inside the distro and call `http://127.0.0.1:8000/v1/chat/completions` from Windows:
    `wsl -d RuskinDesktop --exec /home/ruskin/env/bin/ruskin-serve <model.gguf>`. Time the first and second start.
-4. **Permission and restart.** Needs a PC or VM where WSL was never enabled (a Windows 11 Hyper-V VM with nested
-   virtualization works; add `--no-gpu`). Expect one UAC prompt, `{"restart":true}` and exit code 3010.
-   Restart: setup must continue by itself after sign-in. Check `enable-wsl.log`. Also decline the UAC prompt once.
+3. **First-time WSL straight through to Linux.** Both halves pass, but never on one machine. Needs a PC where WSL was
+   never enabled, or a Windows 11 Hyper-V VM with nested virtualization and `--no-gpu`. After the restart
+   `events.log` must end with `{"done":true}`. If not, see `wsl-error.log` and `enable-wsl.log`.
 
 ## Known gaps
 
@@ -35,4 +46,4 @@ Do 1 to 3 on any NVIDIA PC. They leave existing WSL distros alone: never run `ws
   time limits and four repeats passed, but the cause is not proven. The package step itself still has no stall limit.
 - Installing with a different `--dir` while the distro exists reuses the old location and writes logs to the new one.
 - Python dependencies are not locked: a new upstream release can change what users get.
-- The exe is unsigned.
+- The exe is unsigned, which causes both warnings above.

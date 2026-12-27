@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Install a clean Windows 11 in a VM, then let cd/agent.ps1 use ruskin-setup.exe like a person would.
 
-run.py windows.iso ruskin-setup.exe workdir cpu
-"cpu" is a name in CPUS: how much of the processor Windows may see.
-Screenshots land in workdir/shots. Exit 1 if a check fails; checks named LINUX only warn, because WSL2
-needs three levels of virtualization here.
+run.py windows.iso ruskin-setup.exe workdir
+Screenshots land in workdir/shots. Exit 1 if a check fails; checks named LINUX only warn, because
+WSL2 cannot run here.
 """
 import base64, http.server, json, pathlib, shutil, socket, subprocess, sys, threading, time
 
@@ -12,13 +11,9 @@ iso, exe, work = (pathlib.Path(a).resolve() for a in sys.argv[1:4])
 here = pathlib.Path(__file__).resolve().parent
 shots = work / "shots"
 shots.mkdir(parents=True, exist_ok=True)
-CPUS = {
-    # Windows cannot start its own hypervisor, so the restart always works and Linux never does
-    "no-nesting": "host,-svm,-vmx,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time",
-    "nested-plain": "host",
-    "nested-hyperv": "host,hv_passthrough",
-}
-cpu = CPUS[sys.argv[4]]
+# Virtualization stays hidden (-svm, -vmx). With it, Windows starts its own hypervisor after the restart and on
+# GitHub's machines, AMD and Intel alike, ends in Automatic Repair.
+cpu = "host,-svm,-vmx,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time"
 T0 = heard = time.time()
 checks, ended, talked = [], threading.Event(), threading.Event()
 
