@@ -85,7 +85,7 @@ $('new').onsubmit = async (e) => {
   for (const [key, , def] of ADVANCED) { const v = $('a-' + key).value; if (v !== '' && Number(v) !== def) args[key] = Number(v); }
   oops(); $('go').disabled = true;
   try {
-    const busy = active(), job = await call(['jobs', 'add'], { kind: 'train', name: $('name').value.trim() || modelName(model), args });
+    const busy = pending(), job = await call(['jobs', 'add'], { kind: 'train', name: $('name').value.trim() || modelName(model), args });
     files[data.path] = data; localStorage.files = JSON.stringify(files);
     if (!busy) current = job.id;
     await startQueue();
@@ -111,6 +111,7 @@ function duplicate(j) {
 // ---- queue
 
 const active = () => jobs.find((j) => j.status === 'running');
+const pending = () => jobs.some((j) => j.status === 'running' || j.status === 'queued'); // between two jobs nothing is running
 const pct = (j) => (j.progress && j.progress.steps ? Math.floor((100 * j.progress.step) / j.progress.steps) : 0);
 const num = (v, d = 2) => (v == null ? '–' : v.toFixed(d));
 const held = (j) => j.held_out && j.held_out.trained;
@@ -327,7 +328,7 @@ function draw() {
   drawQueue(); drawServe(); drawChat();
   const a = active(), waiting = jobs.filter((j) => j.status === 'queued').length, on = srv.status !== 'off';
   show('new', current === null); show('job', current !== null);
-  $('go').textContent = a ? 'Add to queue' : 'Start training';
+  $('go').textContent = pending() ? 'Add to queue' : 'Start training';
   $('status').textContent = (a ? `Training ${a.name}, ${doing(a)}` : on ? (srv.status === 'ready' ? `Serving ${srv.name}` : `${srv.name}, ${loading()}`) : 'Idle') + (waiting ? `, ${waiting} queued` : '');
 }
 $('j-new').onclick = () => { current = null; draw(); };
@@ -346,7 +347,7 @@ async function refresh() {
     draw();
   } catch { /* the next one may work */ }
   clearTimeout(refresh.timer);
-  refresh.timer = setTimeout(refresh, active() || ['loading', 'stopping'].includes(srv.status) ? 2000 : 6000);
+  refresh.timer = setTimeout(refresh, pending() || ['loading', 'stopping'].includes(srv.status) ? 2000 : 6000);
 }
 
 async function main() {
@@ -354,7 +355,7 @@ async function main() {
   call(['check']).then((c) => { $('gpu').textContent = c.pc.gpu || ""; }).catch(() => {});
   await refresh();
   if (active()) { current = active().id; refresh(); }
-  if (srv.status === 'off' && jobs.some((j) => j.status === 'running' || j.status === 'queued')) call(['jobs', 'start']).catch(() => {}); // cut off by a restart
+  if (srv.status === 'off' && pending()) call(['jobs', 'start']).catch(() => {}); // cut off by a restart
 }
 
 (async () => {

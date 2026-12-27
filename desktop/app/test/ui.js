@@ -63,7 +63,7 @@ fs.writeFileSync(tmp + '/bad.csv', 'a,b\n1,2\n');
   assert.equal(await p.inputValue('#name'), 'support replies');
   await shot(p, 'new');
   const set = async (steps) => p.evaluate((n) => { ADVANCED.length = 7; ADVANCED[7] = ['steps', '', 0]; if (!document.getElementById('a-steps')) { const i = document.createElement('input'); i.id = 'a-steps'; document.getElementById('advanced').append(i); } document.getElementById('a-steps').value = n; }, steps);
-  await set(60); await p.click('#go'); await p.waitForSelector('#job');
+  await set(90); await p.click('#go'); await p.waitForSelector('#job');
   await p.waitForSelector('#chart path');
   await p.click('#j-copy'); assert.equal(await p.textContent('#go'), 'Add to queue');
   assert.equal(await p.textContent('#file'), 'support replies.jsonl');
@@ -73,7 +73,7 @@ fs.writeFileSync(tmp + '/bad.csv', 'a,b\n1,2\n');
   await p.waitForFunction(() => document.querySelectorAll('#new .queue li').length === 3); await shot(p, 'queued');
   await p.click('#new .queue li:first-child .open'); await p.waitForSelector('#job'); await shot(p, 'running');
   await p.waitForFunction(() => /finished/.test(document.getElementById('j-sub').textContent), null, { timeout: 30000 });
-  assert.match(await p.textContent('#held'), /Loss2\.000\.03Exact matches0%60%/);
+  assert.match(await p.textContent('#held'), /Loss2\.000\.02Exact matches0%90%/);
   await p.waitForFunction(() => /failed/.test(document.querySelector('#job .queue li:last-child').textContent), null, { timeout: 30000 }); await shot(p, 'finished');
   await p.click('#job .queue li:last-child .open'); await p.waitForSelector('text=error: model not found'); await shot(p, 'error');
   await p.click('#j-act'); await p.waitForFunction(() => /failed/.test(document.getElementById('j-sub').textContent));
@@ -98,7 +98,7 @@ fs.writeFileSync(tmp + '/bad.csv', 'a,b\n1,2\n');
   assert.match(await last(1), /^Trained answer 5/); // the failed question was not kept
   await p.click('#c-new'); assert.equal(await p.locator('#turns > *').count(), 0);
   // One GPU: declining keeps serving and the job waits, stopping lets it run
-  await p.click('[data-tab=train]'); await p.click('#job .queue li:first-child .open'); await p.waitForFunction(() => document.getElementById('j-name').textContent === 'support replies'); await p.click('#j-copy'); await p.fill('#name', 'later'); await set(30);
+  await p.click('[data-tab=train]'); await p.click('#job .queue li:first-child .open'); await p.waitForFunction(() => document.getElementById('j-name').textContent === 'support replies'); await p.click('#j-copy'); await p.fill('#name', 'later'); await set(60);
   p.decline = true; asked.length = 0; await p.click('#go'); await p.waitForFunction(() => /1 queued/.test(document.getElementById('status').textContent)); p.decline = false;
   assert.deepEqual(asked, ['Stop serving support replies and start training?']); assert.match(await p.textContent('#status'), /^Serving/);
   await p.click('[data-tab=serve]'); await p.click('#s-stop');
