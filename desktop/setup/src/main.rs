@@ -29,10 +29,12 @@ mod app {
     use std::fs;
     use std::io::Write;
     use std::path::{Path, PathBuf};
+    use std::process::Stdio;
     use std::sync::OnceLock;
     use std::time::Duration;
 
     const ROOTFS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rootfs.tar.gz"));
+    const JOBS: &str = include_str!("../../jobs/jobs.py");
     const RUSKIN: &str = "0.2.0";
     const RUSKINFER: &str = "0.2.0";
     const WSL_MSI: &str = "https://github.com/microsoft/WSL/releases/download/3.0.5/wsl.3.0.5.0.x64.msi";
@@ -85,6 +87,7 @@ mod app {
             }
             Some("enable-wsl") => enable_wsl(&o),
             Some("smoke") => smoke(&o),
+            Some("jobs") => jobs(&args[1..]),
             Some("uninstall") => uninstall(&o),
             None | Some("install") | Some(_) => install(&o),
         }
@@ -164,6 +167,10 @@ mod app {
                 None => {}
             }
         });
+        // Written on every run, so the queue always matches this exe.
+        if matches!(ok, Ok(true)) && !matches!(wsl::put("/home/ruskin/jobs.py", JOBS), Ok(true)) {
+            return fail("packages", "Could not write the job queue.");
+        }
         match ok {
             Ok(true) => {
                 emit(json!({"done": true}));
@@ -279,6 +286,22 @@ mod app {
         }
         emit(json!({"done": true, "status": status}));
         0
+    }
+
+    /// The job queue inside the distro; see ../../jobs/jobs.py. `jobs start` leaves its runner working after we exit.
+    fn jobs(args: &[String]) -> i32 {
+        let start = args.first().is_some_and(|a| a == "start");
+        let mut c = wsl::inside(&["/usr/bin/python3", "/home/ruskin/jobs.py"]);
+        if start {
+            c.arg("run").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        } else {
+            c.args(args);
+        }
+        match c.spawn() {
+            Ok(_) if start => 0,
+            Ok(mut p) => p.wait().ok().and_then(|s| s.code()).unwrap_or(1),
+            Err(e) => fail("jobs", e.to_string()),
+        }
     }
 
     fn uninstall(o: &Opts) -> i32 {

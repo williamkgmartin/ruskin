@@ -19,6 +19,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Job queue
+        run: |
+          cd desktop/jobs
+          grep -oP 'def \Ktest_\w+' test_jobs.py | xargs -P 6 -I{} python3 test_jobs.py Queue.{}
       - run: sudo desktop/image/build.sh "$PWD/rootfs.tar.gz"
       - uses: actions/upload-artifact@v4
         with: { name: rootfs, path: rootfs.tar.gz, compression-level: 0 }
@@ -175,6 +179,26 @@ jobs:
           .\ruskin-setup.exe smoke --dir D:\Ruskin; $code = $LASTEXITCODE
           Get-Content D:\Ruskin\engine.log -Tail 20
           exit $code
+      - name: Two queued jobs, the runner outlives the command that started it
+        timeout-minutes: 6
+        run: |
+          $OutputEncoding = [Text.UTF8Encoding]::new($false) # no BOM into the pipe
+          New-Item -ItemType Directory -Force 'D:\my files' | Out-Null
+          Set-Content 'D:\my files\chats é.jsonl' '{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"}]}'
+          foreach ($n in 1, 2) {
+            @{ kind = 'train'; name = "Run $n"; args = @{ model = 'D:\none.gguf'; data = 'D:\my files\chats é.jsonl'; steps = 5 } } |
+              ConvertTo-Json -Compress | .\ruskin-setup.exe jobs add
+            if ($LASTEXITCODE) { exit 1 }
+          }
+          .\ruskin-setup.exe jobs start; if ($LASTEXITCODE) { exit 1 }
+          foreach ($i in 1..60) {
+            Start-Sleep 4
+            $jobs = .\ruskin-setup.exe jobs list | ConvertFrom-Json
+            if (-not ($jobs | Where-Object { $_.status -in 'queued', 'running' })) { break }
+          }
+          $jobs | Format-List id, name, status, error, args
+          # No GPU here: both must reach Ruskin itself and come back with its own explanation
+          if ($jobs.Count -ne 2 -or ($jobs | Where-Object { $_.status -ne 'failed' -or $_.error -notmatch 'CUDA|GPU' })) { exit 1 }
       - name: Uninstall
         run: .\ruskin-setup.exe uninstall --dir D:\Ruskin
 

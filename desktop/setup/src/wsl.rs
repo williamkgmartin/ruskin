@@ -102,6 +102,13 @@ pub fn inside(args: &[&str]) -> Command {
     c
 }
 
+/// Write a file inside the distro.
+pub fn put(path: &str, content: &str) -> std::io::Result<bool> {
+    let mut child = inside(&["tee", path]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    child.stdin.take().unwrap().write_all(content.replace('\r', "").as_bytes())?;
+    Ok(child.wait()?.success())
+}
+
 /// Feed a script defining `main` to bash and hand each output line to `on_line`.
 pub fn script(body: &str, args: &[&str], mut on_line: impl FnMut(&str)) -> std::io::Result<bool> {
     let mut child: Child = inside(&["bash", "-s", "--"])

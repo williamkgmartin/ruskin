@@ -4,6 +4,12 @@ All notable changes to **Ruskin** (`ruskin`) are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- `ruskin train` now scores the held-out examples after the last step. Before, a run shorter than `--eval-every` only had the base model's score, and longer runs ended on an older one.
+
+### Added
+- `log.jsonl` records `total_steps` for each step and `eval_examples` for each held-out score.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added
