@@ -40,7 +40,7 @@ async function shot(page, name) {
   const chat = async (text) => {
     await w.page.click('[data-tab=chat]'); await w.page.waitForSelector('#c-on:not([hidden])', { timeout: 60000 });
     await w.page.fill('#c-text', text); await w.page.press('#c-text', 'Enter');
-    await w.page.waitForFunction((t) => document.querySelector('.replies:last-child p')?.textContent.includes(`“${t}”`), text, { timeout: 20000 });
+    await w.page.waitForFunction((t) => document.querySelector('.replies:last-child > div > p')?.textContent.includes(`“${t}”`), text, { timeout: 20000 });
   };
   await serve('D:\\none.gguf'); await w.page.waitForSelector('#s-oops:not([hidden])', { timeout: 120000 }); say('serving explained itself: ' + await w.page.textContent('#s-oops'));
   execFileSync('wsl', ['-d', 'RuskinDesktop', '--user', 'ruskin', '--exec', 'tee', '/home/ruskin/env/bin/ruskinfer'], { input: fs.readFileSync(__dirname + '/../../jobs/fake_ruskinfer.py', 'utf8').replace(/\r/g, ''), stdio: ['pipe', 'ignore', 'inherit'] });
