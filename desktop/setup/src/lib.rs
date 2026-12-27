@@ -7,8 +7,6 @@ mod check;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod wsl;
 #[cfg(windows)]
-mod engine;
-#[cfg(windows)]
 mod win;
 
 /// Everything setup can do, as a command line. The app's window runs its own exe with these arguments.
@@ -31,7 +29,7 @@ pub fn installed() -> bool {
 
 #[cfg(windows)]
 mod app {
-    use crate::{check, engine::Engine, win, wsl};
+    use crate::{check, win, wsl};
     use serde_json::{json, Value};
     use std::fs;
     use std::io::Write;
@@ -42,6 +40,7 @@ mod app {
 
     const ROOTFS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rootfs.tar.gz"));
     const JOBS: &str = include_str!("../../jobs/jobs.py");
+    const SERVE: &str = include_str!("../../jobs/serve.py");
     const DATA_CHECK: &str = include_str!("../../jobs/data_check.py");
     const RUSKIN: &str = "0.2.0";
     const RUSKINFER: &str = "0.2.0";
@@ -94,8 +93,7 @@ mod app {
                 (!b.is_empty()) as i32
             }
             Some("enable-wsl") => enable_wsl(&o),
-            Some("smoke") => smoke(&o),
-            Some("jobs") => jobs(&args[1..]),
+            Some(name @ ("jobs" | "serve")) => script(name, &args[1..]),
             Some("data") => wait(wsl::inside(&["/home/ruskin/env/bin/python", "/home/ruskin/data_check.py"])),
             Some("uninstall") => uninstall(&o),
             None | Some("install") | Some(_) => install(&o),
@@ -178,7 +176,7 @@ mod app {
         });
         // Written on every run, so the queue always matches this exe.
         if matches!(ok, Ok(true)) {
-            for (path, text) in [("/home/ruskin/jobs.py", JOBS), ("/home/ruskin/data_check.py", DATA_CHECK)] {
+            for (path, text) in [("/home/ruskin/jobs.py", JOBS), ("/home/ruskin/serve.py", SERVE), ("/home/ruskin/data_check.py", DATA_CHECK)] {
                 if !matches!(wsl::put(path, text), Ok(true)) {
                     return fail("packages", "Could not write the job queue.");
                 }
@@ -271,36 +269,6 @@ mod app {
         Err(RESTART)
     }
 
-    /// Start the engine from Windows and check it stays up, stays private and can be picked up again.
-    fn smoke(o: &Opts) -> i32 {
-        let e = match Engine::start(&o.dir) {
-            Ok(e) => e,
-            Err(m) => return fail("engine", m),
-        };
-        let first = e.port;
-        if !matches!(e.status_without_token(), Ok((401, _))) {
-            return fail("engine", "answered without the token");
-        }
-        // Longer than WSL's idle shutdown.
-        std::thread::sleep(std::time::Duration::from_secs(75));
-        if !matches!(e.get("/engine/status"), Ok((200, _))) {
-            return fail("engine", "stopped while idle");
-        }
-        drop(e); // as if the window had crashed
-        let e = match Engine::start(&o.dir) {
-            Ok(e) if e.port == first => e,
-            Ok(_) => return fail("engine", "started twice instead of reattaching"),
-            Err(m) => return fail("engine", m),
-        };
-        let status = e.get("/engine/status").map(|r| r.1).unwrap_or_default();
-        e.stop();
-        if std::net::TcpStream::connect(("127.0.0.1", first)).is_ok() {
-            return fail("engine", "still running after stop");
-        }
-        emit(json!({"done": true, "status": status}));
-        0
-    }
-
     fn wait(mut c: Command) -> i32 {
         match c.status() {
             Ok(s) => s.code().unwrap_or(1),
@@ -308,31 +276,47 @@ mod app {
         }
     }
 
-    /// The job queue inside the distro; see ../../jobs/jobs.py.
-    fn jobs(args: &[String]) -> i32 {
-        let mut c = wsl::inside(&["/usr/bin/python3", "/home/ruskin/jobs.py"]);
+    /// The job queue (../../jobs/jobs.py) or serving (../../jobs/serve.py) inside the distro.
+    fn script(name: &str, args: &[String]) -> i32 {
+        let mut c = wsl::inside(&["/usr/bin/python3", &format!("/home/ruskin/{name}.py")]);
         c.args(args);
         match args.first().map(String::as_str) {
-            // Leaves `jobs run` working on its own after we, and the window, are gone
+            // Leaves `run` working on its own after we, and the window, are gone
             Some("start") => {
                 let me = match std::env::current_exe() {
                     Ok(p) => p.to_string_lossy().into_owned(),
-                    Err(e) => return fail("jobs", e.to_string()),
+                    Err(e) => return fail(name, e.to_string()),
                 };
-                match wsl::cmd(&me).args(["jobs", "run"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+                match wsl::cmd(&me).args([name, "run"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
                     Ok(_) => {
                         emit(json!({"started": true}));
                         0
                     }
-                    Err(e) => fail("jobs", e.to_string()),
+                    Err(e) => fail(name, e.to_string()),
                 }
             }
             Some("run") => {
-                win::stay_awake();
+                if name == "jobs" {
+                    win::stay_awake();
+                }
                 wait(c)
+            }
+            // The distro cannot see what Windows programs listen on
+            Some("set") if !args.get(1).and_then(|p| p.parse().ok()).is_some_and(port_free) => {
+                fail("port", format!("Port {} is in use.", args.get(1).map_or("", String::as_str)))
             }
             _ => wait(c),
         }
+    }
+
+    fn port_free(port: u16) -> bool {
+        // WSL lets go of a port a moment after the program inside did
+        (0..15).any(|i| {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+        })
     }
 
     fn uninstall(o: &Opts) -> i32 {
@@ -342,7 +326,7 @@ mod app {
                 return fail("uninstall", out);
             }
         }
-        for f in ["linux", "importing", "linux.tar.gz", "setup.log", "events.log", "enable-wsl.log", "ruskin-setup.exe", "engine.log", "engine.json", "app.json", "wsl-error.log"] {
+        for f in ["linux", "importing", "linux.tar.gz", "setup.log", "events.log", "enable-wsl.log", "ruskin-setup.exe", "app.json", "wsl-error.log"] {
             let p = o.dir.join(f);
             let _ = if p.is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
         }

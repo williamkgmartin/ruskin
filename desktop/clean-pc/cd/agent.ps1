@@ -72,7 +72,6 @@ if ($phase -eq 1) {
   Check 'installed, or says virtualization is missing' ($done -or ((& $log) -split '"restart":true')[-1] -match '"error":"virtualization"')
   $exe = "$dir\ruskin-setup.exe"
   if ($done) {
-    $r = Setup 'smoke' 'esc' 5; Check 'LINUX engine runs' ($r.code -eq 0)
     $r = Setup 'install --no-gpu' 'esc' 10; Check 'LINUX installing again asks nothing' ($r.code -eq 0 -and $r.prompts -eq 0)
   }
   # What a browser download of an unsigned exe looks like

@@ -40,6 +40,15 @@ const ADVANCED = [['epochs', 'Passes over the data', 1, 0.01], ['lr', 'Learning 
 const modelName = (id) => (MODELS.find((m) => m[2] === id) || [String(id).split(/[\\/]/).pop()])[0];
 let data = null, jobs = [], current = null, named = false;
 
+// Training needs the GPU to itself. If serving goes on, the job waits until it stops.
+async function startQueue() {
+  if (srv.status !== 'off') {
+    if (!confirm(`Stop serving ${srv.name} and start training?`)) return;
+    await stopServing();
+  }
+  await call(['jobs', 'start']);
+}
+
 function choice(group, value, title, note, checked) {
   return el('label', { className: 'choice' }, el('input', { type: 'radio', name: group, value, checked }), el('span', { textContent: title }), el('span', { className: 'dim', textContent: note }));
 }
@@ -78,8 +87,8 @@ $('new').onsubmit = async (e) => {
   try {
     const busy = active(), job = await call(['jobs', 'add'], { kind: 'train', name: $('name').value.trim() || modelName(model), args });
     files[data.path] = data; localStorage.files = JSON.stringify(files);
-    await call(['jobs', 'start']);
     if (!busy) current = job.id;
+    await startQueue();
     await refresh();
   } catch (err) { oops(err); }
   $('go').disabled = false;
@@ -118,7 +127,7 @@ async function act(j) {
   if (cmd === 'remove' && j.status === 'done' && !confirm(`Delete ${j.name}?`)) return;
   try {
     await call(['jobs', cmd, String(j.id)]);
-    if (cmd === 'retry') await call(['jobs', 'start']);
+    if (cmd === 'retry') await startQueue();
     if (cmd === 'remove' && current === j.id) current = null;
   } catch { /* it changed meanwhile: the refresh shows how */ }
   refresh();
@@ -164,6 +173,7 @@ function drawJob(j) {
   bar.value = j.status === 'done' ? 100 : p.steps ? pct(j) : j.download ? j.download.percent : 0;
   $('j-act').textContent = action(j)[0]; $('j-act').onclick = () => act(j);
   $('j-copy').onclick = () => duplicate(j);
+  show('j-chat', !!j.adapter && !running && j.status !== 'queued'); $('j-chat').onclick = () => chatWith(j);
   $('j-error').textContent = j.error || ''; show('j-error', j.status === 'failed');
   chart(j.curve);
   const facts = [['Step', p.step ? (p.steps ? `${p.step} of ${p.steps}` : p.step) : '–'], ['Loss', num(p.loss, 3)], ['Speed', p.tok_s ? `${Math.round(p.tok_s).toLocaleString()} tokens/s` : '–'], ['VRAM', p.vram_gb ? `${num(p.vram_gb, 1)} GB` : '–']];
@@ -177,12 +187,148 @@ function drawJob(j) {
   $('log').textContent = j.log.join('\n');
 }
 
+// ---- serve
+
+let srv = { status: 'off', log: [] }, tab = 'train', starting = false;
+const S_PRESETS = [['standard', 'Standard', 'Best quality'], ['fast', 'Fast', 'Prefers experts already on the GPU'], ['turbo', 'Turbo', 'Fastest replies']];
+S_PRESETS.forEach((p, i) => $('s-presets').append(choice('s-preset', p[0], p[1], p[2], i === 0)));
+const trained = () => jobs.filter((j) => j.adapter && j.status !== 'running' && j.status !== 'queued').reverse();
+let listed = null, chosen = false;
+function drawModels() {
+  const mine = trained(), key = JSON.stringify(mine.map((j) => [j.id, j.name]));
+  if (key === listed) return;
+  const was = chosen ? picked('s-model') : null, other = $('s-other')?.value || '';
+  listed = key;
+  const rows = [...mine.map((j) => ['job:' + j.id, j.name, modelName(j.args.model)]), ...MODELS.map((m) => [m[2], m[0], m[1]]), ['', 'Other', 'GGUF']];
+  const on = rows.some((r) => r[0] === was) ? was : rows[0][0];
+  $('s-models').replaceChildren($('s-models').firstElementChild, ...rows.map((r) => choice('s-model', r[0], r[1], r[2], r[0] === on)),
+    el('input', { id: 's-other', hidden: on !== '', value: other, placeholder: 'owner/repository:quant or C:\\model.gguf', spellcheck: false, ariaLabel: 'Other model' }));
+}
+$('s-models').onchange = () => { chosen = true; show('s-other', picked('s-model') === ''); if (picked('s-model') === '') $('s-other').focus(); };
+
+function loading() {
+  if (srv.status === 'stopping') return 'stopping';
+  return srv.download ? `downloading ${srv.download.percent}%` : srv.percent != null ? `loading ${srv.percent}%` : 'loading';
+}
+function serveOops(message) { $('s-oops').textContent = message || ''; show('s-oops', !!message); }
+async function startServing(what) {
+  if (starting) return;
+  serveOops(); starting = true;
+  try {
+    if (srv.status !== 'off') { if (!confirm(`Stop serving ${srv.name}?`)) return; await stopServing(); }
+    const context = $('s-context').value;
+    srv = { ...what, status: 'loading', log: [] }; draw();
+    srv = await call(['serve', 'set', $('s-port').value], { ...what, preset: picked('s-preset'), context: context ? Number(context) : null });
+    await call(['serve', 'start']);
+  } catch (e) { srv = { status: 'off', log: [] }; serveOops(e); go('serve'); } finally { starting = false; refresh(); }
+}
+async function stopServing() { srv = { ...srv, status: 'stopping' }; draw(); srv = await call(['serve', 'stop']); }
+const jobModel = (j) => ({ model: j.args.model, name: j.name, adapter: j.adapter });
+$('s-new').onsubmit = (e) => {
+  e.preventDefault();
+  const v = picked('s-model'), j = v.startsWith('job:') && jobs.find((x) => 'job:' + x.id === v), model = v || $('s-other').value.trim().replace(/^"|"$/g, '');
+  if (!model) return serveOops('Choose a model.');
+  startServing(j ? jobModel(j) : { model, name: modelName(model) });
+};
+$('s-stop').onclick = async () => {
+  try { await stopServing(); if (jobs.some((j) => j.status === 'queued')) await call(['jobs', 'start']); } catch (e) { serveOops(e); }
+  refresh();
+};
+$('s-chat').onclick = () => go('chat');
+document.querySelectorAll('[data-copy]').forEach((b) => { b.onclick = async () => { await navigator.clipboard.writeText($(b.dataset.copy).value); b.textContent = 'Copied'; setTimeout(() => { b.textContent = 'Copy'; }, 1500); }; });
+function chatWith(j) { go('chat'); if (srv.status === 'off' || srv.adapter !== j.adapter) startServing(jobModel(j)); }
+
+let failure = null;
+function drawServe() {
+  drawModels();
+  const on = srv.status !== 'off', ready = srv.status === 'ready', busy = !!active();
+  show('s-new', !on); show('s-on', on); show('s-busy', busy); $('s-go').disabled = busy || starting; $('j-chat').disabled = busy;
+  if (!on && srv.error !== failure) { failure = srv.error; if (failure) serveOops(failure); }
+  if (on) {
+    failure = null;
+    $('s-name').textContent = srv.name; $('s-sub').textContent = ready ? 'Ready' : loading().replace(/^./, (c) => c.toUpperCase());
+    show('s-bar', !ready); $('s-bar').value = (srv.download || srv).percent || 0;
+    show('s-api', ready); show('s-chat', ready); $('s-stop').disabled = srv.status === 'stopping';
+    $('s-url').value = `http://127.0.0.1:${srv.port}/v1`; $('s-id').value = srv.id || '';
+  }
+  show('s-details', !!srv.log.length); $('s-log').textContent = srv.log.join('\n');
+}
+
+// ---- chat: up to two conversations side by side, the served model and the one it was trained from
+
+let chats = { model: [], base: [] }, sending = null, talkingTo = null;
+function newChat() { sending?.abort(); chats = { model: [], base: [] }; $('turns').replaceChildren(); $('c-text').focus(); }
+$('c-new').onclick = newChat;
+$('c-go').onclick = () => go('serve');
+function drawChat() {
+  const ready = srv.status === 'ready', who = ready ? `${srv.port} ${srv.id}` : talkingTo;
+  if (who !== talkingTo) { talkingTo = who; newChat(); $('c-compare').checked = !!srv.adapter; }
+  show('c-off', !ready); show('c-on', ready); show('c-both', !!srv.adapter); $('c-name').textContent = srv.name || '';
+  $('c-why').textContent = srv.status !== 'off' ? `${srv.name}, ${loading()}` : active() ? 'Training is using the GPU' : 'No model is running'; show('c-go', srv.status === 'off' && !active());
+}
+async function reply(side, model, box, signal) {
+  const text = el('p'), think = el('p'), more = el('details', { hidden: true }, el('summary', { textContent: 'Thoughts' }), think);
+  box.append(more, text);
+  const past = chats[side], thinkFirst = $('c-think').checked;
+  try {
+    // Training renders examples without thinking, so that is the default here too
+    const r = await fetch(`http://127.0.0.1:${srv.port}/v1/chat/completions`, { method: 'POST', signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model, messages: past, stream: true, chat_template_kwargs: { enable_thinking: thinkFirst } }) });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error?.message || `Error ${r.status}`);
+    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+    for (let rest = ''; ;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const lines = (rest + value).split('\n'); rest = lines.pop();
+      const near = $('turns').scrollHeight - $('turns').scrollTop - $('turns').clientHeight < 60;
+      for (const line of lines) {
+        if (!line.startsWith('data: {')) continue;
+        const d = JSON.parse(line.slice(6));
+        if (d.error) throw new Error(d.error.message);
+        const delta = d.choices?.[0]?.delta || {};
+        if (delta.reasoning_content) { more.hidden = false; think.textContent += delta.reasoning_content; }
+        if (delta.content) text.textContent += delta.content;
+      }
+      if (near) $('turns').scrollTop = $('turns').scrollHeight;
+    }
+  } catch (e) {
+    if (e.name !== 'AbortError') box.append(el('p', { role: 'alert', textContent: e instanceof TypeError ? 'No answer from the model.' : e.message }));
+  }
+  if (past === chats[side]) { if (text.textContent) past.push({ role: 'assistant', content: text.textContent.trim() }); else past.pop(); } // an unanswered question is not part of the conversation
+}
+$('c-form').onsubmit = async (e) => {
+  e.preventDefault();
+  if (sending) return sending.abort();
+  const content = $('c-text').value.trim();
+  if (!content) return;
+  $('c-text').value = '';
+  const both = !!srv.adapter && $('c-compare').checked, replies = el('div', { className: 'replies' }), mine = new AbortController(), sides = both ? ['base', 'model'] : ['model'];
+  sending = mine; $('c-send').textContent = 'Stop';
+  $('turns').append(el('p', { className: 'ask', textContent: content }), replies);
+  await Promise.all(sides.map((side) => {
+    const box = el('div'); if (both) box.append(el('h3', { textContent: side === 'base' ? 'Base' : srv.name }));
+    replies.append(box); $('turns').scrollTop = $('turns').scrollHeight;
+    chats[side].push({ role: 'user', content });
+    return reply(side, side === 'base' ? 'base' : srv.id, box, mine.signal);
+  }));
+  if (sending === mine) { sending = null; $('c-send').textContent = 'Send'; }
+};
+$('c-text').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!sending) $('c-form').requestSubmit(); } };
+
+// ---- window
+
+function go(to) {
+  tab = to;
+  ['train', 'serve', 'chat'].forEach((t) => { show(t, t === to); document.querySelector(`[data-tab=${t}]`).setAttribute('aria-pressed', t === to); });
+  draw(); refresh();
+}
+document.querySelectorAll('[data-tab]').forEach((b) => { b.onclick = () => go(b.dataset.tab); });
+
 function draw() {
-  drawQueue();
-  const a = active(), waiting = jobs.filter((j) => j.status === 'queued').length;
+  drawQueue(); drawServe(); drawChat();
+  const a = active(), waiting = jobs.filter((j) => j.status === 'queued').length, on = srv.status !== 'off';
   show('new', current === null); show('job', current !== null);
   $('go').textContent = a ? 'Add to queue' : 'Start training';
-  $('status').textContent = a ? `Training ${a.name}, ${doing(a)}` + (waiting ? `, ${waiting} queued` : '') : 'Idle';
+  $('status').textContent = (a ? `Training ${a.name}, ${doing(a)}` : on ? (srv.status === 'ready' ? `Serving ${srv.name}` : `${srv.name}, ${loading()}`) : 'Idle') + (waiting ? `, ${waiting} queued` : '');
 }
 $('j-new').onclick = () => { current = null; draw(); };
 
@@ -190,15 +336,17 @@ let turn = 0;
 async function refresh() {
   const mine = ++turn;
   try {
-    const list = await call(['jobs', 'list']), id = current;
+    const id = current;
+    const [list, serving] = await Promise.all([call(['jobs', 'list']), call(['serve', 'status'])]);
     const j = id !== null && list.some((x) => x.id === id) ? await call(['jobs', 'show', String(id)]) : null;
     if (mine !== turn) return; // a newer refresh is on its way
     jobs = list;
+    if (!starting && srv.status !== 'stopping') srv = serving; else if (serving.status === 'off' && !starting) srv = serving;
     if (id === current) { if (j) drawJob(j); else current = null; }
     draw();
   } catch { /* the next one may work */ }
   clearTimeout(refresh.timer);
-  refresh.timer = setTimeout(refresh, active() ? 2000 : 6000);
+  refresh.timer = setTimeout(refresh, active() || ['loading', 'stopping'].includes(srv.status) ? 2000 : 6000);
 }
 
 async function main() {
@@ -206,7 +354,7 @@ async function main() {
   call(['check']).then((c) => { $('gpu').textContent = c.pc.gpu || ""; }).catch(() => {});
   await refresh();
   if (active()) { current = active().id; refresh(); }
-  if (jobs.some((j) => j.status === 'running' || j.status === 'queued')) call(['jobs', 'start']).catch(() => {}); // cut off by a restart
+  if (srv.status === 'off' && jobs.some((j) => j.status === 'running' || j.status === 'queued')) call(['jobs', 'start']).catch(() => {}); // cut off by a restart
 }
 
 (async () => {

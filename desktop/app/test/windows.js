@@ -1,5 +1,5 @@
-// node test/windows.js Ruskin.exe: the real window on Windows without a GPU: install, queue a job, see why it failed, reopen.
-const { chromium } = require('playwright-core'), { spawn, execSync } = require('child_process'), fs = require('fs'), assert = require('assert');
+// node test/windows.js Ruskin.exe: the real window on Windows without a GPU: install, queue a job, see why it failed, serve, chat, reopen.
+const { chromium } = require('playwright-core'), { spawn, execSync, execFileSync } = require('child_process'), fs = require('fs'), assert = require('assert');
 const exe = process.argv[2], dir = 'D:\\Ruskin app', t0 = Date.now();
 const say = (s) => console.log(`[${((Date.now() - t0) / 1000).toFixed(0)}s] ${s}`);
 const env = { ...process.env, RUSKIN_NO_GPU: '1', WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9333' };
@@ -34,6 +34,20 @@ async function shot(page, name) {
   await w.page.click('#go');
   await w.page.waitForSelector('#j-error:not([hidden])', { timeout: 120000 }); await shot(w.page, 'job');
   assert.match(await w.page.textContent('#j-error'), /CUDA GPU not detected/); say('job ran and explained itself');
+
+  // Serve and chat: the real RuskInfer explains what is wrong, then a stand-in answers in its place
+  const serve = async (model) => { await w.page.click('[data-tab=serve]'); await w.page.click('#s-models .choice:has-text("Other")'); await w.page.fill('#s-other', model); await w.page.click('#s-go'); };
+  const chat = async (text) => {
+    await w.page.click('[data-tab=chat]'); await w.page.waitForSelector('#c-on:not([hidden])', { timeout: 60000 });
+    await w.page.fill('#c-text', text); await w.page.press('#c-text', 'Enter');
+    await w.page.waitForFunction((t) => document.querySelector('.replies:last-child p')?.textContent.includes(`“${t}”`), text, { timeout: 20000 });
+  };
+  await serve('D:\\none.gguf'); await w.page.waitForSelector('#s-oops:not([hidden])', { timeout: 120000 }); say('serving explained itself: ' + await w.page.textContent('#s-oops'));
+  execFileSync('wsl', ['-d', 'RuskinDesktop', '--user', 'ruskin', '--exec', 'tee', '/home/ruskin/env/bin/ruskinfer'], { input: fs.readFileSync(__dirname + '/../../jobs/fake_ruskinfer.py', 'utf8').replace(/\r/g, ''), stdio: ['pipe', 'ignore', 'inherit'] });
+  await serve('m'); await chat('Hello é'); await shot(w.page, 'chat'); say('chat answered from Linux');
+  await quit(w); await new Promise((r) => setTimeout(r, 75000)); // longer than WSL's idle shutdown
+  w = await launch(); await chat('Still there?'); say('kept serving while the window was closed');
+  await w.page.click('[data-tab=serve]'); await w.page.click('#s-stop'); await w.page.waitForFunction(() => document.getElementById('status').textContent === 'Idle', null, { timeout: 60000 }); say('stopped');
   await quit(w);
 
   w = await launch(); assert(await w.page.isVisible('#app')); say('reopened without setup');

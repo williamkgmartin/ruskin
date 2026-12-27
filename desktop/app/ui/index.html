@@ -16,8 +16,8 @@
 </main>
 
 <div id="app" hidden>
-  <header><img src="logo.svg" alt="Ruskin" height="38"><nav aria-label="Main"><button aria-pressed="true">Train</button><button disabled>Serve</button><button disabled>Chat</button></nav><span></span></header>
-  <main>
+  <header><img src="logo.svg" alt="Ruskin" height="38"><nav aria-label="Main"><button data-tab="train" aria-pressed="true">Train</button><button data-tab="serve" aria-pressed="false">Serve</button><button data-tab="chat" aria-pressed="false">Chat</button></nav><span></span></header>
+  <main id="train">
     <form id="new" class="columns">
       <div class="wide">
         <fieldset class="card" id="models"><legend>Model</legend></fieldset>
@@ -31,7 +31,7 @@
     </form>
 
     <div id="job" hidden>
-      <div class="title"><div><h1 id="j-name"></h1><p class="dim" id="j-sub"></p></div><div class="line"><button id="j-new">New</button><button id="j-copy">Duplicate</button><button id="j-act"></button></div></div>
+      <div class="title"><div><h1 id="j-name"></h1><p class="dim" id="j-sub"></p></div><div class="line"><button id="j-new">New</button><button id="j-copy">Duplicate</button><button id="j-act"></button><button id="j-chat" class="primary">Chat</button></div></div>
       <progress id="j-bar" max="100" aria-label="Training"></progress>
       <p id="j-error" class="card" role="alert" hidden></p>
       <div class="columns"><section class="card wide"><h2>Loss</h2><svg id="chart" role="img" aria-label="Training loss" viewBox="0 0 720 260"></svg></section>
@@ -40,6 +40,32 @@
         <section class="card queue"><h2>Queue</h2><ul></ul></section></div>
       <details><summary>Log</summary><pre id="log"></pre></details>
     </div>
+  </main>
+
+  <main id="serve" hidden>
+    <form id="s-new" class="columns">
+      <div class="wide">
+        <fieldset class="card" id="s-models"><legend>Model</legend></fieldset>
+        <fieldset class="card"><legend>Speed</legend><div class="pair" id="s-presets"></div>
+          <details><summary>Advanced</summary><div class="grid"><label>Port<input id="s-port" type="number" min="1024" max="65535" step="1" value="8000" required></label><label>Context (tokens)<input id="s-context" type="number" min="512" step="1" placeholder="Auto"></label></div></details></fieldset>
+      </div>
+      <aside><section class="card"><p id="s-oops" role="alert" hidden></p><p id="s-busy" class="dim">Training is using the GPU.</p><button class="primary" id="s-go">Start</button></section></aside>
+    </form>
+    <div id="s-on" class="stack" hidden>
+      <div class="title"><div><h1 id="s-name"></h1><p class="dim" id="s-sub" role="status"></p></div><div class="line"><button id="s-stop">Stop</button><button id="s-chat" class="primary">Chat</button></div></div>
+      <progress id="s-bar" max="100" aria-label="Loading"></progress>
+      <section class="card grid" id="s-api"><label>Address<span class="line"><input id="s-url" readonly><button type="button" data-copy="s-url">Copy</button></span></label><label>Model name<span class="line"><input id="s-id" readonly><button type="button" data-copy="s-id">Copy</button></span></label></section>
+    </div>
+    <details id="s-details"><summary>Log</summary><pre id="s-log"></pre></details>
+  </main>
+
+  <main id="chat" hidden>
+    <section class="card" id="c-off"><h2 id="c-why"></h2><button class="primary" id="c-go">Choose a model</button></section>
+    <section class="card" id="c-on" hidden>
+      <div class="bar"><strong id="c-name"></strong><label class="check" id="c-both"><input type="checkbox" id="c-compare">Compare with base</label><label class="check"><input type="checkbox" id="c-think">Think first</label><button type="button" id="c-new">New chat</button></div>
+      <div id="turns" aria-live="polite"></div>
+      <form id="c-form"><textarea id="c-text" rows="1" aria-label="Message" placeholder="Message"></textarea><button class="primary" id="c-send">Send</button></form>
+    </section>
   </main>
   <footer><span id="status"></span><span id="gpu"></span></footer>
 </div>

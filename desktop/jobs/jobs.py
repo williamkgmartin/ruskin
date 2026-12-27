@@ -139,6 +139,24 @@ def keep_file(path):
     return str(dst)
 
 
+def tail(path):
+    """The last lines of a program's output. A line that was rewritten in place, like a progress bar, counts once."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, f.seek(0, 2) - 20000))
+            text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", f.read().decode("utf-8", "replace"))
+    except FileNotFoundError:
+        return []
+    lines = [next((s for s in reversed(line.split("\r")) if s.strip()), "").rstrip() for line in text.split("\n")]
+    return [s for s in lines if s][-40:]
+
+
+def progress(line):
+    """A download's progress bar, taken apart."""
+    m = re.search(r"(\d+)%\|[^|]*\|\s*([\d.]+\w?)/([\d.]+\w?)", line)
+    return m and {"percent": int(m[1]), "done": m[2], "total": m[3]}
+
+
 class Job:
     def __init__(self, id):
         if not re.fullmatch(r"\d{1,6}", str(id)):
@@ -164,15 +182,7 @@ class Job:
             return 0
 
     def tail(self):
-        """The last lines of its output. A line that was rewritten in place, like a progress bar, counts once."""
-        try:
-            with open(self.dir / "output.txt", "rb") as f:
-                f.seek(max(0, f.seek(0, 2) - 20000))
-                text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", f.read().decode("utf-8", "replace"))
-        except FileNotFoundError:
-            return []
-        lines = [next((s for s in reversed(line.split("\r")) if s.strip()), "").rstrip() for line in text.split("\n")]
-        return [s for s in lines if s][-40:]
+        return tail(self.dir / "output.txt")
 
     def last_words(self):
         return (self.tail() or [""])[-1].strip()
@@ -181,9 +191,8 @@ class Job:
         s = self.state
         d = {"id": self.id, **self.request, **s, **KINDS[self.request["kind"]][2](self.out)}
         if s["status"] == "running" and "progress" not in d:
-            m = re.search(r"(\d+)%\|[^|]*\|\s*([\d.]+\w?)/([\d.]+\w?)", self.last_words())
-            if m:
-                d["download"] = {"percent": int(m[1]), "done": m[2], "total": m[3]}
+            if done := progress(self.last_words()):
+                d["download"] = done
         return d
 
     def details(self):
@@ -292,18 +301,22 @@ def start(j):
     return j
 
 
-def run():
-    lock = locked(".runner", 5)  # the wait covers a runner that is just leaving
-    if lock is None:
-        return {"already": True}
-    libc = ctypes.CDLL(None)
-    parent = os.getpid()
+def dies_with_us():
+    libc, parent = ctypes.CDLL(None), os.getpid()
 
     def child():
         libc.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG: a job never outlives its runner by more than a step
         if os.getppid() != parent:
             os._exit(1)
 
+    return child
+
+
+def run():
+    lock = locked(".runner", 5)  # the wait covers a runner that is just leaving
+    if lock is None:
+        return {"already": True}
+    child = dies_with_us()
     while j := next_job():
         resume = j.saved() > 0
         j.out.mkdir(exist_ok=True)

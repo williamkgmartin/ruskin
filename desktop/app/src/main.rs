@@ -92,14 +92,14 @@ fn install(app: AppHandle, dir: String) -> Result<(), String> {
 /// One of setup's commands that answer with a line of JSON.
 #[tauri::command(async)]
 fn call(args: Vec<String>, input: Option<String>) -> Result<Value, String> {
-    if !matches!(args.first().map(String::as_str), Some("check" | "jobs" | "data")) {
+    if !matches!(args.first().map(String::as_str), Some("check" | "jobs" | "serve" | "data")) {
         return Err("unknown command".into());
     }
     let mut c = me()?;
     c.args(&args);
-    if args == ["jobs", "start"] {
+    if args.get(1).is_some_and(|a| a == "start") {
         // Its runner outlives it, so it must not be given a pipe to hold open
-        return if c.status().is_ok_and(|s| s.success()) { Ok(Value::Null) } else { Err("Could not start the queue.".into()) };
+        return if c.status().is_ok_and(|s| s.success()) { Ok(Value::Null) } else { Err("Could not start it. Try again.".into()) };
     }
     if input.is_some() {
         c.stdin(Stdio::piped());

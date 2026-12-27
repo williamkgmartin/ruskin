@@ -23,6 +23,7 @@ jobs:
         run: |
           cd desktop/jobs
           grep -oP 'def \Ktest_\w+' test_jobs.py | xargs -P 6 -I{} python3 test_jobs.py Queue.{}
+          grep -oP 'def \Ktest_\w+' test_serve.py | xargs -P 6 -I{} python3 test_serve.py Serve.{}
       - run: sudo desktop/image/build.sh "$PWD/rootfs.tar.gz"
       - uses: actions/upload-artifact@v4
         with: { name: rootfs, path: rootfs.tar.gz, compression-level: 0 }
@@ -229,11 +230,6 @@ jobs:
           $t = Measure-Command { .\ruskin-setup.exe install --no-gpu --dir D:\Ruskin | Out-Default }
           if ($LASTEXITCODE) { exit 1 }
           "checked in $([int]$t.TotalSeconds) s"
-      - name: Engine starts, stays up, reattaches and stops
-        run: |
-          .\ruskin-setup.exe smoke --dir D:\Ruskin; $code = $LASTEXITCODE
-          Get-Content D:\Ruskin\engine.log -Tail 20
-          exit $code
       - name: Two queued jobs, the runner outlives the command that started it
         timeout-minutes: 6
         run: |
