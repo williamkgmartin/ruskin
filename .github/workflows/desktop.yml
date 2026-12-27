@@ -47,6 +47,50 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: ruskin-setup, path: desktop/setup/target/release/ruskin-setup.exe }
 
+  # The page against the real queue, with a stand-in for training
+  page:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: |
+          uv venv && uv pip install torch --index-url https://download.pytorch.org/whl/cpu && uv pip install --no-deps -e .
+          cd desktop/app && npm install --no-save --no-package-lock playwright && npx playwright install --with-deps chromium
+      - run: PYTHON=$PWD/.venv/bin/python node desktop/app/test/ui.js
+
+  # The app itself: one exe with a window, installing and queueing a job for real
+  app:
+    needs: image
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: rootfs }
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            desktop/app/target
+          key: app-${{ hashFiles('desktop/app/Cargo.lock') }}
+      - name: Build
+        working-directory: desktop/app
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          $env:RUSKIN_ROOTFS = "$env:GITHUB_WORKSPACE\rootfs.tar.gz"
+          cargo build --release; if ($LASTEXITCODE) { exit 1 }
+          Get-Item target\release\Ruskin.exe | Select-Object Length
+      - uses: actions/upload-artifact@v4
+        with: { name: Ruskin, path: desktop/app/target/release/Ruskin.exe }
+      - name: Use the window
+        working-directory: desktop/app
+        timeout-minutes: 15
+        run: |
+          npm install --no-save --no-package-lock playwright-core; if ($LASTEXITCODE) { exit 1 }
+          node test/windows.js target\release\Ruskin.exe
+
   # Same user with administrator rights stripped, as a normal double-click runs.
   not-admin:
     if: "!contains(github.event.head_commit.message, '[vm only]')"

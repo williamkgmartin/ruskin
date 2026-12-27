@@ -7,6 +7,7 @@ use std::path::Path;
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, IsProcessorFeaturePresent, WaitForSingleObject, INFINITE, PF_VIRT_FIRMWARE_ENABLED,
 };
@@ -59,6 +60,11 @@ pub fn elevate(exe: &Path, args: &str) -> Option<u32> {
         CloseHandle(info.hProcess);
         Some(code)
     }
+}
+
+/// Keep the PC from going to sleep for as long as this thread lives. The screen may still turn off.
+pub fn stay_awake() {
+    unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
 }
 
 const RUN_ONCE: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce";

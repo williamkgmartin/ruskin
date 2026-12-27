@@ -3,6 +3,7 @@
 
 jobs.py add            read {"kind", "name", "args"} from stdin, print the new job
 jobs.py list           every job, with its progress and result
+jobs.py show ID        one job, with its loss curve and the end of its output
 jobs.py stop ID        a queued job leaves the queue; a running one finishes its step and saves. Twice: kill it
 jobs.py retry ID       put it back in the queue; continues from its checkpoint if it has one
 jobs.py remove ID      delete a job that is not running, and its files
@@ -71,7 +72,8 @@ def train_report(out):
             last = r
     d = {}
     if last:
-        d["progress"] = {"step": last["step"], "steps": last.get("total_steps"), "loss": last["loss"], "tok_s": last.get("tok_s")}
+        d["progress"] = {"step": last["step"], "steps": last.get("total_steps"), "loss": last["loss"], "tok_s": last.get("tok_s"),
+                         "step_s": last.get("step_s"), "vram_gb": last.get("peak_vram_gb")}
     if base:
         d["held_out"] = {"base": base, "trained": trained}
     adapters = [str(p) for p in (out / "adapter_sparse.gguf", out / "adapter.gguf") if p.exists()]
@@ -80,7 +82,28 @@ def train_report(out):
     return d
 
 
+def train_curve(out):
+    """[step, loss] of every training step, thinned to what a chart can show."""
+    points = {}
+    try:
+        for line in (out / "log.jsonl").read_text().splitlines():
+            try:
+                r = json.loads(line, parse_constant=lambda _: None)
+            except ValueError:
+                continue
+            if "eval_loss" in r and r["step"] == 0:
+                points = {}
+            elif r.get("loss") is not None:
+                points[r["step"]] = r["loss"]
+    except FileNotFoundError:
+        pass
+    points = [[s, v] for s, v in sorted(points.items())]
+    every = len(points) // 400 + 1
+    return points[::every] + points[-1:] * (len(points) % every != 1 and every > 1)
+
+
 KINDS = {"train": (train_check, train_command, train_report)}
+CURVES = {"train": train_curve}
 
 
 # ---- storage
@@ -140,17 +163,31 @@ class Job:
         except FileNotFoundError:
             return 0
 
-    def last_words(self):
+    def tail(self):
+        """The last lines of its output. A line that was rewritten in place, like a progress bar, counts once."""
         try:
-            text = (self.dir / "output.txt").read_bytes()[-4000:].decode("utf-8", "replace")
+            with open(self.dir / "output.txt", "rb") as f:
+                f.seek(max(0, f.seek(0, 2) - 20000))
+                text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", f.read().decode("utf-8", "replace"))
         except FileNotFoundError:
-            return ""
-        lines = [s.strip() for s in re.split(r"[\r\n]+", re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)) if s.strip()]
-        return lines[-1] if lines else ""
+            return []
+        lines = [next((s for s in reversed(line.split("\r")) if s.strip()), "").rstrip() for line in text.split("\n")]
+        return [s for s in lines if s][-40:]
+
+    def last_words(self):
+        return (self.tail() or [""])[-1].strip()
 
     def show(self):
         s = self.state
-        return {"id": self.id, **self.request, **s, **KINDS[self.request["kind"]][2](self.out)}
+        d = {"id": self.id, **self.request, **s, **KINDS[self.request["kind"]][2](self.out)}
+        if s["status"] == "running" and "progress" not in d:
+            m = re.search(r"(\d+)%\|[^|]*\|\s*([\d.]+\w?)/([\d.]+\w?)", self.last_words())
+            if m:
+                d["download"] = {"percent": int(m[1]), "done": m[2], "total": m[3]}
+        return d
+
+    def details(self):
+        return self.show() | {"curve": CURVES[self.request["kind"]](self.out), "log": self.tail()}
 
 
 def jobs():
@@ -276,6 +313,7 @@ def run():
             try:
                 # The job inherits the lock, so no second runner can start next to it even if this one is killed
                 p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=j.dir,
+                                     env=os.environ | {"TQDM_POSITION": "-1"},  # download progress even without a terminal
                                      pass_fds=(lock.fileno(),), preexec_fn=child, start_new_session=True)
             except OSError as e:
                 error = str(e)
@@ -316,6 +354,8 @@ def main(argv):
                     pass  # removed meanwhile
         elif cmd == "run" and not ids:
             r = run()
+        elif cmd == "show" and len(ids) == 1:
+            r = Job(ids[0]).details()
         elif cmd in ("stop", "retry", "remove") and len(ids) == 1:
             r = {"stop": stop, "retry": retry, "remove": remove}[cmd](ids[0])
         else:

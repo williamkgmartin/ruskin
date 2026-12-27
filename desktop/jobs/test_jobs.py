@@ -160,6 +160,22 @@ class Queue(unittest.TestCase):
         self.cmd("stop", "../x", ok=False)
         self.assertEqual(self.cmd("list"), [])
 
+    def test_details(self):
+        a = self.add(steps=900)
+        out = self.root / "000001/out"
+        out.mkdir()
+        (out / "log.jsonl").write_text("".join(json.dumps({"step": s, "loss": None if s == 5 else 1 / s}) + "\n" for s in range(1, 901)))
+        (self.root / "000001/output.txt").write_text("Downloading\nm.gguf:   1%|  | 1G/9G [00]\rm.gguf:  35%|##   | 3.1G/9.0G [00:01<00:02]")
+        j = self.cmd("show", a)
+        self.assertEqual((j["curve"][0], j["curve"][-1][0], len(j["log"])), ([1, 1.0], 900, 2))
+        self.assertLess(len(j["curve"]), 402)
+        self.cmd("remove", a)
+        b = self.add()
+        d = self.root / "000002"
+        (d / "output.txt").write_text("m.gguf:  35%|##   | 3.1G/9.0G [00:01<00:02]")
+        (d / "state.json").write_text('{"status": "running"}')
+        self.assertEqual(self.job(b)["download"], {"percent": 35, "done": "3.1G", "total": "9.0G"})
+
     def test_numbers_are_not_reused(self):
         a = self.add()
         self.cmd("remove", a)
