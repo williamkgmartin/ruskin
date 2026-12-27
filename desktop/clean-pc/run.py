@@ -1,17 +1,26 @@
 #!/usr/bin/env python3
 """Install a clean Windows 11 in a VM, then let cd/agent.ps1 use ruskin-setup.exe like a person would.
 
-run.py windows.iso ruskin-setup.exe workdir
+run.py windows.iso ruskin-setup.exe workdir cpu
+"cpu" is a name in CPUS: how much of the processor Windows may see.
 Screenshots land in workdir/shots. Exit 1 if a check fails; checks named LINUX only warn, because WSL2
 needs three levels of virtualization here.
 """
-import http.server, json, pathlib, shutil, socket, subprocess, sys, threading, time
+import base64, http.server, json, pathlib, shutil, socket, subprocess, sys, threading, time
 
 iso, exe, work = (pathlib.Path(a).resolve() for a in sys.argv[1:4])
 here = pathlib.Path(__file__).resolve().parent
 shots = work / "shots"
 shots.mkdir(parents=True, exist_ok=True)
-T0 = time.time()
+CPUS = {
+    # Windows cannot start its own hypervisor, so the restart always works and Linux never does
+    "no-nesting": "host,-svm,-vmx,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time",
+    "nested-plain": "host",
+    "nested-hidden": "host,-hypervisor",
+    "nested-hyperv": "host,hv_passthrough",
+}
+cpu = CPUS[sys.argv[4]]
+T0 = heard = time.time()
 checks, ended, talked = [], threading.Event(), threading.Event()
 
 
@@ -40,6 +49,8 @@ class Qmp:
             self.f.flush()
             while True:
                 r = json.loads(self.f.readline())
+                if r.get("event") in ("RESET", "SHUTDOWN", "GUEST_PANICKED"):
+                    say(f"VM event {r['event']}")
                 if "return" in r or "error" in r:
                     return r
 
@@ -57,6 +68,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        global heard
+        heard = time.time()
         talked.set()
         body = exe.read_bytes() if self.path == "/ruskin-setup.exe" else b"ok"
         self.send_response(200)
@@ -65,6 +78,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
+        global heard
+        heard = time.time()
         text = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode("utf-8", "replace")
         match self.path:
             case "/say":
@@ -90,7 +105,7 @@ shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", work / "vars.fd")
 threading.Thread(target=http.server.ThreadingHTTPServer(("127.0.0.1", 8080), Handler).serve_forever, daemon=True).start()
 
 vm = subprocess.Popen([
-    "qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time",
+    "qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", cpu,
     "-smp", "4,sockets=1", "-m", "11G", "-display", "none", "-vga", "std",
     "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
     "-drive", f"if=pflash,format=raw,file={work}/vars.fd",
@@ -120,11 +135,21 @@ while not ended.wait(5):
     if now - last > (120 if not talked.is_set() else 300):
         qmp.shot("windows-setup" if not talked.is_set() else "running")
         last = now
-    if now > (50 * 60 if not talked.is_set() else LIMIT):
-        say("out of time")
+    silent = time.time() - heard
+    if silent > (50 * 60 if not talked.is_set() else 12 * 60) or now > LIMIT:
+        say(f"out of time, last heard from Windows {silent / 60:.0f} min ago")
         qmp.shot("timeout")
         break
 vm.kill()
+
+# Small copies in the log, for reading a run without downloading the artifact
+pictures = sorted(shots.glob("*.png"))
+for p in [p for p in pictures if "windows-setup" not in p.name and "running" not in p.name] + [p for p in pictures if "running" in p.name][-2:]:
+    jpg = subprocess.run(["convert", p, "-resize", "800x", "-quality", "45", "jpg:-"], capture_output=True).stdout
+    print(f"PICTURE {p.name}")
+    text = base64.b64encode(jpg).decode()
+    for i in range(0, len(text), 4000):
+        print(f"B64 {text[i:i + 4000]}")
 
 print("\n" + "\n".join(checks))
 bad = [c for c in checks if c.startswith("FAIL")]

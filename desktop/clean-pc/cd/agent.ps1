@@ -60,7 +60,7 @@ if ($phase -eq 1) {
   $log = { Get-Content "$dir\events.log" -Raw -ErrorAction Ignore }
   Tell 'shot' 'after-restart'
   $end = (Get-Date).AddMinutes(30)
-  while ((Get-Process ruskin-setup -ErrorAction Ignore) -and (Get-Date) -lt $end) { Start-Sleep 5 }
+  while ((Get-Process ruskin-setup -ErrorAction Ignore) -and (Get-Date) -lt $end) { Start-Sleep 5; Tell 'say' '' }
   Say (& $log); Say (Get-Content "$dir\setup.log" -Tail 15 -ErrorAction Ignore)
   $resumed = $seen -or ((& $log) -split '"restart":true')[-1] -match '"step"'
   Check 'setup continued by itself after the restart' $resumed
