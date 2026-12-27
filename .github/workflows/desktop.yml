@@ -1,0 +1,136 @@
+name: Desktop setup
+
+on:
+  push:
+    branches: ["claude/**"]
+    paths: ["desktop/**", ".github/workflows/desktop.yml"]
+  pull_request:
+    paths: ["desktop/**", ".github/workflows/desktop.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo desktop/image/build.sh "$PWD/rootfs.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with: { name: rootfs, path: rootfs.tar.gz, compression-level: 0 }
+
+  exe:
+    needs: image
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: rootfs }
+      - name: Test and build
+        working-directory: desktop/setup
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static # no Visual C++ runtime needed
+        run: |
+          $env:RUSKIN_ROOTFS = "$env:GITHUB_WORKSPACE\rootfs.tar.gz"
+          cargo test --release; if ($LASTEXITCODE) { exit 1 }
+          cargo build --release; if ($LASTEXITCODE) { exit 1 }
+          Get-Item target\release\ruskin-setup.exe | Select-Object Length
+      - uses: actions/upload-artifact@v4
+        with: { name: ruskin-setup, path: desktop/setup/target/release/ruskin-setup.exe }
+
+  # Hosted runners have no GPU, never show UAC and cannot restart: those need a real PC.
+  mechanics:
+    needs: exe
+    runs-on: windows-2025
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [has-wsl, no-wsl, interrupted, keeps-others]
+    defaults: { run: { shell: pwsh } }
+    env: { WSL_UTF8: "1" }
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: ruskin-setup }
+      - name: Before
+        run: |
+          wsl --version; "exit $LASTEXITCODE"
+          wsl --list --verbose; "exit $LASTEXITCODE"
+          .\ruskin-setup.exe check --no-gpu
+          $global:LASTEXITCODE = 0
+      - name: Remove WSL
+        if: matrix.case == 'no-wsl'
+        run: |
+          wsl --uninstall; "exit $LASTEXITCODE"
+          wsl --version; "exit $LASTEXITCODE"
+          $global:LASTEXITCODE = 0
+      - name: Leave a half-finished import
+        if: matrix.case == 'interrupted'
+        run: |
+          $dir = "C:\My Files\Ruskin"
+          .\ruskin-setup.exe install --no-gpu --no-packages --dir $dir; if ($LASTEXITCODE) { exit 1 }
+          New-Item "$dir\importing" -ItemType File | Out-Null
+          wsl -d RuskinDesktop -u root --exec rm -rf /home/ruskin
+      - name: Someone else's distro
+        if: matrix.case == 'keeps-others'
+        run: |
+          .\ruskin-setup.exe install --no-gpu --no-packages; if ($LASTEXITCODE) { exit 1 }
+          wsl --export RuskinDesktop other.tar; wsl --import Ruskin C:\other other.tar --version 2
+          wsl -d Ruskin --exec touch /home/ruskin/precious
+          .\ruskin-setup.exe uninstall; if ($LASTEXITCODE) { exit 1 }
+      - name: Install into a path with spaces
+        run: |
+          $t = Measure-Command { .\ruskin-setup.exe install --no-gpu --no-packages --dir "C:\My Files\Ruskin" | Out-Default }
+          if ($LASTEXITCODE) { exit 1 }
+          "installed in $([int]$t.TotalSeconds) s"
+          wsl --list --verbose
+          $who = wsl -d RuskinDesktop --exec whoami
+          if ($who -ne 'ruskin') { throw "runs as $who" }
+          wsl -d RuskinDesktop --exec ls -d /home/ruskin; if ($LASTEXITCODE) { exit 1 }
+      - name: Install again changes nothing
+        run: |
+          wsl -d RuskinDesktop --exec touch /home/ruskin/my-run
+          .\ruskin-setup.exe install --no-gpu --no-packages --dir "C:\My Files\Ruskin"; if ($LASTEXITCODE) { exit 1 }
+          wsl -d RuskinDesktop --exec ls /home/ruskin/my-run; if ($LASTEXITCODE) { exit 1 }
+      - name: Uninstall
+        run: |
+          .\ruskin-setup.exe uninstall --dir "C:\My Files\Ruskin"; if ($LASTEXITCODE) { exit 1 }
+          if (Test-Path "C:\My Files\Ruskin") { throw "files left behind" }
+          if ((wsl --list --quiet) -contains 'RuskinDesktop') { throw "distro left behind" }
+          if ('${{ matrix.case }}' -eq 'keeps-others') { wsl -d Ruskin --exec ls /home/ruskin/precious; if ($LASTEXITCODE) { exit 1 } }
+          $global:LASTEXITCODE = 0
+
+  full:
+    needs: exe
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults: { run: { shell: pwsh } }
+    env: { WSL_UTF8: "1" }
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: ruskin-setup }
+      - name: Install everything
+        run: |
+          $t = Measure-Command { .\ruskin-setup.exe install --no-gpu --dir D:\Ruskin | Out-Default }
+          $code = $LASTEXITCODE
+          Get-Content D:\Ruskin\setup.log -Tail 25
+          if ($code) { exit 1 }
+          "installed in $([int]$t.TotalSeconds) s"
+          Get-ChildItem D:\Ruskin\linux | Select-Object Name, Length
+      - name: Install again is quick
+        run: |
+          $t = Measure-Command { .\ruskin-setup.exe install --no-gpu --dir D:\Ruskin | Out-Default }
+          if ($LASTEXITCODE) { exit 1 }
+          "checked in $([int]$t.TotalSeconds) s"
+      - name: Engine starts, stays up, reattaches and stops
+        run: |
+          .\ruskin-setup.exe smoke --dir D:\Ruskin; $code = $LASTEXITCODE
+          Get-Content D:\Ruskin\engine.log -Tail 20
+          exit $code
+      - name: Uninstall
+        run: .\ruskin-setup.exe uninstall --dir D:\Ruskin
