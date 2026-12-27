@@ -5,6 +5,7 @@ const say = (s) => console.log(`[${((Date.now() - t0) / 1000).toFixed(0)}s] ${s}
 const env = { ...process.env, RUSKIN_NO_GPU: '1', WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9333' };
 async function launch(args = []) {
   const app = spawn(exe, args, { env, stdio: 'ignore' });
+  app.on('exit', (code, signal) => say(`app ended: ${code ?? signal}`)); app.on('error', (e) => say(e.message));
   for (let i = 0; ; i++) {
     try {
       const browser = await chromium.connectOverCDP('http://127.0.0.1:9333');

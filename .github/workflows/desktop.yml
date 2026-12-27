@@ -84,16 +84,36 @@ jobs:
           Get-Item target\release\Ruskin.exe | Select-Object Length
       - uses: actions/upload-artifact@v4
         with: { name: Ruskin, path: desktop/app/target/release/Ruskin.exe }
+
+  window:
+    needs: app
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: Ruskin }
       - name: Use the window
-        working-directory: desktop/app
-        timeout-minutes: 15
         run: |
           npm install --no-save --no-package-lock playwright-core; if ($LASTEXITCODE) { exit 1 }
-          node test/windows.js target\release\Ruskin.exe
+          node desktop/app/test/windows.js .\Ruskin.exe
+      - name: What is on screen
+        if: failure()
+        run: |
+          Get-CimInstance Win32_Process -Filter "Name='Ruskin.exe' or Name='msedgewebview2.exe'" | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }
+          Get-NetTCPConnection -State Listen -LocalPort 9333 -ErrorAction Ignore | Format-Table
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = (Get-Date).AddMinutes(-15) } -ErrorAction Ignore | Where-Object Message -match 'Ruskin|webview' | Select-Object -First 5 | Format-List TimeCreated, Message
+          Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' -ErrorAction Ignore | Select-Object pv
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [Windows.Forms.SystemInformation]::VirtualScreen; $m = New-Object Drawing.Bitmap $b.Width, $b.Height
+          [Drawing.Graphics]::FromImage($m).CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size)
+          $f = "$env:TEMP\s.jpg"; $m.Save($f, [Drawing.Imaging.ImageFormat]::Jpeg)
+          'PICTURE desktop'; [Convert]::ToBase64String([IO.File]::ReadAllBytes($f)) -split '(.{4000})' | Where-Object { $_ } | ForEach-Object { "B64 $_" }
 
   # Same user with administrator rights stripped, as a normal double-click runs.
   not-admin:
-    if: "!contains(github.event.head_commit.message, '[vm only]')"
+    if: "!contains(github.event.head_commit.message, 'only]')"
     needs: exe
     runs-on: windows-2025
     timeout-minutes: 10
@@ -112,7 +132,7 @@ jobs:
 
   # Hosted runners have no GPU, never show UAC and cannot restart: those need a real PC.
   mechanics:
-    if: "!contains(github.event.head_commit.message, '[vm only]')"
+    if: "!contains(github.event.head_commit.message, 'only]')"
     needs: exe
     runs-on: windows-2025
     timeout-minutes: 25
@@ -183,7 +203,7 @@ jobs:
           $global:LASTEXITCODE = 0
 
   full:
-    if: "!contains(github.event.head_commit.message, '[vm only]')"
+    if: "!contains(github.event.head_commit.message, 'only]')"
     needs: exe
     runs-on: windows-2025
     timeout-minutes: 45
@@ -248,6 +268,7 @@ jobs:
 
   # A Windows 11 that never had WSL, in a VM we can restart. Uses Microsoft's evaluation image, which is never stored.
   clean-pc:
+    if: "!contains(github.event.head_commit.message, '[window only]')"
     needs: exe
     runs-on: ubuntu-latest
     timeout-minutes: 90
