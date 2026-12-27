@@ -45,6 +45,7 @@ jobs:
 
   # Same user with administrator rights stripped, as a normal double-click runs.
   not-admin:
+    if: "!contains(github.event.head_commit.message, '[vm only]')"
     needs: exe
     runs-on: windows-2025
     timeout-minutes: 10
@@ -63,6 +64,7 @@ jobs:
 
   # Hosted runners have no GPU, never show UAC and cannot restart: those need a real PC.
   mechanics:
+    if: "!contains(github.event.head_commit.message, '[vm only]')"
     needs: exe
     runs-on: windows-2025
     timeout-minutes: 25
@@ -133,6 +135,7 @@ jobs:
           $global:LASTEXITCODE = 0
 
   full:
+    if: "!contains(github.event.head_commit.message, '[vm only]')"
     needs: exe
     runs-on: windows-2025
     timeout-minutes: 45
@@ -174,3 +177,31 @@ jobs:
           exit $code
       - name: Uninstall
         run: .\ruskin-setup.exe uninstall --dir D:\Ruskin
+
+  # A Windows 11 that never had WSL, in a VM we can restart. Uses Microsoft's evaluation image, which is never stored.
+  clean-pc:
+    needs: exe
+    runs-on: ubuntu-latest
+    timeout-minutes: 130
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: ruskin-setup }
+      - name: Host
+        run: |
+          sudo chmod 666 /dev/kvm
+          grep -m1 'model name' /proc/cpuinfo; cat /sys/module/kvm_*/parameters/nested; nproc; free -g; df -h / /mnt
+          sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils ovmf xorriso
+          qemu-system-x86_64 --version
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/hostedtoolcache/CodeQL
+          sudo mkdir -p /mnt/vm && sudo chown "$USER" /mnt/vm
+          df -h / /mnt
+      - name: Download Windows 11 evaluation
+        run: |
+          curl -fL --retry 5 -sS -o /mnt/vm/windows.iso -w '%{url_effective}\n%{size_download} bytes\n' \
+            'https://go.microsoft.com/fwlink/?linkid=2289031&clcid=0x409&culture=en-us&country=us'
+      - name: Use it like a person
+        run: python3 desktop/clean-pc/run.py /mnt/vm/windows.iso ruskin-setup.exe /mnt/vm/work
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: clean-pc-screens, path: /mnt/vm/work/shots, retention-days: 14 }

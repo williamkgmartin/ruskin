@@ -25,10 +25,11 @@ fn main() {
 #[cfg(windows)]
 mod app {
     use crate::{check, engine::Engine, win, wsl};
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::fs;
     use std::io::Write;
     use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
     use std::time::Duration;
 
     const ROOTFS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rootfs.tar.gz"));
@@ -44,12 +45,22 @@ mod app {
         packages: bool,
     }
 
+    static EVENTS: OnceLock<PathBuf> = OnceLock::new();
+
+    /// One line for the window, and the same line on disk: after a restart nobody is reading our output.
+    fn emit(event: Value) {
+        let _ = writeln!(std::io::stdout(), "{event}");
+        if let Some(mut f) = EVENTS.get().and_then(|p| fs::OpenOptions::new().create(true).append(true).open(p).ok()) {
+            let _ = writeln!(f, "{event}");
+        }
+    }
+
     fn step(id: &str) {
-        println!("{}", json!({"step": id}));
+        emit(json!({"step": id}));
     }
 
     fn fail(code: &str, message: impl Into<String>) -> i32 {
-        println!("{}", json!({"error": code, "message": message.into()}));
+        emit(json!({"error": code, "message": message.into()}));
         1
     }
 
@@ -69,7 +80,7 @@ mod app {
             Some("check") => {
                 let pc = win::probe(&o.dir);
                 let b: Vec<_> = check::blockers(&pc, o.need_gpu).into_iter().map(|(c, m)| json!({"code": c, "message": m})).collect();
-                println!("{}", json!({"pc": pc.json(), "wsl": wsl::present(), "installed": wsl::distro_exists(), "blockers": b}));
+                emit(json!({"pc": pc.json(), "wsl": wsl::present(), "installed": wsl::distro_exists(), "blockers": b}));
                 (!b.is_empty()) as i32
             }
             Some("enable-wsl") => enable_wsl(&o),
@@ -118,6 +129,7 @@ mod app {
     }
 
     fn install(o: &Opts) -> i32 {
+        let _ = EVENTS.set(o.dir.join("events.log"));
         step("check");
         if let Some((code, msg)) = check::blockers(&win::probe(&o.dir), o.need_gpu).into_iter().next() {
             // Files already installed count against free space, so that check is only for a first run.
@@ -134,7 +146,7 @@ mod app {
             return code;
         }
         if !o.packages {
-            println!("{}", json!({"done": true}));
+            emit(json!({"done": true}));
             return 0;
         }
 
@@ -154,7 +166,7 @@ mod app {
         });
         match ok {
             Ok(true) => {
-                println!("{}", json!({"done": true}));
+                emit(json!({"done": true}));
                 0
             }
             Ok(false) => fail("packages", last),
@@ -233,7 +245,7 @@ mod app {
         if !win::resume_after_restart(&cmd) {
             return Err(fail("resume", "Restart your PC, then open Ruskin again."));
         }
-        println!("{}", json!({"restart": true}));
+        emit(json!({"restart": true}));
         Err(RESTART)
     }
 
@@ -263,7 +275,7 @@ mod app {
         if std::net::TcpStream::connect(("127.0.0.1", first)).is_ok() {
             return fail("engine", "still running after stop");
         }
-        println!("{}", json!({"done": true, "status": status}));
+        emit(json!({"done": true, "status": status}));
         0
     }
 
@@ -274,12 +286,12 @@ mod app {
                 return fail("uninstall", out);
             }
         }
-        for f in ["linux", "importing", "linux.tar.gz", "setup.log", "enable-wsl.log", "ruskin-setup.exe", "engine.log", "engine.json"] {
+        for f in ["linux", "importing", "linux.tar.gz", "setup.log", "events.log", "enable-wsl.log", "ruskin-setup.exe", "engine.log", "engine.json"] {
             let p = o.dir.join(f);
             let _ = if p.is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
         }
         let _ = fs::remove_dir(&o.dir); // only if nothing of the user's is left
-        println!("{}", json!({"done": true}));
+        emit(json!({"done": true}));
         0
     }
 }
