@@ -96,20 +96,11 @@ jobs:
         with: { name: Ruskin }
       - name: Use the window
         run: |
+          # The test talks to the page through this port. Set as policy: runners are administrators, whose apps may ignore the environment.
+          $k = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          New-Item -Force $k | Out-Null; Set-ItemProperty $k 'Ruskin.exe' '--remote-debugging-port=9333'
           npm install --no-save --no-package-lock playwright-core; if ($LASTEXITCODE) { exit 1 }
           node desktop/app/test/windows.js .\Ruskin.exe
-      - name: What is on screen
-        if: failure()
-        run: |
-          Get-CimInstance Win32_Process -Filter "Name='Ruskin.exe' or Name='msedgewebview2.exe'" | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }
-          Get-NetTCPConnection -State Listen -LocalPort 9333 -ErrorAction Ignore | Format-Table
-          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = (Get-Date).AddMinutes(-15) } -ErrorAction Ignore | Where-Object Message -match 'Ruskin|webview' | Select-Object -First 5 | Format-List TimeCreated, Message
-          Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' -ErrorAction Ignore | Select-Object pv
-          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          $b = [Windows.Forms.SystemInformation]::VirtualScreen; $m = New-Object Drawing.Bitmap $b.Width, $b.Height
-          [Drawing.Graphics]::FromImage($m).CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size)
-          $f = "$env:TEMP\s.jpg"; $m.Save($f, [Drawing.Imaging.ImageFormat]::Jpeg)
-          'PICTURE desktop'; [Convert]::ToBase64String([IO.File]::ReadAllBytes($f)) -split '(.{4000})' | Where-Object { $_ } | ForEach-Object { "B64 $_" }
 
   # Same user with administrator rights stripped, as a normal double-click runs.
   not-admin:

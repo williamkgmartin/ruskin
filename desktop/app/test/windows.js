@@ -40,4 +40,6 @@ async function shot(page, name) {
   await w.page.waitForSelector('#new .queue li'); await shot(w.page, 'reopened'); await quit(w);
   w = await launch(['install', '--resumed', '--no-gpu', '--dir', dir]); assert(await w.page.isVisible('#app')); say('Windows can reopen it after a restart'); await quit(w);
   process.exit(0);
-})().catch(async (e) => { console.error(e); try { console.log(execSync('type "D:\\Ruskin app\\setup.log" "D:\\Ruskin app\\events.log"', { shell: 'cmd' }).toString().slice(-3000)); } catch {} process.exit(1); });
+})().catch(async (e) => { console.error(e);
+  try { console.log(execSync(`pwsh -NoProfile -File "${__dirname}\\screen.ps1"`, { maxBuffer: 1e8 }).toString()); } catch (x) { console.error(x.message); }
+  try { console.log(execSync('type "D:\\Ruskin app\\setup.log" "D:\\Ruskin app\\events.log"', { shell: 'cmd' }).toString().slice(-3000)); } catch {} process.exit(1); });
