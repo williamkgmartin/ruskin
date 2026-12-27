@@ -28,6 +28,17 @@ pub fn parse_gpu(out: &str) -> Option<(String, u32)> {
     Some((name.trim().to_string(), major))
 }
 
+pub const NO_VIRTUALIZATION: &str = "Turn on virtualization in your PC's BIOS.";
+
+/// What to say when WSL still cannot start Linux after the feature was turned on and the PC restarted.
+/// WSL's own text is translated, long and suggests commands, so only its error code is read.
+pub fn linux_failed(out: &str) -> (&'static str, String) {
+    if out.contains("HCS_E_HYPERV_NOT_INSTALLED") {
+        return ("virtualization", NO_VIRTUALIZATION.into());
+    }
+    ("wsl", out.into())
+}
+
 /// Everything the user must fix themselves, as (code, message). Empty means setup can run unattended.
 pub fn blockers(pc: &Pc, need_gpu: bool) -> Vec<(&'static str, String)> {
     let mut b = Vec::new();
@@ -35,7 +46,7 @@ pub fn blockers(pc: &Pc, need_gpu: bool) -> Vec<(&'static str, String)> {
         b.push(("windows", "Update Windows, then try again.".into()));
     }
     if !pc.virtualization {
-        b.push(("virtualization", "Turn on virtualization in your PC's BIOS.".into()));
+        b.push(("virtualization", NO_VIRTUALIZATION.into()));
     }
     if need_gpu {
         match &pc.gpu {
@@ -55,6 +66,12 @@ mod tests {
     use super::*;
     fn good() -> Pc {
         Pc { build: 26100, virtualization: true, gpu: Some(("RTX 4060".into(), 581)), ram_gb: 32, disk_gb: 200 }
+    }
+    #[test]
+    fn missing_virtualization_is_explained() {
+        let out = "wsl: Failed to detect nested virtualization support\r\nError code: Wsl/Service/RegisterDistro/CreateVm/HCS/HCS_E_HYPERV_NOT_INSTALLED";
+        assert_eq!(linux_failed(out), ("virtualization", NO_VIRTUALIZATION.into()));
+        assert_eq!(linux_failed("disk full"), ("wsl", "disk full".into()));
     }
     fn codes(pc: &Pc, gpu: bool) -> Vec<&'static str> {
         blockers(pc, gpu).into_iter().map(|b| b.0).collect()

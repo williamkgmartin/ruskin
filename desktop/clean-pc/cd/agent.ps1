@@ -69,6 +69,7 @@ if ($phase -eq 1) {
   $done = ((& $log) -split '"restart":true')[-1] -match '"done":true'
   # WSL2 is a VM inside this VM inside GitHub's VM. If the host cannot nest that deep it says nothing about setup.
   Check 'LINUX everything installed' $done
+  Check 'installed, or says virtualization is missing' ($done -or ((& $log) -split '"restart":true')[-1] -match '"error":"virtualization"')
   $exe = "$dir\ruskin-setup.exe"
   if ($done) {
     $r = Setup 'smoke' 'esc' 5; Check 'LINUX engine runs' ($r.code -eq 0)

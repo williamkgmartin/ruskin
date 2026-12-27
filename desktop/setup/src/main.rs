@@ -210,7 +210,9 @@ mod app {
             asked = true;
         }
         if o.resumed {
-            return Err(fail("wsl", why));
+            let _ = fs::write(o.dir.join("wsl-error.log"), &why);
+            let (code, message) = check::linux_failed(&why);
+            return Err(fail(code, message));
         }
         restart(o)
     }
