@@ -30,6 +30,14 @@ uv pip install -e ".[dev]"
   RUSKIN_QWEN4_GGUF=/path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf pytest tests/test_qwen4.py
   ```
 
+## The Gate
+
+**The gate** runs everything hosted CI cannot (it has no GPU): GPU tests, the kernel fuzzer and a real model. Run `quick` while working and `merge` before asking for a merge:
+```bash
+python scripts/gate.py quick
+GATE_MODEL=/path/to/model.gguf python scripts/gate.py merge
+```
+
 ## Bug Reports
 
 Please run `ruskin doctor --model /path/to/your.gguf` and include the output in your issue.
