@@ -260,6 +260,14 @@ def _tail(path: Path, n: int = 15) -> str:
         return ""
 
 
+def _finished(tmp: Path, rank: int) -> bool:
+    """Whether an ended process had finished its training: a crash after that, while shutting down, must not stop the others."""
+    try:
+        return "error" not in json.loads((tmp / f"result{rank}.json").read_text())
+    except (OSError, ValueError):
+        return False
+
+
 def launch(cfg, devs: list[int]) -> dict:
     """Run ``cfg`` on ``devs``, one process each. Process 0 prints here; the others log to ``<out>/gpu<rank>.log``."""
     check_supported(cfg, len(devs))
@@ -301,8 +309,9 @@ def launch(cfg, devs: list[int]) -> dict:
             first, failed_at, killed = -1, 0.0, set()
             while True:
                 codes = [p.poll() for p in procs]  # all of them: a process may die while the others wait for it
-                if first < 0 and any(codes):
-                    first, failed_at = next(r for r, c in enumerate(codes) if c), time.monotonic()
+                if first < 0:
+                    first = next((r for r, c in enumerate(codes) if c and not _finished(Path(tmp), r)), -1)
+                    failed_at = time.monotonic()
                 if None not in codes:
                     break
                 if first >= 0 and time.monotonic() - failed_at > KILL_AFTER_S:

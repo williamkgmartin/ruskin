@@ -159,6 +159,13 @@ if "ruskin._parallel_worker" in sys.orig_argv:
     if what != "dies":
         import ruskin.trainer as T
         def run_train(cfg, comm):
+            if what == "crashes after":
+                if rank == "1":
+                    import torch
+                    torch.distributed.destroy_process_group = lambda: os._exit(7)
+                else:
+                    time.sleep(5)  # longer than the launcher gives the others once a process has failed
+                return {"rank": rank}
             if what == "SIGINT twice":  # as the trainer does while it trains
                 def first(*_):
                     signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -193,6 +200,10 @@ def test_a_process_that_dies_at_startup_ends_the_run_and_is_named(start_two):
     with pytest.raises(RuntimeError, match=r"\(process 1\) failed: exited with code 9"):
         start_two("dies")
     assert time.monotonic() - t < 35
+
+
+def test_a_crash_after_training_does_not_stop_the_other_process(start_two):
+    assert start_two("crashes after") == {"rank": "0"}
 
 
 @pytest.mark.parametrize("what, exc", [("SIGINT", KeyboardInterrupt), ("SIGINT twice", KeyboardInterrupt), ("SIGTERM", SystemExit)])
