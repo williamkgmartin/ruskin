@@ -107,6 +107,8 @@ def child_env(**extra: str) -> dict:
     path = [str(bin_dir)]
     if INFER:
         env.setdefault("FREETOKEN_OFFLINE", "1")
+        # A checkout has the version of the last release, so it would load that release's compiled kernels, not its own.
+        env["FREETOKEN_DISABLE_KERNEL_CACHE"] = "1"
         for cu in sorted(Path(sys.prefix).glob("lib/python*/site-packages/nvidia/cu*")):  # as scripts/env.sh does
             if (cu / "bin" / "nvcc").exists():
                 env["CUDA_HOME"] = str(cu)
@@ -569,7 +571,9 @@ def models_digest(model: str) -> str:
     """Name, size and time of every file where tests look for models, or that a setting points to."""
     values = [Path(v) for k, v in settings().items() if v.startswith(("/", "~")) and ":" not in v]
     paths = [p.expanduser() for p in values if p.expanduser().is_file()]
-    dirs = MODEL_DIRS + [Path(v).expanduser() for k, v in settings().items() if k.startswith(("RUSKIN", "FREETOKEN_"))]
+    whole_disk = {Path("/"), Path.home().resolve(), *Path.home().resolve().parents}  # too much to walk
+    named = [Path(v).expanduser().resolve() for k, v in settings().items() if k.startswith(("RUSKIN", "FREETOKEN_")) and v]
+    dirs = MODEL_DIRS + [p for p in named if p not in whole_disk]
     if model:
         dirs.append(Path(model).parent)
     for top in dirs:
@@ -692,7 +696,8 @@ def main() -> int:
     lock.flush()
     # Without this, killing the gate would leave its tests running and the lock free.
     for sig in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, lambda n, _: sys.exit(128 + n))
+        if signal.getsignal(sig) != signal.SIG_IGN:  # nohup: closing the terminal must not stop the gate
+            signal.signal(sig, lambda n, _: sys.exit(128 + n))
     if os.environ.get("PYTEST_ADDOPTS") or os.environ.get("PYTEST_PLUGINS"):
         print("note: the gate ignores PYTEST_ADDOPTS and PYTEST_PLUGINS")
     try:

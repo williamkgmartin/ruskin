@@ -152,6 +152,22 @@ def _cmd_train(args) -> None:
 
 
 def _cmd_export(args) -> None:
+    if args.format == "peft":
+        from .export_peft import export_peft_lora
+
+        if args.sparse_experts:
+            raise SystemExit("--sparse-experts applies to --format gguf only")
+        export_peft_lora(
+            args.run,
+            gguf_path=args.model,
+            out_dir=args.out,
+            from_ckpt=args.ckpt,
+            base_model_id=args.base_model_id,
+            hf_prefix=args.hf_prefix,
+            skip_experts=args.skip_experts,
+            dtype=args.dtype,
+        )
+        return
     from .export import export_gguf_lora
 
     export_gguf_lora(
@@ -1000,14 +1016,25 @@ def main(argv: list[str] | None = None) -> None:
     p_tr.set_defaults(func=_cmd_train)
 
     # export
-    p_ex = sub.add_parser("export", help="Export trained adapter.safetensors to GGUF LoRA for RuskInfer / llama.cpp")
+    p_ex = sub.add_parser("export", help="Export trained adapter.safetensors to GGUF LoRA (RuskInfer / llama.cpp) "
+                                         "or a Hugging Face PEFT adapter (vLLM / PEFT)")
     p_ex.add_argument("run", help="Training output directory")
     p_ex.add_argument("--model", "--gguf", dest="model", default="", help="Base GGUF path (default: from args.json)")
-    p_ex.add_argument("--out", default="", help="Output .gguf path")
+    p_ex.add_argument("--format", choices=("gguf", "peft"), default="gguf",
+                      help="gguf: adapter.gguf for RuskInfer / llama.cpp (default); peft: adapter_config.json + "
+                           "adapter_model.safetensors for vLLM / PEFT (dense targets only)")
+    p_ex.add_argument("--out", default="", help="Output .gguf path (gguf) or directory (peft, default: <run>/peft)")
     p_ex.add_argument("--ckpt", action="store_true", help="Export from ckpt.pt instead of adapter.safetensors")
     p_ex.add_argument("--sparse-experts", action="store_true", help="Compact sparse expert LoRA (with .lora_map for RuskInfer)")
     p_ex.add_argument("--dtype", choices=("f32", "f16", "bf16"), default="f32",
                       help="On-disk dtype of the LoRA tensors (default: f32; f16/bf16 halve the file size)")
+    p_ex.add_argument("--base-model-id", default="",
+                      help="peft: Hugging Face repo (or path) of the base model, written as base_model_name_or_path")
+    p_ex.add_argument("--hf-prefix", default="",
+                      help="peft: module prefix of the decoder layers (default: per architecture, e.g. "
+                           "model.language_model.layers for Qwen3.5/Qwen4, model.layers for Qwen3-Next/Qwen3-MoE)")
+    p_ex.add_argument("--skip-experts", action="store_true",
+                      help="peft: drop routed-expert LoRA (not yet exportable to PEFT) and export the dense targets")
     p_ex.set_defaults(func=_cmd_export)
 
     # sample

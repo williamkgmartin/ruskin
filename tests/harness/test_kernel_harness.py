@@ -633,9 +633,16 @@ def _qlin_inputs(g):
 
 def _qlin_fn(x, raw, qtype, f16):
     from ruskin.arch import layers as L
+
+    class Fn(L._QLinearFn):  # autograd runs the backward after this function has returned: set the mode there too
+        @staticmethod
+        def backward(ctx, gy):
+            with _f16(f16):
+                return L._QLinearFn.backward(ctx, gy)
+
     with _f16(f16):
         L._DEQ.clear()
-        return L._QLinearFn.apply(x, L.QWeight(raw.reshape(-1), qtype, x.shape[-1]))
+        return Fn.apply(x, L.QWeight(raw.reshape(-1), qtype, x.shape[-1]))
 
 
 def _qlin_ref(x, raw, qtype, f16):
