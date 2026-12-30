@@ -63,12 +63,12 @@ Details that matter:
 
 | VRAM used | preset | one GPU | two GPUs | gain |
 |---|---|---|---|---|
-| all (peak 12.4–13.0 GiB per GPU) | `standard` | 194–205 (16k-token step) | 361–378 (16k) | 1.8–1.9× |
-| all | `fast` | 320–328 (16k) | 598 (16k) | 1.8–1.9× |
-| capped at 8 GB (peak 6.5–7.0 GiB) | `standard` | 186–192 (8k and 16k) | 250 (4k) | 1.3× |
+| all (peak 12.3–13.0 GiB per GPU) | `standard` | 194–205 (16k-token step) | 361–378 (16k) | 1.8–1.9× |
+| all | `fast` | 320–328 (16k) | 570–598 (16k) | 1.7–1.9× |
+| capped at 8 GB (peak 6.5–7.0 GiB) | `standard` | 186–192 (8k and 16k) | 250–260 (4k) | 1.3–1.4× |
 | capped at 8 GB | `fast` | 309 (8k) | 434–477 (8k) | 1.4–1.5× |
 
-- With 8 GB cards, host RAM is the limit: less of the model fits in VRAM, and two processes with 8k-token steps do not fit in 30 GiB. The planner therefore chose 4k-token steps for `standard`. At 4k, one GPU reaches 159 tok/s, so the gain at equal steps is 1.6×.
+- With 8 GB cards, host RAM is the limit: less of the model fits in VRAM, and two processes with 8k-token steps do not fit in 30 GiB. The planner therefore chose 4k-token steps for `standard`. At 4k, one GPU reaches 159 tok/s, so the gain at equal steps is about 1.6×. This setup is at the limit: with 1.5 GiB less free RAM, the planner chose one GPU.
 - In the capped `fast` run, part of the experts came from disk, so its speed varied with the disk.
 - Not measured: cards other than the T4 (an RTX 2070 SUPER, for example), unequal cards (planner tests only), more than two GPUs, BF16 on two real GPUs, models other than Qwen4, and routed-expert LoRA on several GPUs.
 
