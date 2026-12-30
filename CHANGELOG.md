@@ -4,6 +4,9 @@ All notable changes to **Ruskin** (`ruskin`) are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- In a container or `systemd-run` scope with a memory limit, cached file pages no longer count as used RAM. Before, a model that had just been downloaded or read made the RAM look full, and `ruskin train` picked a slower plan or refused to start, for example on Kaggle.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added
