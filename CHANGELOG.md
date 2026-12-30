@@ -9,6 +9,9 @@ All notable changes to **Ruskin** (`ruskin`) are documented in this file.
 - Experimental preference training: `ruskin train --pref-beta <beta>` runs DPO / SPIN on rows with `chosen` and `rejected` answers, `--pref-nll` adds a likelihood term on the chosen side. Not for Inkling 2. Use it with `--preset standard`.
 - `ruskin train --keep-saves` keeps the adapter of every save as `adapter_step{N}.safetensors`.
 
+### Fixed
+- `ruskin train --eval-every N` also scores the held-out examples after the last step. A run shorter than N steps never compared the adapter with the base model.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

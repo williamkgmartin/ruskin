@@ -1031,7 +1031,7 @@ def run_train(cfg: TrainConfig) -> dict:
         t = time.perf_counter()
         r = evaluate(model, provider, test, tokens_per_micro, pad, cfg.micro_cost, cfg.token_mean, cache=eval_cache)
         torch.cuda.empty_cache()
-        r |= {"step": step, "eval_s": time.perf_counter() - t, "train_clock_s": train_clock()}
+        r |= {"step": step, "eval_examples": len(test), "eval_s": time.perf_counter() - t, "train_clock_s": train_clock()}
         eval_s_total[0] += r["eval_s"]
         if first_eval_rec[0] is None:
             first_eval_rec[0] = r
@@ -1263,7 +1263,7 @@ def run_train(cfg: TrainConfig) -> dict:
                     host_read_gbs = (host.stats.disk_bytes / host.stats.read_s) / (1 << 30)
             rec = {
                 "train_clock_s": train_clock(),
-                "step": step, "loss": loss.item(), "grad_norm": gnorm.item(), "lr": sched.get_last_lr()[0],
+                "step": step, "total_steps": total_steps if budget_s <= 0 else None, "loss": loss.item(), "grad_norm": gnorm.item(), "lr": sched.get_last_lr()[0],
                 "tokens": ntok, "step_s": dt, "tok_s": ntok / dt,
                 "oom_retry_s": retry_s if oom_attempt else 0.0, "tokens_per_micro": tokens_per_micro,
                 "t_forward": timer.t["forward"], "t_backward": timer.t["backward"], "t_loss": timer.t["loss"],
@@ -1317,7 +1317,8 @@ def run_train(cfg: TrainConfig) -> dict:
             if step == start + 1 and total_steps > step and budget_s <= 0:
                 rem_s = (total_steps - step) * dt
                 print(f"Calibrated ETA (from steady-state step {step}): ~{format_duration(rem_s)} remaining ({rec['tok_s']:.0f} tok/s vs est {plan.est_tok_s:.0f} tok/s)", flush=True)
-            evaluated = bool(cfg.eval_every and step % cfg.eval_every == 0)
+            # The last step too: otherwise a run shorter than eval_every never compares itself with the base model
+            evaluated = bool(cfg.eval_every and (step % cfg.eval_every == 0 or step == total_steps))
             if evaluated:
                 do_eval(step)
             stop_file = out / "STOP"
