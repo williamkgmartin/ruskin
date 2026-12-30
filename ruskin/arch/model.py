@@ -1075,7 +1075,7 @@ def _layer_major_step(model, inputs, loss_grad, provider, act_device, timer, bat
     tape = HC_TAPE and batched_ffn and select is None and rr_tok >= 1.0 and rr_seq >= 1.0
     exact_acts = act_quant == "bf16" and not recompute_mids
     taped = {li for li, layer in enumerate(L) if tape and li >= stop_layer and hasattr(layer, "set_tape")
-             and (exact_acts or (li >= len(L) - max(0, TAPE_LAYERS[0]) and layer.ple is None))}
+             and (exact_acts or (li >= len(L) - max(0, TAPE_LAYERS[0]) and layer.ple is None and layer.attn_hc.can_tape))}
     for li in taped:
         L[li].set_tape("record", model.act_arena, "bf16" if exact_acts else "fp8")
     d2h = _get_act_stream(model, dev) if (act_device != "cuda" and dev.type == "cuda") else None

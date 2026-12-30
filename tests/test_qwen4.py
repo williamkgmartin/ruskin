@@ -4,6 +4,7 @@ Automatically skipped if a local Qwen4-35B-A3B GGUF is not available (set ``RUSK
 """
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -317,6 +318,45 @@ def test_qwen4_hc_tape_is_bit_identical(g, dtype, packed, gu, monkeypatch):
     assert torch.equal(out[False][0], out[True][0])
     diff = [n for n, a in out[False][1].items() if not torch.equal(a, out[True][1][n])]
     assert not diff, diff[:6]
+
+
+@pytest.mark.parametrize("act_quant", ["bf16", "int4"])
+def test_qwen4_fp16_step_with_tape_layers(g, act_quant, monkeypatch):
+    """FP16 compute (every Turing card) runs the hyper-connection mix without the fused node that the tape records: the
+    backward must not look for its results there. FP16 steps do not repeat exactly: on an RTX 4060 the gradients of two runs
+    without the tape were up to 7% apart, and those with and without it up to 8%."""
+    from ruskin.arch import model as model_mod
+
+    ids = [torch.randint(1000, 90000, (1, 200), generator=torch.Generator().manual_seed(s)) for s in (0, 1)]
+    w = torch.zeros(1, 200)
+    w[:, 100:] = 1.0 / 200
+    layers = [0, 1, 2, 3]
+    prev_f16 = f16_mod.ENABLED
+    f16_mod.set_enabled(True)
+    prov = StreamingExperts(g, layers, n_slots=512)
+    m = Model(g, layers=layers, rank=4, dtype=torch.float16, head=True, dense_offload=False, device="cuda")
+    try:
+        m.set_experts(prov)
+        torch.manual_seed(5)
+        with torch.no_grad():
+            for p in m.lora_parameters():
+                p.normal_(0.0, 0.02)
+        out = []
+        for on in (False, True):
+            monkeypatch.setattr(model_mod, "HC_TAPE", on)
+            monkeypatch.setattr(model_mod, "TAPE_LAYERS", [4])
+            for p in m.lora_parameters():
+                p.grad = None
+            loss = layer_major_step(m, ids, lambda i, h: lm_loss(m, h, ids[i], w, grad=True), provider=prov, act_device="cpu",
+                                    batched_ffn=True, act_quant=act_quant, recompute_mids=act_quant != "bf16")
+            out.append((loss.item(), torch.cat([p.grad.flatten() for p in m.lora_parameters()])))
+        assert math.isfinite(out[0][0]) and out[0][1].abs().sum() > 0
+        assert abs(out[1][0] / out[0][0] - 1) < 2e-3
+        assert (out[1][1] - out[0][1]).norm() < 0.2 * out[0][1].norm()
+    finally:
+        f16_mod.set_enabled(prev_f16)
+        m.close()
+        prov.close()
 
 
 def test_qwen4_fp8_tape_beats_recomputing_from_int4(g, monkeypatch):

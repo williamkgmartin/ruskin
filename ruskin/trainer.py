@@ -887,7 +887,7 @@ def run_train(cfg: TrainConfig) -> dict:
                 per = int((3 * c.hidden * 1.005 + 4 * (c.hc_lowrank + 3 * c.hc_count)) * 1.05 * step_tok)
                 if TAPE_LAYERS[0] < 0:
                     TAPE_LAYERS[0] = (_spare_ram_layers(len(layers), per, reserve_bytes=2 << 30, **spare)
-                                      if pinned and qwen4.HC_TAPE else 0)
+                                      if pinned and qwen4.HC_TAPE and not use_f16 else 0)
                 first = max(0, len(layers) - TAPE_LAYERS[0])
                 kept = sum(getattr(layer, "ple", None) is None for layer in model.layers[first:])  # as layer_major_step picks them
                 est += kept * per
