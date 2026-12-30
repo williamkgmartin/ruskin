@@ -4,6 +4,8 @@ All notable changes to **Ruskin** (`ruskin`) are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
 ### Added
 - **Experimental: training on several GPUs** with `ruskin train --devices 0,1` (or `all`). Each GPU takes part of every step's examples; gradients are summed once per step. GPUs may differ in speed and VRAM. Checkpoints and adapters have the same format as on one GPU. Measured with Qwen4-35B-A3B on 2× Tesla T4 with 30 GiB RAM: 1.7–1.9× the tokens per second of one T4 with all VRAM; with 8 GB of VRAM per GPU, 1.3–1.4× (`standard`) and 1.4–1.5× (`fast`), limited by host RAM. If RAM is too small for all GPUs, training uses fewer and says so. Other cards, unequal cards and more than two GPUs have not been measured.
 - `ruskin plan --devices` estimates such a run.

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ruskin"
-version = "0.2.0"
+version = "0.3.0"
 description = "MoE QLoRA fine-tuning straight from GGUF on 6-8 GB VRAM with GPU/RAM/NVMe expert streaming"
 readme = "README.md"
 license = { file = "LICENSE" }
