@@ -323,8 +323,11 @@ def test_qwen4_hc_tape_is_bit_identical(g, dtype, packed, gu, monkeypatch):
 @pytest.mark.parametrize("act_quant", ["bf16", "int4"])
 def test_qwen4_fp16_step_with_tape_layers(g, act_quant, monkeypatch):
     """FP16 compute (every Turing card) runs the hyper-connection mix without the fused node that the tape records: the
-    backward must not look for its results there. FP16 steps do not repeat exactly: on an RTX 4060 the gradients of two runs
-    without the tape were up to 7% apart, and those with and without it up to 8%."""
+    backward must not look for its results there, so the tape option must change nothing.
+
+    FP16 steps do not repeat exactly, but they land on a few distinct results. Measured on an RTX 4060 over about 100
+    steps: gradients of the same result are at most 0.6% apart, of different results 1.5% to 9.3%, and steps with the
+    tape option reach the same results as steps without. So one with and one without it must agree within 1%."""
     from ruskin.arch import model as model_mod
 
     ids = [torch.randint(1000, 90000, (1, 200), generator=torch.Generator().manual_seed(s)) for s in (0, 1)]
@@ -341,18 +344,28 @@ def test_qwen4_fp16_step_with_tape_layers(g, act_quant, monkeypatch):
         with torch.no_grad():
             for p in m.lora_parameters():
                 p.normal_(0.0, 0.02)
-        out = []
-        for on in (False, True):
-            monkeypatch.setattr(model_mod, "HC_TAPE", on)
-            monkeypatch.setattr(model_mod, "TAPE_LAYERS", [4])
-            for p in m.lora_parameters():
-                p.grad = None
-            loss = layer_major_step(m, ids, lambda i, h: lm_loss(m, h, ids[i], w, grad=True), provider=prov, act_device="cpu",
-                                    batched_ffn=True, act_quant=act_quant, recompute_mids=act_quant != "bf16")
-            out.append((loss.item(), torch.cat([p.grad.flatten() for p in m.lora_parameters()])))
-        assert math.isfinite(out[0][0]) and out[0][1].abs().sum() > 0
-        assert abs(out[1][0] / out[0][0] - 1) < 2e-3
-        assert (out[1][1] - out[0][1]).norm() < 0.2 * out[0][1].norm()
+        monkeypatch.setattr(model_mod, "TAPE_LAYERS", [4])
+        out = {False: [], True: []}
+
+        def gaps():
+            return [((v - u).norm() / u.norm()).item() for _, u in out[False] for _, v in out[True]]
+
+        for _ in range(12):
+            for on in (False, True):
+                monkeypatch.setattr(model_mod, "HC_TAPE", on)
+                for p in m.lora_parameters():
+                    p.grad = None
+                loss = layer_major_step(m, ids, lambda i, h: lm_loss(m, h, ids[i], w, grad=True), provider=prov, act_device="cpu",
+                                        batched_ffn=True, act_quant=act_quant, recompute_mids=act_quant != "bf16")
+                out[on].append((loss.item(), torch.cat([p.grad.flatten() for p in m.lora_parameters()])))
+            if min(gaps()) < 0.01:
+                break
+        first = out[False][0]
+        assert math.isfinite(first[0]) and first[1].abs().sum() > 0
+        print(f"{len(out[True])} rounds, gradient gaps {min(gaps()):.1e} to {max(gaps()):.1e}")
+        assert min(gaps()) < 0.01
+        # and no step is an outlier: 1.5 times the largest gap measured
+        assert max(gaps()) < 0.14 and all(abs(x[0] / first[0] - 1) < 2e-3 for x in out[True])
     finally:
         f16_mod.set_enabled(prev_f16)
         m.close()
