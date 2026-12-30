@@ -1083,7 +1083,10 @@ def auto_plan(
     # Keep safe headroom below live available RAM so pinned HostTier allocations never trigger OOM-killer
     # (small <=16 GiB VMs like Colab standard T4 need ~3.5 GiB headroom for OS/CUDA/Triton/CPU-grad buffers)
     ram_headroom = 4.0 if hw.ram_total_gb <= 16.0 else 2.5
-    default_ram = max(3.5, min(hw.ram_total_gb * 0.75, hw.ram_available_gb - ram_headroom))
+    default_ram = max(3.5, min(hw.ram_total_gb * (0.75 if n_gpus == 1 else 0.85), hw.ram_available_gb - ram_headroom))
+    # One GPU's estimate is a few GiB low and the budget's margin absorbs that. With several processes the error repeats, so
+    # their estimate is made to match what they were measured to hold, and the margin can be smaller.
+    proc_ram_gb, act_slack = (2.5, 1.0) if n_gpus == 1 else (PROC_RAM_GB, ACT_ARENA_SLACK)
     ram_budget = max_ram_gb if max_ram_gb > 0 else default_ram
 
     # Precision policy:
@@ -1200,8 +1203,8 @@ def auto_plan(
                 slots = max(fp.top_k * 2, min(total_active_experts, max_fit_slots))
                 gpu_pool_gb = (slots * fp.slot_bytes) / GiB
 
-                act_ram_gb += hc_y_ram_gb
-                base_ram_gb = n_gpus * (2.5 + act_ram_gb + (dense_gb if dense_offload else 0.0) + (lora_state_gb * 0.5 if opt_cpu else 0.0))
+                act_ram_gb = (act_ram_gb + hc_y_ram_gb) * act_slack
+                base_ram_gb = n_gpus * (proc_ram_gb + act_ram_gb + (dense_gb if dense_offload else 0.0) + (lora_state_gb * 0.5 if opt_cpu else 0.0))
                 if base_ram_gb > ram_budget - 1.0 and act_quant != "int4" and fp.stream_dim % 64 == 0:
                     continue
                 avail_expert_ram_gb = max(0.0, ram_budget - base_ram_gb)
@@ -1407,8 +1410,8 @@ def auto_plan(
         slots = max(fp.top_k * 2, min(total_active_experts, int((free_for_slots_gb * GiB) // max(1, fp.slot_bytes))))
         act_quant = "int4" if fp.stream_dim % 64 == 0 else "bf16"
         act_ram_gb = (active_accesses * fp.stream_dim * (0.54 if act_quant == "int4" else 2.0) * T * 1.15) / GiB
-        act_ram_gb += _hc_y_ram_gb(fp, T)
-        base_ram_gb = n_gpus * (2.5 + act_ram_gb + dense_gb + (lora_state_gb * 0.5 if opt_cpu else 0.0))
+        act_ram_gb = (act_ram_gb + _hc_y_ram_gb(fp, T)) * act_slack
+        base_ram_gb = n_gpus * (proc_ram_gb + act_ram_gb + dense_gb + (lora_state_gb * 0.5 if opt_cpu else 0.0))
         avail_expert_ram_gb = max(0.0, ram_budget - base_ram_gb)
         host_cache_gb = round(min(active_expert_bytes / GiB, max(0.5, avail_expert_ram_gb * 0.85 / n_gpus)), 1)
         sim = simulate_step(
@@ -1443,6 +1446,9 @@ class GpuPlans:
     keep: list[int] = field(default_factory=list)  # set when a part of the GPUs is estimated to be faster than all of them
     keep_tok_s: float = 0.0
 
+    def ram_overcommit_gb(self) -> float:
+        return max(p.ram_overcommit_gb() for p in self.plans)
+
     @property
     def step_s(self) -> float:
         return max(p.tokens_per_step / max(1e-9, p.est_tok_s) for p in self.plans)
@@ -1452,6 +1458,8 @@ class GpuPlans:
         return round(self.tokens_per_step / max(1e-9, self.step_s), 1)
 
 
+PROC_RAM_GB = 4.5  # per process of a multi-GPU run, besides activations and experts (Qwen4, 2x T4)
+ACT_ARENA_SLACK = 1.25  # its activation arena, sized for the longest step, relative to the planned step's activations
 MIN_SHARE = 0.02  # a GPU that would only slow the step down still gets some work; the plan says to leave it out
 
 
@@ -1502,30 +1510,34 @@ def plan_gpus(fp: ModelFootprint, hws: list[HardwareProfile], *, tokens_per_step
             plans = [one(r, total * s, tier) for r, s in enumerate(shares)]
         return GpuPlans(plans, shares, total)
 
+    best = max(range(n), key=lambda i: caps[i] or hws[i].vram_total_gb)
+    alone = auto_plan(fp, hws[best], max_vram_gb=caps[best], tokens_per_step=tokens_per_step, **kw)
+
     def pruned(gp: GpuPlans) -> GpuPlans:
-        """Note a part of the GPUs that should be clearly faster than all: a slow one still streams every expert."""
-        options = {tuple(i for i, s in enumerate(gp.shares) if s > 1.5 * MIN_SHARE), (max(range(n), key=lambda i: gp.shares[i]),)}
+        """Note a part of the GPUs that should be clearly faster than all (a slow one still streams every expert), or that
+        fits in RAM when all of them do not."""
+        over = gp.ram_overcommit_gb() > 0.25
+        options = [(best,), tuple(i for i, s in enumerate(gp.shares) if s > 1.5 * MIN_SHARE)]
         for ids in options:
             if not 0 < len(ids) < n:
                 continue
-            tok_s = (auto_plan(fp, hws[ids[0]], max_vram_gb=caps[ids[0]], tokens_per_step=gp.tokens_per_step, **kw).est_tok_s
-                     if len(ids) == 1 else
-                     plan_gpus(fp, [hws[i] for i in ids], max_vram_gb=[caps[i] for i in ids], tokens_per_step=gp.tokens_per_step, **kw).est_tok_s)
-            if not tokens_per_step and ids == (best,):
-                tok_s = max(tok_s, alone.est_tok_s)  # which may use another step size
-            if tok_s > 1.1 * gp.est_tok_s and tok_s > gp.keep_tok_s:
-                gp.keep, gp.keep_tok_s = list(ids), tok_s
+            p = (alone if ids == (best,) else
+                 plan_gpus(fp, [hws[i] for i in ids], max_vram_gb=[caps[i] for i in ids], tokens_per_step=tokens_per_step, **kw))
+            if p.ram_overcommit_gb() <= 0.25 and (over or p.est_tok_s > 1.1 * gp.est_tok_s) and p.est_tok_s > gp.keep_tok_s:
+                gp.keep, gp.keep_tok_s = list(ids), p.est_tok_s
         return gp
 
     if tokens_per_step:
         return pruned(solve(tokens_per_step))
-    best = max(range(n), key=lambda i: caps[i] or hws[i].vram_total_gb)
-    alone = auto_plan(fp, hws[best], max_vram_gb=caps[best], **kw)
     gp = solve(alone.tokens_per_step)
-    if alone.expert_tier != "nvme" and any(p.expert_tier == "nvme" for p in gp.plans):
+
+    def poor(gp: GpuPlans) -> bool:
+        return gp.ram_overcommit_gb() > 0.25 or (alone.expert_tier != "nvme" and any(p.expert_tier == "nvme" for p in gp.plans))
+
+    if poor(gp):
         for total in (alone.tokens_per_step * k // 8 for k in (6, 4, 3, 2)):
-            less = solve(total)  # the activations of a smaller step leave more RAM
-            if total >= 2048 * n and all(p.expert_tier != "nvme" for p in less.plans):
+            less = solve(total) if total >= 2048 * n else gp  # the activations of a smaller step leave more RAM
+            if not poor(less):
                 return pruned(less)
     return pruned(gp)
 
@@ -1537,7 +1549,8 @@ def format_gpu_plans(gp: GpuPlans, hws: list[HardwareProfile], fp: ModelFootprin
                      f"({p.slots * fp.slot_bytes / GiB:.1f} GiB) | act={p.act_device}:{p.act_quant} | est VRAM ~{p.est_vram_gb:.1f} GiB, "
                      f"~{p.est_tok_s:.0f} tok/s")
     if gp.keep:
-        lines.append(f"  WARNING: GPU {', '.join(map(str, gp.keep))} without the rest is estimated to be faster: ~{gp.keep_tok_s:.0f} tok/s")
+        why = "all together do not fit in RAM" if gp.ram_overcommit_gb() > 0.25 else "estimated to be faster without the rest"
+        lines.append(f"  WARNING: only GPU {', '.join(map(str, gp.keep))} will be used (~{gp.keep_tok_s:.0f} tok/s): {why}")
     if any(p.expert_tier == "nvme" for p in gp.plans):
         lines.append("  WARNING: the experts do not fit in RAM. Every GPU reads all of them from the same disk, so more GPUs "
                      "may not be faster than one.")

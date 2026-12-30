@@ -688,6 +688,10 @@ def run_train(cfg: TrainConfig, comm: Comm | None = None) -> dict:
             hw = replace(hw, vram_free_gb=hw.vram_free_gb / dup)
     if comm.main:  # one process at a time measures the drive
         hw = with_model_disk(hw, g, list(range(total_layers)))
+    if comm.size > 1:
+        # what the processes already hold is part of the plan's estimate, so do not count it as taken as well
+        held = sum(comm.gather(_rss_anon_gb()))
+        hw = replace(hw, ram_available_gb=min(hw.ram_total_gb, hw.ram_available_gb + held))
     hws = comm.gather(hw)
     if not comm.main:
         hw = replace(hw, **{k: getattr(hws[0], k) for k in ("disk_gbs", "disk_iops", "disk_odirect_ok", "disk_measured",
@@ -706,7 +710,10 @@ def run_train(cfg: TrainConfig, comm: Comm | None = None) -> dict:
         hws, caps = comm.gather(hw), comm.gather(cfg.max_vram_gb)
         gpu_plans = comm.from_main(plan_gpus(fp, hws, max_vram_gb=caps, **plan_kw) if comm.main else None)
         if gpu_plans.keep and not env_bool("KEEP_ALL_GPUS", False):
-            raise UseFewer(gpu_plans.keep, gpu_plans.keep_tok_s, gpu_plans.est_tok_s)
+            raise UseFewer(gpu_plans.keep, f"{comm.size} processes need ~{gpu_plans.plans[0].est_ram_gb:.0f} GiB RAM at "
+                           f"{gpu_plans.tokens_per_step} tokens per step, past the budget of {gpu_plans.plans[0].ram_budget_gb:.0f} GiB"
+                           if gpu_plans.ram_overcommit_gb() > 0.25 else
+                           f"estimated ~{gpu_plans.keep_tok_s:.0f} tok/s, but ~{gpu_plans.est_tok_s:.0f} tok/s with all GPUs")
         plan, balancer = gpu_plans.plans[comm.rank], Balancer(gpu_plans.shares)
         planned_step_tokens = gpu_plans.tokens_per_step
     else:
@@ -761,8 +768,10 @@ def run_train(cfg: TrainConfig, comm: Comm | None = None) -> dict:
     worst_step_tokens = sum(sorted_lens[:examples_per_step])
     if effective_max_step_tokens > 0:
         worst_step_tokens = min(worst_step_tokens, max(effective_max_step_tokens, sorted_lens[0]))
-    my_share = balancer.shares[comm.rank]
+    my_share, arena_step_tokens = balancer.shares[comm.rank], worst_step_tokens
     if comm.size > 1:  # this GPU's part of the worst step: its share may grow, and examples are not divisible
+        # The RAM arena is not sized for a grown share: it can grow later, and N processes would reserve that slack N times.
+        arena_step_tokens = min(worst_step_tokens, int(worst_step_tokens * my_share) + sorted_lens[0] // 2)
         worst_step_tokens = min(worst_step_tokens, int(worst_step_tokens * my_share * MAX_SHARE_GROWTH) + sorted_lens[0] // 2)
     extra_step_res_gb = _extra_step_reserve_gb(
         worst_step_tokens, plan.tokens_per_step, g.config.stream_dim, g.config.hidden, hw.vram_total_gb,
@@ -969,7 +978,7 @@ def run_train(cfg: TrainConfig, comm: Comm | None = None) -> dict:
         n_act_layers = len(g.config.schedule()) if g.config.arch == "inkling2_loop" else len(layers)
         # Pre-size from the capped worst-case step tokens so variable-length steps do not overflow mid-run.
         # Reserve before cudaHostRegister(pin_gguf) so pinned host allocations never contend with a multi-GiB mmap pin.
-        step_tok = (max(examples_per_step * mean_len * my_share, float(worst_step_tokens)) if effective_max_step_tokens > 0 or comm.size > 1
+        step_tok = (max(examples_per_step * mean_len * my_share, float(arena_step_tokens)) if effective_max_step_tokens > 0 or comm.size > 1
                     else examples_per_step * mean_len)
         est = int((per_layer * n_act_layers + 2) * c.stream_dim * bpe * 1.05 * step_tok) if act_device == "cpu" else 0
         if g.config.arch == "inkling2_loop" and act_device == "cpu":

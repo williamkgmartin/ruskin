@@ -39,10 +39,10 @@ class PeerFailed(RuntimeError):
 
 
 class UseFewer(RuntimeError):
-    """The planner expects a part of the GPUs to finish a step sooner than all of them."""
+    """The planner prefers a part of the GPUs: all of them would be slower, or need more RAM than there is."""
 
-    def __init__(self, keep: list[int], tok_s: float, all_tok_s: float):
-        super().__init__(f"estimated ~{tok_s:.0f} tok/s without the slower GPU(s), ~{all_tok_s:.0f} tok/s with all")
+    def __init__(self, keep: list[int], why: str):
+        super().__init__(why)
         self.keep = keep
 
 
@@ -306,7 +306,7 @@ def launch(cfg, devs: list[int]) -> dict:
         from .trainer import run_train
 
         keep = [devs[i] for i in fewer]
-        print(f"note: training on {', '.join(f'cuda:{d}' for d in keep)} only: {res[0]['error']} "
+        print(f"note: training on {', '.join(f'cuda:{d}' for d in keep)} only: {res[0]['error'].removeprefix('UseFewer: ')} "
               "(RUSKIN_KEEP_ALL_GPUS=1 uses all)", flush=True)
         return launch(cfg, keep) if len(keep) > 1 else run_train(replace(cfg, devices="", device=f"cuda:{keep[0]}"))
     bad = [r for r, x in enumerate(res) if "error" in x]
