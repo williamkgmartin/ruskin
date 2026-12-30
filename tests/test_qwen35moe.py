@@ -18,10 +18,11 @@ from ruskin.gguf_file import ARCH_ALIASES, GGUFModel
 from ruskin.planner import HardwareProfile, auto_plan, estimate_run, inspect_gguf
 
 
-def _make_synthetic_qwen35moe_gguf(path: Path, arch: str = "qwen35moe", seed: int = 123) -> Path:
-    """Create a tiny valid ``qwen35moe`` GGUF (2 layers: 1 linear GDN + 1 full attn, 4 experts top-2)."""
+def _make_synthetic_qwen35moe_gguf(path: Path, arch: str = "qwen35moe", seed: int = 123, n_layers: int = 2, E: int = 4,
+                                   byte_tokens: bool = False) -> Path:
+    """Create a tiny valid ``qwen35moe`` GGUF (2 layers: 1 linear GDN + 1 full attn, 4 experts top-2).
+    ``byte_tokens``: with a working tokenizer (one token per byte), so that ``ruskin train`` runs on it."""
     rng = np.random.default_rng(seed)
-    n_layers = 2
     H = 64
     n_heads = 2
     n_kv_heads = 2
@@ -32,11 +33,10 @@ def _make_synthetic_qwen35moe_gguf(path: Path, arch: str = "qwen35moe", seed: in
     k_hd = 32
     v_hd = 32
     conv_k = 4
-    E = 4
     top_k = 2
     I = 32
     S = 32
-    V = 64
+    V = 258 if byte_tokens else 64
 
     w = GGUFWriter(str(path), arch)
     w.add_uint32(f"{arch}.block_count", n_layers)
@@ -58,7 +58,16 @@ def _make_synthetic_qwen35moe_gguf(path: Path, arch: str = "qwen35moe", seed: in
     w.add_uint32(f"{arch}.expert_shared_feed_forward_length", S)
     w.add_float32(f"{arch}.attention.layer_norm_rms_epsilon", 1e-6)
     w.add_string(Keys.Tokenizer.MODEL, "gpt2")
-    w.add_token_list([f"t{i}" for i in range(V)])
+    if byte_tokens:
+        # GPT-2's printable stand-ins for the 256 bytes, then one merge and the end token
+        keep = [*range(33, 127), *range(161, 173), *range(174, 256)]
+        rest = [b for b in range(256) if b not in keep]
+        w.add_token_list([chr(b) for b in keep] + [chr(256 + i) for i in range(len(rest))] + ["ab", "<end>"])
+        w.add_token_types([1] * 257 + [3])
+        w.add_token_merges(["a b"])
+        w.add_eos_token_id(257)
+    else:
+        w.add_token_list([f"t{i}" for i in range(V)])
 
     def _f32(*shape):
         return (rng.standard_normal(shape) * 0.05).astype(np.float32)

@@ -42,6 +42,23 @@ Dense weights (`DenseOffload`) and AdamW optimizer moments (`OffloadAdamW`) can 
 
 ---
 
+### Several GPUs (`ruskin/parallel.py`, experimental)
+
+`ruskin train --devices 0,1` trains data-parallel: one process per GPU, each running the ordinary single-GPU step on its share of the step's examples. Loss weights are normalized over the whole step, so the sum of the LoRA gradients is that of the same step on one GPU, up to rounding. The sum goes through host memory (gloo) once per step, then every process applies the same update.
+
+Why this split, and not another:
+
+- With enough microbatches per step, the GPU's compute limits training, not the expert stream: each expert crosses PCIe at most twice per step however many tokens there are. Data parallelism divides the compute; the streaming is repeated on each GPU, over its own PCIe link.
+- A **layer split** (a pipeline) leaves one GPU idle while the other runs its half, because the backward pass can only start at the last layer, after the whole forward pass. With two groups of microbatches the step is at most 1.33 times as fast, and it loads the experts twice as often.
+- An **expert split** makes the GPUs meet in every layer, on consumer boards through host memory, and does not divide attention. It would win where reading the experts is the limit (a model much larger than RAM), which this feature does not speed up.
+
+Details that matter:
+
+- **Host RAM.** With the split tier, all processes map one copy of the streamed experts (`runtime/shared_pool.py`) and page-lock it, each for its own GPU. The pinned and page-cache tiers share the kernel's page cache in the same way. Stored activations grow with the tokens, so they are divided, not doubled. An NVMe cache is private to each process, and the drive is shared: expect little gain there.
+- **Unequal GPUs.** `planner.plan_gpus` gives each GPU the tokens it should finish in the same time, and leaves a GPU out if the step would be faster without it (`RUSKIN_KEEP_ALL_GPUS=1` overrides). While training, `Balancer` corrects the shares with the measured rates when that shortens the step by at least 5%.
+- **Failures.** A step ends at a message in which every process reports success. If one runs out of VRAM, all repeat the step, and only that one uses smaller microbatches. Any other error stops the run, and the launcher reports the process that caused it.
+- **State.** Process 0 writes the log, checkpoints and adapter. They have the single-GPU format, so a run can resume on another number of GPUs. Before each save the processes compare checksums of the LoRA weights.
+
 ## 4. Precision: QLoRA on GGUF Weights (`ruskin/kernels/f16.py`, `ruskin/precision.py`)
 
 Base weights remain frozen in their GGUF quantization (e.g., 3-bit `IQ3_XXS` or 4-bit `IQ4_XS`) and dequantize on the GPU for each matmul; LoRA adapters train in FP32 master weights. BF16 and FP16 in `ruskin` output refer to matmul compute precision.

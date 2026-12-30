@@ -4,6 +4,10 @@ All notable changes to **Ruskin** (`ruskin`) are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Experimental: training on several GPUs** with `ruskin train --devices 0,1` (or `all`). Each GPU takes part of every step's examples; gradients are summed once per step. GPUs may differ in speed and VRAM. Checkpoints and adapters have the same format as on one GPU. @@MEASURED@@
+- `ruskin plan --devices` estimates such a run.
+
 ### Fixed
 - In a container or `systemd-run` scope with a memory limit, cached file pages no longer count as used RAM. Before, a model that had just been downloaded or read made the RAM look full, and `ruskin train` picked a slower plan or refused to start, for example on Kaggle.
 - Qwen4 training with `--preset standard` in FP16, the only fast precision on Turing GPUs (RTX 20xx, T4), stopped in the first step with `IndexError: list index out of range` when the machine had RAM to spare: the backward pass looked for saved results that FP16 steps do not record.

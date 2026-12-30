@@ -1134,6 +1134,13 @@ def _layer_major_step(model, inputs, loss_grad, provider, act_device, timer, bat
             tok_off += n_m
         tok_sel = torch.cat(tok_sel_parts) if tok_sel_parts else torch.empty(0, dtype=torch.long)
         keep_m = [m for m in range(M) if rows[m] is None or len(rows[m])]
+        if not keep_m:  # with several GPUs, the step's selected rows can all be on the others
+            if provider is not None and hasattr(provider, "retire"):
+                provider.retire(L[-1].layer)
+            if model.dense is not None and len(L) > 1:
+                model.dense.release(len(L) - 1)
+            guards.check()
+            return torch.stack(losses).sum()
         rsel = [None if rows[m] is None else rows[m].to(dev) for m in keep_m]
         ids_bwd = [ids_bwd[m] if (ids_bwd[m] is None or rows[m] is None) else ids_bwd[m][rows[m]] for m in keep_m]
         for i in range(len(L)):

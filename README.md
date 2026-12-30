@@ -303,6 +303,7 @@ Key `ruskin train` flags:
 - `--preset {standard,fast}` — quality/speed trade-off (default `standard`)
 - `--time-budget-min <M>` — wall-clock budget with cosine LR decay and final eval
 - `--device cuda:0` — select GPU on multi-GPU hosts (or set `CUDA_VISIBLE_DEVICES`)
+- `--devices 0,1` (or `all`) — **experimental:** train on several GPUs at once ([how it works](docs/ARCHITECTURE.md#several-gpus-ruskinparallelpy-experimental)); `ruskin plan --devices all` estimates the gain
 - `--loss-on {all_assistant,last_assistant}` — multi-turn assistant loss masking (default `all_assistant`)
 - `--max-len 1024 [--truncate]` — sequence length limit (warns if >5% of examples drop)
 - `--ckpt-every 25 --resume [--force]` — resumable checkpointing with dataset/settings fingerprint checks and graceful `SIGINT`/`SIGTERM` stop (or `touch runs/.../STOP`)
@@ -318,7 +319,7 @@ Key `ruskin train` flags:
 
 ### Known Limitations
 
-- **Single GPU per run.** There is no multi-GPU or distributed training; `--device` picks one GPU.
+- **Multi-GPU training is experimental.** `--devices` works within one machine, does not combine with `--prefix-cache-layer`, and helps little when experts stream from disk. There is no training across machines.
 - **Supervised fine-tuning only.** Training uses next-token loss on assistant turns. Preference training (DPO and similar) and RL are not supported yet.
 - **Storage speed decides what fits.** When a model is larger than RAM, experts stream from disk at every step, so throughput follows disk read speed. The 397B results above need a local NVMe SSD (about 1.6 GiB/s) and 32 GB of RAM. USB hard drives and network storage are too slow to train from, and Colab's persistent disk reads about 4× slower than local NVMe.
 - **Training a model is not the same as serving it.** A 397B adapter trains on an 8 GB / 32 GB laptop, but serving 397B at interactive speed needs much more RAM and VRAM. Plan to serve it on a larger machine with RuskInfer or llama.cpp.

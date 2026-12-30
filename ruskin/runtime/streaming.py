@@ -202,9 +202,11 @@ def split_host_slots(n_slots: int, n_layers: int, n_experts: int) -> int:
 
 class StreamingExperts(ExpertProvider):
     def __init__(self, g: GGUFModel, layers, n_slots: int, ring_chunks: int = 0, chunk_experts: int = 0, device="cuda",
-                 readahead: bool = False, host=None, pin_gguf: bool = False, split: bool = False):
+                 readahead: bool = False, host=None, pin_gguf: bool = False, split: bool = False, shared=None):
         self.g, self.device = g, torch.device(device)
         self.pinned_ptrs: list[int] = []
+        self.shared = shared  # shared_pool.SharedExperts: the split tier's host side when several GPUs train together
+        assert shared is None or (host is None and not pin_gguf)
         if pin_gguf and host is None:
             # Pin only the GGUF shard(s) that actually hold routed experts for `layers` (skips e.g. Qwen4 PLE shard)
             shard_paths = set()
@@ -270,13 +272,19 @@ class StreamingExperts(ExpertProvider):
             self.host.set_gpu_static(self.static, [(l, e) for l in self.layout for e in range(E)])
         self.want: list = []
         self.stats = Stats()
+        if shared is not None:
+            E = n_experts // len(self.layout)
+            self.static_per_layer = E if self.holds_all else split_static(n_slots, len(self.layout), E)
+            assert shared.first <= self.static_per_layer, "the shared pool lacks experts that this GPU must stream"
+            self.static = frozenset((l, e) for l in self.layout for e in range(self.static_per_layer))
+            self._load_static()
         self.copy_stream = torch.cuda.Stream(self.device)
         ring_chunks = ring_chunks or env_int("RING_CHUNKS", 4)
         chunk_experts = chunk_experts or env_int("CHUNK_EXPERTS", 8)
         self.chunk_bytes = chunk_experts * self.slot_bytes
         # Only allocate the pinned staging ring and CPU copy pool when streaming from unpinned page_cache.
         # gpu-resident, pinned_ram (cudaHostRegister), and nvme (HostTier) tiers never touch self.ring.
-        need_page_ring = (host is None) and (not self.pinned_ptrs)
+        need_page_ring = (host is None) and (not self.pinned_ptrs) and shared is None
         if need_page_ring:
             self.ring = [torch.empty(self.chunk_bytes, dtype=torch.uint8, pin_memory=True) for _ in range(ring_chunks)]
             self.ring_np = [r.numpy() for r in self.ring]
@@ -299,6 +307,24 @@ class StreamingExperts(ExpertProvider):
         if readahead:
             self.ra_q = queue.Queue()
             threading.Thread(target=self._readahead, daemon=True).start()
+
+    def _load_static(self):
+        """Upload the experts with a fixed place in VRAM, once, straight from the file: the shared pool need not hold them."""
+        drop = _SourceDropper(self.g) if hasattr(os, "posix_fadvise") else None
+        for l in self.layout:
+            for e in range(self.static_per_layer):
+                slot = self.free_slots.pop()
+                for proj, (off, n, *_) in zip(("gate", "up", "down"), self.layout[l]):
+                    blob = self.src[l, proj][e]
+                    self.pool[slot, off:off + n].copy_(torch.from_numpy(np.array(blob, copy=True)))
+                    self.stats.bytes_h2d += n
+                    if drop is not None:
+                        drop.add(blob)
+                self.lru[l, e] = slot
+            if drop is not None:
+                drop.flush()
+        if drop is not None:
+            drop.close()
 
     def _unpin_all(self):
         for ptr in self.pinned_ptrs:
@@ -344,7 +370,7 @@ class StreamingExperts(ExpertProvider):
         torch.cuda.set_device(self.device)
         if self.host is not None:
             return self._work_loop_host()
-        if self.pinned_ptrs:
+        if self.pinned_ptrs or self.shared is not None:
             return self._work_loop_pinned()
         ci = 0
         cold = True  # the last batch came off the disk, not out of the page cache
@@ -414,7 +440,8 @@ class StreamingExperts(ExpertProvider):
 
     def _work_loop_pinned(self):
         # Use numpy strides[0] (supports both contiguous [E, B] and strided merged-gate_up views!)
-        srcs = {k: (v.ctypes.data, v.strides[0]) for k, v in self.src.items()}
+        srcs = {k: (v.ctypes.data, v.strides[0]) if self.shared is None else self.shared.source(*k)
+                for k, v in self.src.items()}
         base = self.pool.data_ptr()
         stream = ctypes.c_void_p(self.copy_stream.cuda_stream)
         inflight = collections.deque()
@@ -540,6 +567,9 @@ class StreamingExperts(ExpertProvider):
         if self.pinned_ptrs:
             torch.cuda.synchronize()
             self._unpin_all()
+        if self.shared is not None:
+            torch.cuda.synchronize()
+            self.shared.close()
 
     def _evictable_slot(self, for_rank=None):
         if self.free_slots:
