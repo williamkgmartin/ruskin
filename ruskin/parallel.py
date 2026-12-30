@@ -20,6 +20,7 @@ import time
 from dataclasses import asdict, fields
 from datetime import timedelta
 from pathlib import Path
+from statistics import median
 
 import torch
 
@@ -170,10 +171,11 @@ class Balancer:
     """Shares of a step's tokens, corrected with each GPU's measured rate (cards in slower slots, thermal limits)."""
 
     SKIP = 2  # the first steps compile kernels and fill the expert caches
+    WINDOW = 6  # steps to judge by: single ones vary by 20% and more when experts come off a disk
 
     def __init__(self, shares: list[float]):
         self.planned, self.shares = list(shares), list(shares)
-        self.rate: list[float] | None = None
+        self.rates: list[list[float]] = []
         self.seen = 0
 
     def update(self, tokens: list[int], busy_s: list[float]) -> bool:
@@ -181,18 +183,17 @@ class Balancer:
         self.seen += 1
         if self.seen <= self.SKIP or min(tokens) <= 0 or min(busy_s) <= 0:
             return False
-        now = [t / s for t, s in zip(tokens, busy_s)]
-        self.rate = now if self.rate is None else [0.7 * a + 0.3 * b for a, b in zip(self.rate, now)]
-        if self.seen < self.SKIP + 3:
+        self.rates.append([t / s for t, s in zip(tokens, busy_s)])
+        if len(self.rates) < self.WINDOW:
             return False
-        want = [r / sum(self.rate) for r in self.rate]
-        want = [min(w, p * MAX_SHARE_GROWTH) for w, p in zip(want, self.planned)]
+        rate = [median(r) for r in zip(*self.rates[-self.WINDOW:])]
+        want = [min(r / sum(rate), p * MAX_SHARE_GROWTH) for r, p in zip(rate, self.planned)]
         want = [w / sum(want) for w in want]
-        t_now = max(s / r for s, r in zip(self.shares, self.rate))
-        t_new = max(w / r for w, r in zip(want, self.rate))
+        t_now = max(s / r for s, r in zip(self.shares, rate))
+        t_new = max(w / r for w, r in zip(want, rate))
         if t_new > (1 - REBALANCE_GAIN) * t_now:
             return False
-        self.shares = want
+        self.shares, self.rates = want, []
         return True
 
 

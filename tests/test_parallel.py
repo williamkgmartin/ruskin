@@ -64,6 +64,9 @@ def test_balancer_moves_work_only_for_a_real_difference():
     for _ in range(20):
         b.update([round(8000 * s) for s in b.shares], [8000 * b.shares[0] / 400, 8000 * b.shares[1] / 300])
     assert b.shares[0] == pytest.approx(4 / 7, abs=0.01) and sum(b.shares) == pytest.approx(1)
+    b = Balancer([0.5, 0.5])  # measured on 2x T4 with experts coming off the disk: noise, not a slower card
+    busy = [(142.4, 142.2), (42.8, 42.7), (23.4, 22.5), (18.6, 17.8), (17.0, 15.7), (16.5, 13.0), (17.1, 17.0), (20.7, 20.0), (16.1, 17.6)]
+    assert not any(b.update([4000, 4000], list(t)) for t in busy)
     b = Balancer([0.5, 0.5])  # never past what the VRAM reserve was sized for
     for _ in range(20):
         b.update([round(8000 * s) for s in b.shares], [8000 * b.shares[0] / 900, 8000 * b.shares[1] / 100])
