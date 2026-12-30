@@ -192,6 +192,7 @@ def test_plan_leaves_out_a_gpu_that_slows_the_step_down():
     slow = replace(T4, ram_total_gb=64.0, ram_available_gb=58.0, pcie_gbs=1.0, cpu_count=16)
     gp = plan_gpus(QWEN4, [slow, fast])
     assert gp.keep == [1] and gp.keep_tok_s > 1.1 * gp.est_tok_s
+    assert plan_gpus(QWEN4, [slow, fast], tokens_per_step=8192).keep == [1]
     assert "without the rest" in format_gpu_plans(gp, [slow, fast], QWEN4)
 
 

@@ -1511,6 +1511,8 @@ def plan_gpus(fp: ModelFootprint, hws: list[HardwareProfile], *, tokens_per_step
             tok_s = (auto_plan(fp, hws[ids[0]], max_vram_gb=caps[ids[0]], tokens_per_step=gp.tokens_per_step, **kw).est_tok_s
                      if len(ids) == 1 else
                      plan_gpus(fp, [hws[i] for i in ids], max_vram_gb=[caps[i] for i in ids], tokens_per_step=gp.tokens_per_step, **kw).est_tok_s)
+            if not tokens_per_step and ids == (best,):
+                tok_s = max(tok_s, alone.est_tok_s)  # which may use another step size
             if tok_s > 1.1 * gp.est_tok_s and tok_s > gp.keep_tok_s:
                 gp.keep, gp.keep_tok_s = list(ids), tok_s
         return gp
@@ -1521,7 +1523,7 @@ def plan_gpus(fp: ModelFootprint, hws: list[HardwareProfile], *, tokens_per_step
     alone = auto_plan(fp, hws[best], max_vram_gb=caps[best], **kw)
     gp = solve(alone.tokens_per_step)
     if alone.expert_tier != "nvme" and any(p.expert_tier == "nvme" for p in gp.plans):
-        for total in (alone.tokens_per_step // 2, alone.tokens_per_step // 4):
+        for total in (alone.tokens_per_step * k // 8 for k in (6, 4, 3, 2)):
             less = solve(total)  # the activations of a smaller step leave more RAM
             if total >= 2048 * n and all(p.expert_tier != "nvme" for p in less.plans):
                 return pruned(less)
