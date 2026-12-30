@@ -54,8 +54,8 @@ Why this split, and not another:
 
 Details that matter:
 
-- **Host RAM.** With the split tier, all processes map one copy of the streamed experts (`runtime/shared_pool.py`) and page-lock it, each for its own GPU. The pinned and page-cache tiers share the kernel's page cache in the same way. Stored activations grow with the tokens, so they are divided, not doubled. An NVMe cache is private to each process, and the drive is shared: expect little gain there.
-- **Unequal GPUs.** `planner.plan_gpus` gives each GPU the tokens it should finish in the same time, and leaves a GPU out if the step would be faster without it (`RUSKIN_KEEP_ALL_GPUS=1` overrides). While training, `Balancer` corrects the shares with the measured rates when that shortens the step by at least 5%.
+- **Host RAM.** With the split tier, all processes map one copy of the streamed experts (`runtime/shared_pool.py`) and page-lock it, each for its own GPU. The pinned and page-cache tiers share the kernel's page cache in the same way. Stored activations grow with the tokens, so they are divided, not doubled. An NVMe cache is private to each process, and the drive is shared: expect little gain there. Each process also needs about 4.5 GiB for itself. If all do not fit, the planner tries smaller steps (unless `--tokens-per-step` is set), then falls back to the best single GPU and says why.
+- **Unequal GPUs.** `planner.plan_gpus` gives each GPU the tokens it should finish in the same time, and leaves a GPU out if training would be at least 10% faster without it (`RUSKIN_KEEP_ALL_GPUS=1` overrides). While training, `Balancer` corrects the shares with the measured rates when that shortens the step by at least 5%.
 - **Failures.** A step ends at a message in which every process reports success. If one runs out of VRAM, all repeat the step, and only that one uses smaller microbatches. Any other error stops the run, and the launcher reports the process that caused it.
 - **State.** Process 0 writes the log, checkpoints and adapter. They have the single-GPU format, so a run can resume on another number of GPUs. Before each save the processes compare checksums of the LoRA weights.
 

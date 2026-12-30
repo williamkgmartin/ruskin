@@ -173,6 +173,23 @@ def test_plan_two_equal_gpus(cap, ram):
     assert gp.est_tok_s > auto_plan(QWEN4, hw, max_vram_gb=cap, tokens_per_step=gp.tokens_per_step).est_tok_s
 
 
+@pytest.mark.parametrize("preset", ["standard", "fast"])
+@pytest.mark.parametrize("tokens", [0, 8192, 16384])
+@pytest.mark.parametrize("ram", [12.0, 20.0, 30.0])
+def test_plan_never_runs_more_processes_than_fit_in_ram(ram, tokens, preset):
+    """Seen on Kaggle: two processes planned at 19.8 GiB held 27.7 GiB of a 30 GiB container and were killed."""
+    hw = replace(T4, ram_total_gb=ram, ram_available_gb=ram - 1.7)
+    for cap in (0.0, 8.0):
+        gp = plan_gpus(QWEN4, [hw, hw], max_vram_gb=[cap, cap], tokens_per_step=tokens, preset=preset)
+        alone = auto_plan(QWEN4, hw, max_vram_gb=cap, tokens_per_step=tokens, preset=preset)
+        assert gp.ram_overcommit_gb() <= 0.25 or gp.keep == [0] or alone.ram_overcommit_gb() > 0.25
+        if not gp.keep and gp.plans[0].act_quant == "bf16":
+            held = 2 * 3.65 + 2 * 8.9 * gp.tokens_per_step / 16384  # as measured, with the arena's present size
+            assert held < ram - 3
+    if ram == 12.0 and tokens == 16384:
+        assert gp.keep == [0] or gp.ram_overcommit_gb() > 0.25
+
+
 def test_plan_unequal_gpus():
     big = HardwareProfile("NVIDIA GeForce RTX 3090", 24.0, 23.5, 64.0, 58.0, 8, 6, True, 71.0, 780.0, 20.0, 3.0, 142.0, cpu_count=16)
     small = replace(T4, ram_total_gb=64.0, ram_available_gb=58.0, cpu_count=16)
