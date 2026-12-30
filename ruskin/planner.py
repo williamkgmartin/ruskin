@@ -13,7 +13,7 @@ import json
 import math
 import os
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 
 import psutil
 import torch
@@ -1022,8 +1022,14 @@ def auto_plan(
     expert_lora_k: int = 0,
     f16_probe: dict | None = None,
     horizon_tokens: float = 0.0,
+    n_gpus: int = 1,
+    only_tier: str = "",
 ) -> TrainingPlan:
     """Compute an optimal, OOM-safe training plan by evaluating feasible candidates with ``simulate_step``.
+
+    ``n_gpus`` > 1 plans one process of a data-parallel run (see ``plan_gpus``): ``tokens_per_step`` is this GPU's part,
+    while the RAM budget and ``est_ram_gb`` are the machine's, with experts in host RAM counted once. ``only_tier``
+    names the one host-side expert tier to consider, since the processes must agree on it.
 
     ``f16_probe`` is the cached ``ruskin precision-probe`` result for this model + preset (see ``precision.py``);
     ``horizon_tokens`` is the planned run length in train tokens, used to read the probe's k at the right point.
@@ -1077,7 +1083,10 @@ def auto_plan(
     # Keep safe headroom below live available RAM so pinned HostTier allocations never trigger OOM-killer
     # (small <=16 GiB VMs like Colab standard T4 need ~3.5 GiB headroom for OS/CUDA/Triton/CPU-grad buffers)
     ram_headroom = 4.0 if hw.ram_total_gb <= 16.0 else 2.5
-    default_ram = max(3.5, min(hw.ram_total_gb * 0.75, hw.ram_available_gb - ram_headroom))
+    default_ram = max(3.5, min(hw.ram_total_gb * (0.75 if n_gpus == 1 else 0.85), hw.ram_available_gb - ram_headroom))
+    # One GPU's estimate is a few GiB low and the budget's margin absorbs that. With several processes the error repeats, so
+    # their estimate is made to match what they were measured to hold, and the margin can be smaller.
+    proc_ram_gb, act_slack = (2.5, 1.0) if n_gpus == 1 else (PROC_RAM_GB, ACT_ARENA_SLACK)
     ram_budget = max_ram_gb if max_ram_gb > 0 else default_ram
 
     # Precision policy:
@@ -1194,8 +1203,8 @@ def auto_plan(
                 slots = max(fp.top_k * 2, min(total_active_experts, max_fit_slots))
                 gpu_pool_gb = (slots * fp.slot_bytes) / GiB
 
-                act_ram_gb += hc_y_ram_gb
-                base_ram_gb = 2.5 + act_ram_gb + (dense_gb if dense_offload else 0.0) + (lora_state_gb * 0.5 if opt_cpu else 0.0)
+                act_ram_gb = (act_ram_gb + hc_y_ram_gb) * act_slack
+                base_ram_gb = n_gpus * (proc_ram_gb + act_ram_gb + (dense_gb if dense_offload else 0.0) + (lora_state_gb * 0.5 if opt_cpu else 0.0))
                 if base_ram_gb > ram_budget - 1.0 and act_quant != "int4" and fp.stream_dim % 64 == 0:
                     continue
                 avail_expert_ram_gb = max(0.0, ram_budget - base_ram_gb)
@@ -1208,28 +1217,29 @@ def auto_plan(
                 est_page_cache_gb = 0.0
                 if slots >= total_active_experts:
                     expert_tier = "gpu"
-                elif slots >= int(active_working_slots * 0.95):
+                elif only_tier in ("", "page_cache") and slots >= int(active_working_slots * 0.95):
                     # Active training working set fits on GPU (0 steady-state expert misses);
                     # avoid cudaHostRegister pinning a 20-30 GiB GGUF for negligible H2D traffic.
                     expert_tier = "page_cache"
                     est_page_cache_gb = round(max(0.0, (total_active_experts - slots) * fp.slot_bytes) / GiB, 2)
-                elif (fp.expert_shard_bytes / GiB) <= avail_expert_ram_gb - 2.0 and fp.expert_shard_bytes > 0:
+                elif only_tier in ("", "pinned_ram") and (fp.expert_shard_bytes / GiB) <= avail_expert_ram_gb - 2.0 and fp.expert_shard_bytes > 0:
                     expert_tier = "pinned_ram"
                     pin_gguf = True
-                elif fwd_topm == 0 and fp.arch != "inkling2_loop" and split_gb <= avail_expert_ram_gb and not (
+                elif only_tier in ("", "split") and fwd_topm == 0 and fp.arch != "inkling2_loop" and split_gb <= avail_expert_ram_gb and not (
                     # Locked RAM is not reclaimable: where it would take much of a small machine's, a page cache that
-                    # holds the experts is as fast (RTX 4060, 32 GB: 815 vs 825 tok/s)
-                    split_gb > 0.4 * hw.ram_available_gb
+                    # holds the experts is as fast (RTX 4060, 32 GB: 815 vs 825 tok/s). Not with several GPUs: every
+                    # process would copy all streamed experts out of it, on its share of the CPU cores
+                    n_gpus == 1 and split_gb > 0.4 * hw.ram_available_gb
                     and active_expert_bytes / GiB <= ram_budget - 6.0  # beside int4 activations, dense weights, runtime
                 ):
                     expert_tier = "split"
                     host_cache_gb = round(split_gb + 0.05, 1)
-                elif (active_expert_bytes / GiB) <= avail_expert_ram_gb + 1.5:
+                elif only_tier in ("", "page_cache") and (active_expert_bytes / GiB) <= avail_expert_ram_gb + 1.5:
                     expert_tier = "page_cache"
                     est_page_cache_gb = round(active_expert_bytes / GiB, 2)
                 else:
                     expert_tier = "nvme"
-                    host_cache_gb = round(min(active_expert_bytes / GiB, max(0.5, avail_expert_ram_gb * 0.85)), 1)
+                    host_cache_gb = round(min(active_expert_bytes / GiB, max(0.5, avail_expert_ram_gb * 0.85 / n_gpus)), 1)
 
                 # PLE placement
                 ple_ram_resident = False
@@ -1238,10 +1248,10 @@ def auto_plan(
                     expert_ram_used = (
                         fp.expert_shard_bytes / GiB if pin_gguf
                         else est_page_cache_gb if expert_tier == "page_cache"
-                        else host_cache_gb if expert_tier in ("nvme", "split")
+                        else host_cache_gb * (n_gpus if expert_tier == "nvme" else 1) if expert_tier in ("nvme", "split")
                         else 0.0
                     )
-                    ram_after_experts = avail_expert_ram_gb - expert_ram_used
+                    ram_after_experts = (avail_expert_ram_gb - expert_ram_used) / n_gpus  # each process has its own
                     if ram_after_experts >= ple_gb + 3.0:
                         ple_ram_resident = True
                         ple_cache_mb = 0
@@ -1259,8 +1269,9 @@ def auto_plan(
                     continue
                 est_ram_gb = round(
                     base_ram_gb
-                    + (fp.expert_shard_bytes / GiB if pin_gguf else host_cache_gb if expert_tier in ("nvme", "split") else 0.0)
-                    + (ple_gb if ple_ram_resident else ple_cache_mb / 1024.0 if ple_gb > 0 else 0.0),
+                    + (fp.expert_shard_bytes / GiB if pin_gguf
+                       else host_cache_gb * (n_gpus if expert_tier == "nvme" else 1) if expert_tier in ("nvme", "split") else 0.0)
+                    + n_gpus * (ple_gb if ple_ram_resident else ple_cache_mb / 1024.0 if ple_gb > 0 else 0.0),
                     2,
                 )
 
@@ -1364,7 +1375,7 @@ def auto_plan(
                     est_disk_gb_per_step=round(sim.disk_gb, 1),
                     bottleneck=sim.bottleneck,
                     ram_budget_gb=round(ram_budget, 2),
-                    est_act_ram_gb=round(act_ram_gb, 2),
+                    est_act_ram_gb=round(n_gpus * act_ram_gb, 2),
                     est_page_cache_gb=est_page_cache_gb,
                     f16_speedup=round(f16_speedup, 3),
                     f16_k=round(f16_k, 3) if f16_k != float("inf") else f16_k,
@@ -1399,10 +1410,10 @@ def auto_plan(
         slots = max(fp.top_k * 2, min(total_active_experts, int((free_for_slots_gb * GiB) // max(1, fp.slot_bytes))))
         act_quant = "int4" if fp.stream_dim % 64 == 0 else "bf16"
         act_ram_gb = (active_accesses * fp.stream_dim * (0.54 if act_quant == "int4" else 2.0) * T * 1.15) / GiB
-        act_ram_gb += _hc_y_ram_gb(fp, T)
-        base_ram_gb = 2.5 + act_ram_gb + dense_gb + (lora_state_gb * 0.5 if opt_cpu else 0.0)
+        act_ram_gb = (act_ram_gb + _hc_y_ram_gb(fp, T)) * act_slack
+        base_ram_gb = n_gpus * (proc_ram_gb + act_ram_gb + dense_gb + (lora_state_gb * 0.5 if opt_cpu else 0.0))
         avail_expert_ram_gb = max(0.0, ram_budget - base_ram_gb)
-        host_cache_gb = round(min(active_expert_bytes / GiB, max(0.5, avail_expert_ram_gb * 0.85)), 1)
+        host_cache_gb = round(min(active_expert_bytes / GiB, max(0.5, avail_expert_ram_gb * 0.85 / n_gpus)), 1)
         sim = simulate_step(
             fp, hw, expert_tier="nvme", slots=slots, host_cache_gb=host_cache_gb, dense_offload=True,
             use_f16=use_f16_fb, act_device="cpu", act_quant=act_quant, recompute_mids=True, opt_cpu=opt_cpu,
@@ -1418,12 +1429,138 @@ def auto_plan(
             bwd_topk_mass=bwd_topk_mass, fwd_topm=fwd_topm, train_topk=train_topk, sel_bp=sel_bp,
             sel_mode=sel_mode, prefix_cache_layer=prefix_cache_layer,
             est_vram_gb=round(vram_used_fixed + (slots * fp.slot_bytes) / GiB + reserve_gb * 0.70, 2),
-            est_ram_gb=round(base_ram_gb + host_cache_gb, 2),
+            est_ram_gb=round(base_ram_gb + n_gpus * host_cache_gb, 2),
             est_tok_s=sim.tok_s, est_disk_gb_per_step=round(sim.disk_gb, 1), bottleneck=sim.bottleneck,
-            ram_budget_gb=round(ram_budget, 2), est_act_ram_gb=round(act_ram_gb, 2),
+            ram_budget_gb=round(ram_budget, 2), est_act_ram_gb=round(n_gpus * act_ram_gb, 2),
         )
 
     return best_plan
+
+
+@dataclass
+class GpuPlans:
+    """A data-parallel run: one plan and one share of the step's tokens per GPU."""
+    plans: list[TrainingPlan]
+    shares: list[float]
+    tokens_per_step: int  # over all GPUs
+    keep: list[int] = field(default_factory=list)  # set when a part of the GPUs is estimated to be faster than all of them
+    keep_tok_s: float = 0.0
+    alone_tokens_per_step: int = 0  # set when the step is smaller than one GPU would get
+
+    def ram_overcommit_gb(self) -> float:
+        return max(p.ram_overcommit_gb() for p in self.plans)
+
+    @property
+    def step_s(self) -> float:
+        return max(p.tokens_per_step / max(1e-9, p.est_tok_s) for p in self.plans)
+
+    @property
+    def est_tok_s(self) -> float:
+        return round(self.tokens_per_step / max(1e-9, self.step_s), 1)
+
+
+PROC_RAM_GB = 4.5  # per process of a multi-GPU run, besides activations and experts (Qwen4, 2x T4)
+ACT_ARENA_SLACK = 1.25  # its activation arena, sized for the longest step, relative to the planned step's activations
+MIN_SHARE = 0.02  # a GPU that would only slow the step down still gets some work; the plan says to leave it out
+
+
+def _even_shares(cost: list[tuple[float, float]], total: float) -> list[float]:
+    """Shares of ``total`` tokens that let GPUs with step times ``a + b * tokens`` finish together."""
+    on = list(range(len(cost)))
+    while True:
+        t = (total + sum(cost[i][0] / cost[i][1] for i in on)) / sum(1.0 / cost[i][1] for i in on)
+        late = [i for i in on if (t - cost[i][0]) / cost[i][1] < MIN_SHARE * total]
+        if not late or len(late) == len(on):
+            break
+        on = [i for i in on if i not in late]
+    raw = [max(MIN_SHARE, (t - a) / b / total) if i in on else MIN_SHARE for i, (a, b) in enumerate(cost)]
+    return [r / sum(raw) for r in raw]
+
+
+def plan_gpus(fp: ModelFootprint, hws: list[HardwareProfile], *, tokens_per_step: int = 0, max_vram_gb: list[float] | None = None,
+              **kw) -> GpuPlans:
+    """Plan a data-parallel run on ``hws`` (``ruskin/parallel.py``); ``kw`` goes to :func:`auto_plan`.
+
+    The step keeps the size that the largest GPU alone would get, so results stay comparable, unless only a smaller one
+    keeps the experts in RAM. Equal cards get equal shares, others such that they should finish together. The processes
+    share the experts in host RAM, so all use the same tier for them: the one that the most demanding GPU needs."""
+    n = len(hws)
+    caps = max_vram_gb or [0.0] * n
+    cpus = max(1, hws[0].cpu_count // n)
+    hw_n = [replace(h, cpu_count=cpus, page_copy_gbs=h.effective_page_copy_gbs * min(1.0, h.cpu_count / (4.0 * n))) for h in hws]
+    same = all(h.gpu_name == hws[0].gpu_name and abs(h.vram_free_gb - hws[0].vram_free_gb) < 0.5 and c == caps[0]
+               for h, c in zip(hws, caps))
+
+    def one(r, tokens, tier=""):
+        return auto_plan(fp, hw_n[r], max_vram_gb=caps[r], tokens_per_step=max(1, round(tokens)), n_gpus=n, only_tier=tier, **kw)
+
+    def solve(total: int) -> GpuPlans:
+        shares = [1.0 / n] * n
+        if not same:
+            cost = []
+            for r in range(n):
+                lo, hi = one(r, total / (2 * n)), one(r, min(total, 1.5 * total / n))
+                t_lo, t_hi = (p.tokens_per_step / max(1e-9, p.est_tok_s) for p in (lo, hi))
+                b = max(1e-9, (t_hi - t_lo) / max(1, hi.tokens_per_step - lo.tokens_per_step))
+                cost.append((max(0.0, t_lo - b * lo.tokens_per_step), b))
+            shares = _even_shares(cost, total)
+        plans = [one(r, total * s) for r, s in enumerate(shares)]
+        host = {p.expert_tier for p in plans} - {"gpu"}
+        if len(host) > 1:
+            tier = next(t for t in ("nvme", "page_cache", "split", "pinned_ram") if t in host)
+            plans = [one(r, total * s, tier) for r, s in enumerate(shares)]
+        return GpuPlans(plans, shares, total)
+
+    best = max(range(n), key=lambda i: caps[i] or hws[i].vram_total_gb)
+    alone = auto_plan(fp, hws[best], max_vram_gb=caps[best], tokens_per_step=tokens_per_step, **kw)
+
+    def pruned(gp: GpuPlans) -> GpuPlans:
+        """Note a part of the GPUs that should be clearly faster than all (a slow one still streams every expert), or that
+        fits in RAM when all of them do not."""
+        over = gp.ram_overcommit_gb() > 0.25
+        options = [(best,), tuple(i for i, s in enumerate(gp.shares) if s > 1.5 * MIN_SHARE)]
+        for ids in options:
+            if not 0 < len(ids) < n:
+                continue
+            p = (alone if ids == (best,) else
+                 plan_gpus(fp, [hws[i] for i in ids], max_vram_gb=[caps[i] for i in ids], tokens_per_step=tokens_per_step, **kw))
+            if p.ram_overcommit_gb() <= 0.25 and (over or p.est_tok_s > 1.1 * gp.est_tok_s) and p.est_tok_s > gp.keep_tok_s:
+                gp.keep, gp.keep_tok_s = list(ids), p.est_tok_s
+        return gp
+
+    if tokens_per_step:
+        return pruned(solve(tokens_per_step))
+    gp = solve(alone.tokens_per_step)
+
+    def poor(gp: GpuPlans) -> bool:
+        return gp.ram_overcommit_gb() > 0.25 or (alone.expert_tier != "nvme" and any(p.expert_tier == "nvme" for p in gp.plans))
+
+    if poor(gp):
+        for total in (alone.tokens_per_step * k // 8 for k in (6, 4, 3, 2)):
+            less = solve(total) if total >= 2048 * n else gp  # the activations of a smaller step leave more RAM
+            if not poor(less):
+                less.alone_tokens_per_step = alone.tokens_per_step
+                return pruned(less)
+    return pruned(gp)
+
+
+def format_gpu_plans(gp: GpuPlans, hws: list[HardwareProfile], fp: ModelFootprint) -> str:
+    lines = [f"Several GPUs [experimental, data parallel]: ~{gp.tokens_per_step} tok/step in total, est ~{gp.est_tok_s:.0f} tok/s"]
+    for i, (p, h, s) in enumerate(zip(gp.plans, hws, gp.shares)):
+        lines.append(f"  GPU {i} : {h.gpu_name}, {s:.0%} of the tokens | tier={p.expert_tier} slots={p.slots} "
+                     f"({p.slots * fp.slot_bytes / GiB:.1f} GiB) | act={p.act_device}:{p.act_quant} | est VRAM ~{p.est_vram_gb:.1f} GiB, "
+                     f"~{p.est_tok_s:.0f} tok/s")
+    if gp.alone_tokens_per_step > gp.tokens_per_step and not gp.keep:
+        lines.append(f"  NOTE: {gp.tokens_per_step} tokens per step, not {gp.alone_tokens_per_step} as on one GPU, so that {len(hws)} processes "
+                     f"fit in RAM: {gp.alone_tokens_per_step / gp.tokens_per_step:.1f}x as many updates per epoch. "
+                     "--tokens-per-step sets the size.")
+    if gp.keep:
+        why = "all together do not fit in RAM" if gp.ram_overcommit_gb() > 0.25 else "estimated to be faster without the rest"
+        lines.append(f"  WARNING: only GPU {', '.join(map(str, gp.keep))} will be used (~{gp.keep_tok_s:.0f} tok/s): {why}")
+    if any(p.expert_tier == "nvme" for p in gp.plans):
+        lines.append("  WARNING: the experts do not fit in RAM. Every GPU reads all of them from the same disk, so more GPUs "
+                     "may not be faster than one.")
+    return "\n".join(lines)
 
 
 def estimate_run(fp: ModelFootprint, plan: TrainingPlan, total_steps: int, tokens_per_step: float) -> tuple[float, float]:

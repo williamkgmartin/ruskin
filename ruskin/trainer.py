@@ -15,7 +15,7 @@ import random
 import signal
 import time
 import warnings
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import psutil
@@ -46,12 +46,14 @@ from ._env import env_bool, env_float, env_int, resolve_preset
 from .kernels import f16 as f16_mod
 from .precision import load_probe, probe_key
 from .disk_probe import with_model_disk
-from .planner import auto_plan, detect_hardware, estimate_run, format_duration, format_plan, inspect_gguf
+from .parallel import MAX_SHARE_GROWTH, SOLO, Balancer, Comm, PeerFailed, UseFewer, check_supported, launch, parse_devices, split_examples
+from .planner import auto_plan, detect_hardware, estimate_run, format_duration, format_gpu_plans, format_plan, inspect_gguf, plan_gpus
 from .runtime.host_tier import HostTier
 from .runtime.offload_adam import OffloadAdamW
 from .runtime.packed import pack_micros
-from .runtime.prefix_cache import PrefixCacheReader, build_prefix_cache, make_indexed_step
-from .runtime.streaming import StreamingExperts, split_host_slots
+from .runtime.prefix_cache import PrefixCacheReader, build_prefix_cache, loss_norm, make_indexed_step
+from .runtime.shared_pool import SharedExperts
+from .runtime.streaming import StreamingExperts, split_host_slots, split_static
 from .select import select as select_experts, share as select_share
 
 
@@ -135,8 +137,14 @@ PACK_TOKENS = env_int("PACK_TOKENS", 4096)  # per packed row: longer ones save l
 
 
 def evaluate(model: Model, provider, examples, tokens_per_micro: int, pad_id: int, micro_cost: int = 256,
-             token_mean: bool = False, cache: PrefixCacheReader | None = None) -> dict:
-    micros, micro_ex_ids = make_indexed_step(examples, list(range(len(examples))), tokens_per_micro, pad_id, token_mean, micro_cost)
+             token_mean: bool = False, cache: PrefixCacheReader | None = None, comm: Comm = SOLO,
+             shares: list[float] | None = None) -> dict:
+    """With several GPUs, each evaluates its part of ``examples`` and all get the result over the whole."""
+    idx = list(range(len(examples)))
+    norm = loss_norm(examples)
+    if comm.size > 1:
+        idx = split_examples([len(ex[0]) for ex in examples], shares)[comm.rank]
+    micros, micro_ex_ids = make_indexed_step([examples[i] for i in idx], idx, tokens_per_micro, pad_id, token_mean, micro_cost, norm)
     stats = {"correct": 0, "tokens": 0, "exact": 0, "n": 0}
     dev = model._device
 
@@ -167,6 +175,10 @@ def evaluate(model: Model, provider, examples, tokens_per_micro: int, pad_id: in
         loss = loss + layer_major_eval(model, inputs, fn, provider, batched_ffn=True, pad_id=pad_id,
                                        lengths=[mb.lengths for mb in micros[i:j]])
         i = j
+    if comm.size > 1:
+        parts = comm.exchange((float(loss), stats))
+        loss = sum(x for x, _ in parts)
+        stats = {k: sum(st[k] for _, st in parts) for k in stats}
     return {
         "eval_loss": float(loss),
         "eval_tok_acc": stats["correct"] / max(1, stats["tokens"]),
@@ -201,6 +213,7 @@ class TrainConfig:
     token_mean: bool = False
     micro_cost: int = 256
     device: str = "cuda"
+    devices: str = ""  # EXPERIMENTAL: several GPUs, e.g. "0,1" or "all" (parallel.py); replaces ``device``
     # Optional explicit hardware overrides (None / 0 = auto from planner)
     max_ram_gb: float = 0.0
     max_vram_gb: float = 0.0
@@ -522,6 +535,46 @@ def _load_examples(cfg: TrainConfig, tok):
     return train, test
 
 
+def _choose_rows(allr: torch.Tensor, allw: torch.Tensor, sel_bp: float, sel_mode: str,
+                 gen: torch.Generator | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rows of a step to back-propagate, given every row's loss and loss weight: (keep mask, factor on their weights)."""
+    n = allr.numel()
+    k = max(1, math.ceil(sel_bp * n))
+    if sel_mode == "top":
+        keep = torch.zeros(n, dtype=torch.bool, device=allr.device)
+        keep[allr.topk(k).indices] = True
+        f = torch.where(keep, allw.sum() / allw[keep].sum(), 0.0)
+    else:
+        if k >= n:
+            p_val = torch.ones(n, dtype=allr.dtype, device=allr.device)
+            keep = torch.ones(n, dtype=torch.bool, device=allr.device)
+        else:
+            l = allr.clamp_min(1e-6)
+            capped = torch.zeros(n, dtype=torch.bool, device=l.device)
+            c_val = torch.ones((), dtype=l.dtype, device=l.device)
+            for _ in range(n):
+                if capped.all():
+                    break
+                c_val = (k - capped.sum()) / l[~capped].sum()
+                new = ~capped & (c_val * l >= 1)
+                if not new.any():
+                    break
+                capped |= new
+            p_val = torch.where(capped, torch.ones_like(l), c_val * l).clamp_max(1.0)
+            # Systematic PPS (Madow) sampling over a random permutation:
+            # exact marginal inclusion probability p_val[i] (unbiased HT) with deterministic
+            # sample size == k (avoids step-to-step batch-size jitter and Triton/fla re-tuning).
+            perm = torch.randperm(n, device=allr.device, generator=gen)
+            cs = p_val[perm].double().cumsum(0)
+            u = torch.rand((), device=allr.device, dtype=torch.float64, generator=gen)
+            targets = (u + torch.arange(k, device=allr.device, dtype=torch.float64)) * (cs[-1] / float(k))
+            picked = torch.searchsorted(cs, targets).clamp_max(n - 1)
+            keep = torch.zeros(n, dtype=torch.bool, device=allr.device)
+            keep[perm[picked]] = True
+        f = torch.where(keep, 1.0 / p_val, 0.0)
+    return keep, f
+
+
 def _validate_train_config(cfg: TrainConfig) -> None:
     cfg.preset = resolve_preset(cfg.preset)
     if cfg.preset == "turbo":
@@ -562,8 +615,18 @@ def _validate_train_config(cfg: TrainConfig) -> None:
             raise FileNotFoundError(f"Eval dataset file not found: {eval_p}")
 
 
-def run_train(cfg: TrainConfig) -> dict:
+def run_train(cfg: TrainConfig, comm: Comm | None = None) -> dict:
+    """Train; ``comm`` is set in the processes that ``parallel.launch`` starts for ``cfg.devices``."""
     _validate_train_config(cfg)
+    if comm is None:
+        comm = SOLO
+        if cfg.devices:
+            if cfg.device not in ("", "cuda"):
+                raise ValueError("pass either --device or --devices, not both")
+            devs = parse_devices(cfg.devices)
+            if len(devs) > 1:
+                return launch(cfg, devs)
+            cfg.device = f"cuda:{devs[0]}"
     dev_idx = parse_device(cfg.device)
     check_cuda_support(dev_idx)
     torch.cuda.set_device(dev_idx)
@@ -613,10 +676,27 @@ def run_train(cfg: TrainConfig) -> dict:
     tok = load_tokenizer(g.path)
     pad = tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0)
     train, test = _load_examples(cfg, tok)
+    if comm.size > 1:
+        check_supported(cfg, comm.size)
     out.mkdir(parents=True, exist_ok=True)
 
     total_layers = cfg.layers or g.config.n_layers
-    hw = with_model_disk(detect_hardware(dev_idx), g, list(range(total_layers)))
+    hw = detect_hardware(dev_idx)
+    if comm.size > 1:
+        gpus = comm.gather(str(torch.cuda.get_device_properties(dev_idx).uuid))
+        if (dup := gpus.count(gpus[comm.rank])) > 1:  # RUSKIN_SHARE_GPU=1, for tests: processes share one card
+            hw = replace(hw, vram_free_gb=hw.vram_free_gb / dup)
+    if comm.main:  # one process at a time measures the drive
+        hw = with_model_disk(hw, g, list(range(total_layers)))
+    if comm.size > 1:
+        # what the processes already hold is part of the plan's estimate, so do not count it as taken as well
+        held = sum(comm.gather(_rss_anon_gb()))
+        hw = replace(hw, ram_available_gb=min(hw.ram_total_gb, hw.ram_available_gb + held))
+    hws = comm.gather(hw)
+    if not comm.main:
+        hw = replace(hw, **{k: getattr(hws[0], k) for k in ("disk_gbs", "disk_iops", "disk_odirect_ok", "disk_measured",
+                                                            "ram_total_gb", "ram_available_gb")})
+        hws[comm.rank] = hw
     fp = inspect_gguf(g, list(range(total_layers)))
     # Planned run length in train tokens, so the precision rule reads the probe's k at the right horizon.
     train_tokens = sum(len(ids) for ids, _ in train)
@@ -624,11 +704,23 @@ def run_train(cfg: TrainConfig) -> dict:
         horizon_tokens = cfg.steps * (cfg.tokens_per_step or 16384)
     else:
         horizon_tokens = train_tokens * (cfg.epochs if cfg.epochs > 0 else 1.0)
-    plan = auto_plan(
-        fp, hw, preset=cfg.preset, max_ram_gb=cfg.max_ram_gb, max_vram_gb=cfg.max_vram_gb,
-        tokens_per_step=cfg.tokens_per_step, rank=cfg.rank, expert_lora_k=cfg.expert_lora_k,
-        f16_probe=load_probe(probe_key(g.path, cfg.preset)), horizon_tokens=horizon_tokens,
-    )
+    plan_kw = dict(preset=cfg.preset, max_ram_gb=cfg.max_ram_gb, tokens_per_step=cfg.tokens_per_step, rank=cfg.rank,
+                   expert_lora_k=cfg.expert_lora_k, f16_probe=load_probe(probe_key(g.path, cfg.preset)), horizon_tokens=horizon_tokens)
+    if comm.size > 1:
+        hws, caps = comm.gather(hw), comm.gather(cfg.max_vram_gb)
+        gpu_plans = comm.from_main(plan_gpus(fp, hws, max_vram_gb=caps, **plan_kw) if comm.main else None)
+        if gpu_plans.keep and not env_bool("KEEP_ALL_GPUS", False):
+            raise UseFewer(gpu_plans.keep, f"{comm.size} processes need ~{gpu_plans.plans[0].est_ram_gb:.0f} GiB RAM at "
+                           f"{gpu_plans.tokens_per_step} tokens per step, past the budget of {gpu_plans.plans[0].ram_budget_gb:.0f} GiB (--max-ram-gb sets it)"
+                           if gpu_plans.ram_overcommit_gb() > 0.25 else
+                           f"estimated ~{gpu_plans.keep_tok_s:.0f} tok/s, but ~{gpu_plans.est_tok_s:.0f} tok/s with all GPUs "
+                           "(RUSKIN_KEEP_ALL_GPUS=1 uses all)")
+        plan, balancer = gpu_plans.plans[comm.rank], Balancer(gpu_plans.shares)
+        planned_step_tokens = gpu_plans.tokens_per_step
+    else:
+        gpu_plans, balancer = None, Balancer([1.0])
+        plan = auto_plan(fp, hw, max_vram_gb=cfg.max_vram_gb, **plan_kw)
+        planned_step_tokens = plan.tokens_per_step
 
     # Apply explicit user overrides cleanly on top of auto-plan
     use_f16 = plan.use_f16 if cfg.use_f16 is None else cfg.use_f16
@@ -636,6 +728,10 @@ def run_train(cfg: TrainConfig) -> dict:
     host_cache_gb = plan.host_cache_gb if cfg.host_cache_gb is None else cfg.host_cache_gb
     pin_gguf = plan.pin_gguf if cfg.pin_gguf is None else cfg.pin_gguf
     opt_cpu = plan.opt_cpu if cfg.opt_cpu is None else cfg.opt_cpu
+    if comm.size > 1 and cfg.opt_cpu is None:
+        opt_cpu = any(p.opt_cpu for p in gpu_plans.plans)  # the checkpoint holds one optimizer state for all
+    if ckpt is not None and cfg.opt_cpu is None:
+        opt_cpu = isinstance(ckpt["opt"]["state"], list)  # OffloadAdamW's layout: a plan for other GPUs may differ
     act_device = cfg.act_device or plan.act_device
     act_quant = cfg.act_quant or plan.act_quant
     recompute_mids = plan.recompute_mids if cfg.recompute_mids is None else cfg.recompute_mids
@@ -659,8 +755,11 @@ def run_train(cfg: TrainConfig) -> dict:
     compute_dtype = default_compute_dtype(dev_idx)
     f16_mod.set_enabled(use_f16)
     mean_len = sum(len(t[0]) for t in train) / len(train)
-    target_tps = cfg.tokens_per_step or plan.tokens_per_step
+    target_tps = cfg.tokens_per_step or planned_step_tokens
     examples_per_step = cfg.examples or max(1, min(len(train), round(target_tps / max(1.0, mean_len))))
+    if examples_per_step < comm.size:
+        raise ValueError(f"a step of ~{target_tps} tokens holds {examples_per_step} example(s) (mean {mean_len:.0f} tokens), but {comm.size} "
+                         "GPUs need at least one each: raise --tokens-per-step or --examples, or use fewer GPUs")
     sorted_lens = sorted((len(t[0]) for t in train), reverse=True)
     # Prevent random long-sequence batches from spiking far past planned tokens_per_step (which overflows
     # PinnedArena and triggers CUDA expandable_segments retries) when the user did not fix --examples or --max-step-tokens.
@@ -670,6 +769,11 @@ def run_train(cfg: TrainConfig) -> dict:
     worst_step_tokens = sum(sorted_lens[:examples_per_step])
     if effective_max_step_tokens > 0:
         worst_step_tokens = min(worst_step_tokens, max(effective_max_step_tokens, sorted_lens[0]))
+    my_share, arena_step_tokens = balancer.shares[comm.rank], worst_step_tokens
+    if comm.size > 1:  # this GPU's part of the worst step: its share may grow, and examples are not divisible
+        # The RAM arena is not sized for a grown share: it can grow later, and N processes would reserve that slack N times.
+        arena_step_tokens = min(worst_step_tokens, int(worst_step_tokens * my_share) + sorted_lens[0] // 2)
+        worst_step_tokens = min(worst_step_tokens, int(worst_step_tokens * my_share * MAX_SHARE_GROWTH) + sorted_lens[0] // 2)
     extra_step_res_gb = _extra_step_reserve_gb(
         worst_step_tokens, plan.tokens_per_step, g.config.stream_dim, g.config.hidden, hw.vram_total_gb,
         sel_bp=sel_bp if sel_bp > 0 else 1.0,
@@ -683,17 +787,20 @@ def run_train(cfg: TrainConfig) -> dict:
     else:
         total_steps = max(1, math.ceil(len(train) / examples_per_step))
 
-    est_s, est_disk_gb = estimate_run(fp, plan, total_steps, examples_per_step * mean_len)
+    est_s, est_disk_gb = estimate_run(fp, plan, total_steps, examples_per_step * mean_len * my_share)
+    est_disk_gb *= comm.size
     print(format_plan(fp, hw, plan), flush=True)
+    if comm.size > 1:
+        print(format_gpu_plans(gpu_plans, hws, fp), flush=True)
     if use_f16 != plan.use_f16:
         acc = "fp16 accumulation" if torch.backends.cuda.matmul.allow_fp16_accumulation else "fp32 accumulation"
         print(f"Override : precision={'fp16 (' + acc + ')' if use_f16 else 'bf16'} (--{'' if use_f16 else 'no-'}f16; plan picked "
               f"{'fp16' if plan.use_f16 else 'bf16'})", flush=True)
     if plan.ram_overcommit_gb() > 0.25:
-        fit = plan.max_fitting_tokens_per_step()
+        fit = int(plan.max_fitting_tokens_per_step() / my_share) // 1024 * 1024
         raise SystemExit(
             f"error: this plan needs ~{plan.est_ram_gb:.1f} GiB RAM, past the {plan.ram_budget_gb:.1f} GiB budget "
-            f"(the step's stashed activations alone are ~{plan.est_act_ram_gb:.1f} GiB at {plan.tokens_per_step} tok/step); "
+            f"(the step's stashed activations alone are ~{plan.est_act_ram_gb:.1f} GiB at {planned_step_tokens} tok/step); "
             + (f"use --tokens-per-step {fit} or less" if fit >= 1024 else "no tokens-per-step fits: raise --max-ram-gb")
             + " (it would be OOM-killed mid-run)"
         )
@@ -727,7 +834,11 @@ def run_train(cfg: TrainConfig) -> dict:
         "examples_per_step": examples_per_step,
         "total_steps": total_steps,
     }
-    (out / ("args_resume.json" if ckpt is not None else "args.json")).write_text(json.dumps(saved_args, indent=2))
+    if comm.size > 1:
+        saved_args["gpu_plans"] = [asdict(p) for p in gpu_plans.plans]
+        saved_args["gpu_shares"], saved_args["gpu_names"] = gpu_plans.shares, [h.gpu_name for h in hws]
+    if comm.main:
+        (out / ("args_resume.json" if ckpt is not None else "args.json")).write_text(json.dumps(saved_args, indent=2))
 
     routing_data = None
     routing_src = cfg.routing_from or (
@@ -841,8 +952,17 @@ def run_train(cfg: TrainConfig) -> dict:
         pin_gguf = True
         print(f"note: live VRAM fits {n_slots}/{max_slots} expert slots; auto-enabling pin_gguf=True for fast DMA streaming", flush=True)
 
-    host, split = None, False
-    if host_cache_gb > 0:
+    host, split, shared = None, False, None
+    if comm.size > 1 and any(p.expert_tier == "split" for p in gpu_plans.plans) and cfg.host_cache_gb is None and not cfg.pin_gguf:
+        pin_gguf = False
+        first = min(comm.gather(split_static(n_slots, len(layers), c.n_experts) if n_slots < max_slots else c.n_experts))
+        t_pool = time.perf_counter()
+        shared = SharedExperts(g, layers, first, comm, threads=cfg.disk_threads)
+        print(f"shared host pool: experts {first}..{c.n_experts - 1} of every layer ({shared.nbytes / (1 << 30):.1f} GiB pinned, once for all "
+              f"GPUs, read in {time.perf_counter() - t_pool:.0f}s)", flush=True)
+    elif host_cache_gb > 0:
+        if cfg.host_cache_gb is not None:
+            host_cache_gb /= comm.size  # --host-cache-gb is for the machine; each process has its own cache
         hsb = HostTier.compute_slot_bytes(g, layers)
         split = plan.expert_tier == "split" and cfg.host_cache_gb is None
         host_slots = (split_host_slots(n_slots, len(layers), c.n_experts) if split
@@ -851,13 +971,16 @@ def run_train(cfg: TrainConfig) -> dict:
         print(f"host tier: {host.n_slots} slots ({host.nbytes / (1 << 30):.1f} GiB pinned, "
               f"{host.n_slots / c.n_experts:.1f} layers)", flush=True)
 
+    # Before any process of a multi-GPU run takes its part of it (a message, so not in a branch that some may skip)
+    avail_now = comm.from_main(psutil.virtual_memory().available)
     if model.act_arena is not None:
         per_layer = 1 if recompute_mids else 2
         bpe = {"bf16": 2.0, "fp8": 1.005, "int4": 0.54}[act_quant]
         n_act_layers = len(g.config.schedule()) if g.config.arch == "inkling2_loop" else len(layers)
         # Pre-size from the capped worst-case step tokens so variable-length steps do not overflow mid-run.
         # Reserve before cudaHostRegister(pin_gguf) so pinned host allocations never contend with a multi-GiB mmap pin.
-        step_tok = max(examples_per_step * mean_len, float(worst_step_tokens)) if effective_max_step_tokens > 0 else examples_per_step * mean_len
+        step_tok = (max(examples_per_step * mean_len * my_share, float(arena_step_tokens)) if effective_max_step_tokens > 0 or comm.size > 1
+                    else examples_per_step * mean_len)
         est = int((per_layer * n_act_layers + 2) * c.stream_dim * bpe * 1.05 * step_tok) if act_device == "cpu" else 0
         if g.config.arch == "inkling2_loop" and act_device == "cpu":
             # Looped Inkling 2 also stashes depth-attention block tensors in the step arena.
@@ -873,36 +996,37 @@ def run_train(cfg: TrainConfig) -> dict:
             # Read it now: the host tier above is allocated, unlike when vm_non_cache_used was taken.
             cg_limit, _ = read_cgroup_memory_bytes()
             limits = [lim for lim in (cg_limit, int(cfg.max_ram_gb * (1 << 30))) if lim]
-            avail = psutil.virtual_memory().available
+            avail = avail_now // comm.size
+            limits = [(lim - (shared.nbytes if shared else 0)) // comm.size for lim in limits]
             ple = 0
             if model._ple_table is not None:  # the dataset's own table rows, preloaded below: at most one per token and head
                 t = model._ple_table
                 ple = sum(len(ex[0]) for ex in (*train, *(test or []))) * len(t.head_sizes) * (t.rb + 8)
-                ple = int(min(ple, PLE_ROWS_GB * (1 << 30), 0.25 * max(0, avail - est)))
-            spare = dict(act_bytes=est, pending_bytes=(fp.expert_shard_bytes if pin_gguf else 0) + ple, available_bytes=avail,
+                ple = int(min(ple, PLE_ROWS_GB * (1 << 30) / comm.size, 0.25 * max(0, avail - est)))
+            spare = dict(act_bytes=est, pending_bytes=(fp.expert_shard_bytes // comm.size if pin_gguf else 0) + ple, available_bytes=avail,
                          limit_bytes=min(limits, default=0), own_bytes=int(_rss_anon_gb() * (1 << 30)))
             exact_acts = act_quant == "bf16" and not recompute_mids
             pinned = plan.expert_tier in ("gpu", "split", "pinned_ram")  # else experts are read through the page cache
             if not exact_acts:
                 per = int((3 * c.hidden * 1.005 + 4 * (c.hc_lowrank + 3 * c.hc_count)) * 1.05 * step_tok)
                 if TAPE_LAYERS[0] < 0:
-                    TAPE_LAYERS[0] = (_spare_ram_layers(len(layers), per, reserve_bytes=2 << 30, **spare)
-                                      if pinned and qwen4.HC_TAPE else 0)
+                    TAPE_LAYERS[0] = (_spare_ram_layers(len(layers), per, reserve_bytes=(2 << 30) // comm.size, **spare)
+                                      if pinned and qwen4.HC_TAPE and not use_f16 else 0)
                 first = max(0, len(layers) - TAPE_LAYERS[0])
                 kept = sum(getattr(layer, "ple", None) is None for layer in model.layers[first:])  # as layer_major_step picks them
                 est += kept * per
                 print(f"mixer results kept for the backward: {kept}/{len(layers)} layers (fp8)", flush=True)
             per = int(c.top_k * 2 * c.expert_dim * 2 * 1.05 * step_tok)
             if GU_KEEP_LAYERS[0] < 0 and exact_acts and pinned and bwd_topk_mass == 0:
-                GU_KEEP_LAYERS[0] = _spare_ram_layers(len(layers), per, reserve_bytes=max(8 << 30, vm_total // 5), **spare)
+                GU_KEEP_LAYERS[0] = _spare_ram_layers(len(layers), per, reserve_bytes=max(8 << 30, vm_total // 5) // comm.size, **spare)
                 print(f"expert projections kept for the backward: {GU_KEEP_LAYERS[0]}/{len(layers)} layers", flush=True)
             est += min(max(0, GU_KEEP_LAYERS[0]), len(layers)) * per
         if est > 0:
             model.act_arena.reserve(est)
 
-    provider = StreamingExperts(g, layers, n_slots=n_slots, device=dev, host=host, pin_gguf=pin_gguf, split=split)
+    provider = StreamingExperts(g, layers, n_slots=n_slots, device=dev, host=host, pin_gguf=pin_gguf, split=split, shared=shared)
     model.set_experts(provider)
-    if split and model._ple_table is not None:
+    if (split or shared is not None) and model._ple_table is not None:
         model._ple_table.keep_pages = True
     print(f"expert pool: {n_slots}/{max_slots} slots ({n_slots * provider.slot_bytes / (1 << 30):.2f} GiB)", flush=True)
 
@@ -912,11 +1036,15 @@ def run_train(cfg: TrainConfig) -> dict:
         sel = json.loads(Path(cfg.expert_lora_from).read_text())
         for L in model.layers:
             L.mlp.add_expert_lora(sel["layers"][str(L.layer)]["experts"], sel["rank"], cfg.alpha)
-        (out / "expert_lora.json").write_text(json.dumps(sel))
+        sel_path = out / "expert_lora.json"
+        # on --resume it is the file just read, which the processes for other GPUs may still be reading
+        if comm.main and not (sel_path.exists() and sel_path.samefile(cfg.expert_lora_from)):
+            sel_path.write_text(json.dumps(sel))
     elif cfg.expert_lora_k > 0:
         n_prof = min(cfg.profile_n, len(train))
         prof, prof_ids = make_indexed_step([train[i] for i in range(n_prof)], list(range(n_prof)),
                                            tokens_per_micro, pad, cfg.token_mean, cfg.micro_cost)
+        prof, prof_ids = prof[comm.rank::comm.size], prof_ids[comm.rank::comm.size]
         for L in model.layers:
             L.mlp.route_counts = torch.zeros(c.n_experts, dtype=torch.long, device=dev)
             L.mlp.route_gates = torch.zeros(c.n_experts, dtype=torch.float32, device=dev)
@@ -927,16 +1055,21 @@ def run_train(cfg: TrainConfig) -> dict:
                              batched_ffn=True, pad_id=pad, lengths=[mb.lengths for mb in prof[i:i + 4]])
         counts = {L.layer: L.mlp.route_counts.cpu() for L in model.layers}
         gates = {L.layer: L.mlp.route_gates.cpu() for L in model.layers}
+        if comm.size > 1:
+            parts = comm.exchange((counts, gates))
+            counts, gates = ({l: sum(p[k][l] for p in parts) for l in counts} for k in (0, 1))
         profile_gates = gates
         for L in model.layers:
             L.mlp.route_counts = L.mlp.route_gates = None
-        torch.save({"counts": counts, "gates": gates}, out / "routing.pt")
+        if comm.main:
+            torch.save({"counts": counts, "gates": gates}, out / "routing.pt")
         model.seed_active_experts(counts)
         chosen, erank = select_experts(counts, gates, cfg.expert_lora_select, cfg.expert_lora_k, cfg.expert_lora_rank, cfg.seed)
         for L in model.layers:
             L.mlp.add_expert_lora(chosen[L.layer], erank, cfg.alpha)
         sel = {l: {"experts": e, "share": counts[l][e].sum().item() / max(1, counts[l].sum().item())} for l, e in chosen.items()}
-        (out / "expert_lora.json").write_text(json.dumps({"rule": cfg.expert_lora_select, "rank": erank, "layers": sel}))
+        if comm.main:
+            (out / "expert_lora.json").write_text(json.dumps({"rule": cfg.expert_lora_select, "rank": erank, "layers": sel}))
         print(f"expert LoRA ({cfg.expert_lora_select}, r={erank}): {sum(len(e) for e in chosen.values())} experts, "
               f"{select_share(counts, chosen):.1%} routed share", flush=True)
 
@@ -958,6 +1091,7 @@ def run_train(cfg: TrainConfig) -> dict:
         load_lora_state(model, load_adapter_weights(cfg.init_lora))
 
     params = model.lora_parameters()
+    comm.copy_from_main(params)  # the initial weights are drawn on the GPU, whose generator may depend on the model
     opt = OffloadAdamW(params, lr=cfg.lr, weight_decay=0.0) if opt_cpu else torch.optim.AdamW(params, lr=cfg.lr, weight_decay=0.0)
     eval_s_total = [0.0]
 
@@ -985,12 +1119,12 @@ def run_train(cfg: TrainConfig) -> dict:
     )
 
     wb = None
-    if cfg.wandb_project:
+    if cfg.wandb_project and comm.main:
         import wandb
         wb = wandb.init(project=cfg.wandb_project, config=saved_args, dir=str(out))
 
     nvme_dev = _nvme_block_dev(g.path)
-    log = open(out / "log.jsonl", "a")
+    log = open(out / "log.jsonl" if comm.main else os.devnull, "a")
     order = list(range(len(train)))
     random.shuffle(order)
     proc = psutil.Process()
@@ -1007,7 +1141,15 @@ def run_train(cfg: TrainConfig) -> dict:
         print(f"resumed from {ckpt_path} at step {ckpt['step']}", flush=True)
         del ckpt
 
+    def same_weights(step):
+        """The GPUs apply equal updates to equal weights. Should rounding ever differ between models of GPU, say so and repair."""
+        if not comm.in_sync(params):
+            print(f"WARNING: step {step}: LoRA weights differ between GPUs; continuing with those of the first", flush=True)
+            comm.copy_from_main(params)
+
     def save_ckpt(step):
+        if not comm.main:
+            return
         tmp = ckpt_path.with_suffix(".tmp")
         torch.save({
             "fingerprint": fingerprint,
@@ -1029,9 +1171,10 @@ def run_train(cfg: TrainConfig) -> dict:
             print(f"running step-0 eval on {len(test)} examples (first run compiles Triton kernels once)...", flush=True)
         provider.stats.reset()
         t = time.perf_counter()
-        r = evaluate(model, provider, test, tokens_per_micro, pad, cfg.micro_cost, cfg.token_mean, cache=eval_cache)
+        r = evaluate(model, provider, test, tokens_per_micro, pad, cfg.micro_cost, cfg.token_mean, cache=eval_cache,
+                     comm=comm, shares=balancer.shares)
         torch.cuda.empty_cache()
-        r |= {"step": step, "eval_s": time.perf_counter() - t, "train_clock_s": train_clock()}
+        r |= {"step": step, "eval_examples": len(test), "eval_s": time.perf_counter() - t, "train_clock_s": train_clock()}
         eval_s_total[0] += r["eval_s"]
         if first_eval_rec[0] is None:
             first_eval_rec[0] = r
@@ -1074,7 +1217,7 @@ def run_train(cfg: TrainConfig) -> dict:
         if model._ple_table is not None and train_cache is None and PLE_ROWS_GB > 0:
             todo = order[pos:] + order[:pos]
             model._ple_table.preload([train[i][0] for i in todo] + [t[0] for t in (test or [])],
-                                     int(min(PLE_ROWS_GB * (1 << 30), 0.25 * psutil.virtual_memory().available)))
+                                     int(min(PLE_ROWS_GB * (1 << 30), 0.25 * psutil.virtual_memory().available) / comm.size))
         # Everything alive now (dataset, model, imported modules) stays alive for the whole run. Keep the garbage collector
         # from walking it again: under RAM pressure the kernel swaps this cold heap out, and one automatic full collection
         # then reads it back a page at a time with the GIL held and the GPU idle.
@@ -1084,14 +1227,19 @@ def run_train(cfg: TrainConfig) -> dict:
             batch_indices, pos = _select_step_batch(train, order, pos, examples_per_step, effective_max_step_tokens)
             batch = [train[i] for i in batch_indices]
             if model._ple_table is not None and step < total_steps:
-                model._ple_table.hint_next([train[i][0] for i in _peek_step_batch(
-                    train, order, pos, examples_per_step, effective_max_step_tokens)])
+                peek = _peek_step_batch(train, order, pos, examples_per_step, effective_max_step_tokens)
+                if comm.size > 1:
+                    peek = [peek[j] for j in split_examples([len(train[i][0]) for i in peek], balancer.shares)[comm.rank]]
+                model._ple_table.hint_next([train[i][0] for i in peek])
 
             max_oom_retries = 4
             t_step = time.perf_counter()  # includes attempts that ran out of VRAM; ``t`` restarts on every attempt
             for oom_attempt in range(max_oom_retries + 1):
-                micros, micro_ex_ids = make_indexed_step(batch, batch_indices, tokens_per_micro, pad, cfg.token_mean, cfg.micro_cost)
-                max_micro_rows = max(mb.ids.shape[0] for mb in micros)
+                # this GPU's part of the step, weighted as in the whole step
+                mine = split_examples([len(ex[0]) for ex in batch], balancer.shares)[comm.rank] if comm.size > 1 else range(len(batch))
+                micros, micro_ex_ids = make_indexed_step([batch[j] for j in mine], [batch_indices[j] for j in mine], tokens_per_micro,
+                                                         pad, cfg.token_mean, cfg.micro_cost, loss_norm(batch))
+                max_micro_rows = max((mb.ids.shape[0] for mb in micros), default=0)
                 if packed:
                     micros = pack_micros(micros, min(tokens_per_micro, PACK_TOKENS))
                 step_inputs = ([train_cache.load_microbatch(ex_ids) for ex_ids in micro_ex_ids]
@@ -1103,6 +1251,7 @@ def run_train(cfg: TrainConfig) -> dict:
                     model.dense.bytes_h2d = 0
                 torch.cuda.reset_peak_memory_stats()
                 timer = Timer()
+                comm.wait_s = 0.0
                 t = time.perf_counter()
                 disk0 = _nvme_read_gb(nvme_dev)
                 opt.zero_grad(set_to_none=True)
@@ -1111,42 +1260,17 @@ def run_train(cfg: TrainConfig) -> dict:
                 def select_fn(last):
                     rl = [row_losses(model, h, mb.ids, mb.weights) for h, mb in zip(last, micros)]
                     wsum = [mb.weights.sum(1).to(rl[0].device) for mb in micros]
-                    allr = torch.cat(rl)
-                    allw = torch.cat(wsum)
-                    n = allr.numel()
-                    k = max(1, math.ceil(sel_bp * n))
-                    if sel_mode == "top":
-                        keep = torch.zeros(n, dtype=torch.bool, device=allr.device)
-                        keep[allr.topk(k).indices] = True
-                        f = torch.where(keep, allw.sum() / allw[keep].sum(), 0.0)
+                    allr = torch.cat(rl) if rl else torch.zeros(0)
+                    allw = torch.cat(wsum) if wsum else torch.zeros(0)
+                    if comm.size > 1:
+                        # over the rows of all GPUs, computed alike by every process
+                        parts = comm.exchange((allr.cpu(), allw.cpu()))
+                        gen = torch.Generator().manual_seed(cfg.seed * 1_000_003 + step)
+                        keep, f = _choose_rows(torch.cat([p[0] for p in parts]), torch.cat([p[1] for p in parts]), sel_bp, sel_mode, gen)
+                        o0 = sum(p[0].numel() for p in parts[:comm.rank])
+                        keep, f = keep[o0:o0 + allr.numel()], f[o0:o0 + allr.numel()]
                     else:
-                        if k >= n:
-                            p_val = torch.ones(n, dtype=allr.dtype, device=allr.device)
-                            keep = torch.ones(n, dtype=torch.bool, device=allr.device)
-                        else:
-                            l = allr.clamp_min(1e-6)
-                            capped = torch.zeros(n, dtype=torch.bool, device=l.device)
-                            c_val = torch.ones((), dtype=l.dtype, device=l.device)
-                            for _ in range(n):
-                                if capped.all():
-                                    break
-                                c_val = (k - capped.sum()) / l[~capped].sum()
-                                new = ~capped & (c_val * l >= 1)
-                                if not new.any():
-                                    break
-                                capped |= new
-                            p_val = torch.where(capped, torch.ones_like(l), c_val * l).clamp_max(1.0)
-                            # Systematic PPS (Madow) sampling over a random permutation:
-                            # exact marginal inclusion probability p_val[i] (unbiased HT) with deterministic
-                            # sample size == k (avoids step-to-step batch-size jitter and Triton/fla re-tuning).
-                            perm = torch.randperm(n, device=allr.device)
-                            cs = p_val[perm].double().cumsum(0)
-                            u = torch.rand((), device=allr.device, dtype=torch.float64)
-                            targets = (u + torch.arange(k, device=allr.device, dtype=torch.float64)) * (cs[-1] / float(k))
-                            picked = torch.searchsorted(cs, targets).clamp_max(n - 1)
-                            keep = torch.zeros(n, dtype=torch.bool, device=allr.device)
-                            keep[perm[picked]] = True
-                        f = torch.where(keep, 1.0 / p_val, 0.0)
+                        keep, f = _choose_rows(allr, allw, sel_bp, sel_mode)
                     out_rows, o = [], 0
                     for m, r in enumerate(rl):
                         kk = keep[o:o + r.numel()]
@@ -1172,16 +1296,27 @@ def run_train(cfg: TrainConfig) -> dict:
 
                 use_select = select_fn if (sel_bp < 1.0 and g.config.arch != "inkling2_loop") else None
                 try:
-                    loss = layer_major_step(
-                        model, step_inputs, loss_grad,
-                        provider=provider, act_device=act_device, timer=timer, batched_ffn=True, pad_id=pad,
-                        lengths=[mb.lengths for mb in micros], recompute_mids=recompute_mids,
-                        select=use_select, act_quant=act_quant,
-                        live=[loss_rows(mb.weights) for mb in micros] if use_select is None else None,
-                    )
+                    if micros:
+                        loss = layer_major_step(
+                            model, step_inputs, loss_grad,
+                            provider=provider, act_device=act_device, timer=timer, batched_ffn=True, pad_id=pad,
+                            lengths=[mb.lengths for mb in micros], recompute_mids=recompute_mids,
+                            select=use_select, act_quant=act_quant,
+                            live=[loss_rows(mb.weights) for mb in micros] if use_select is None else None,
+                        )
+                    else:  # fewer examples than GPUs in this step: nothing to add, but take part in the messages
+                        loss = torch.zeros((), device=dev)
+                        if use_select is not None:
+                            select_fn([])
+                    busy_s = time.perf_counter() - t - comm.wait_s
+                    comm.exchange()  # all GPUs finished the attempt
                     break
                 except Exception as exc:
-                    if not _is_cuda_oom(exc) or oom_attempt >= max_oom_retries:
+                    # Either every GPU retries the step or none does: one that failed tells the others at their next message.
+                    oom = exc.oom if isinstance(exc, PeerFailed) else _is_cuda_oom(exc)
+                    if not isinstance(exc, PeerFailed):
+                        oom = comm.fail(oom, f"{type(exc).__name__}: {exc}") and oom
+                    if not oom or oom_attempt >= max_oom_retries:
                         raise
                     opt.zero_grad(set_to_none=True)
                     torch.cuda.synchronize()
@@ -1208,6 +1343,8 @@ def run_train(cfg: TrainConfig) -> dict:
                         )
                         batch_indices = [batch_indices[j] for j in keep]
                         batch = [batch[j] for j in keep]
+                    elif isinstance(exc, PeerFailed):
+                        print(f"WARNING: step {step}: {exc}; repeating the step with it", flush=True)
                     elif max_micro_rows > 1 and tokens_per_micro > 1:
                         new_tpm = max(1, tokens_per_micro // 2)
                         print(
@@ -1234,6 +1371,9 @@ def run_train(cfg: TrainConfig) -> dict:
 
             if need_step1_topm:
                 step1_gates = {L.layer: L.mlp.route_gates.cpu() for L in model.layers}
+                if comm.size > 1:
+                    parts = comm.exchange(step1_gates)
+                    step1_gates = {l: sum(p[l] for p in parts) for l in step1_gates}
                 for L in model.layers:
                     L.mlp.route_gates = None
                 model.set_fwd_topm(fwd_topm, step1_gates)
@@ -1242,11 +1382,21 @@ def run_train(cfg: TrainConfig) -> dict:
                     host.set_working_set(model.allowed_experts)
 
             with timer("optim"):
-                gnorm = torch.nn.utils.clip_grad_norm_(params, 1.0)
+                if comm.size > 1:
+                    comm.sum_grads(params)
+                    # one norm for all: summed on GPUs of different models it could differ in the last bit
+                    gnorm = torch.tensor(comm.from_main(torch.nn.utils.get_total_norm([p.grad for p in params if p.grad is not None]).item()))
+                    torch.nn.utils.clip_grads_with_norm_(params, 1.0, gnorm)
+                else:
+                    gnorm = torch.nn.utils.clip_grad_norm_(params, 1.0)
                 if not torch.isfinite(gnorm):
                     raise RuntimeError(f"step {step}: non-finite gradient norm")
                 opt.step()
                 sched.step()
+                if comm.size > 1 and budget_s > 0:  # a time budget sets the rate by the clock: use one clock
+                    sched._last_lr = comm.from_main(sched.get_last_lr())
+                    for pg, lr in zip(opt.param_groups, sched._last_lr):
+                        pg["lr"] = lr
 
             now = time.perf_counter()
             dt = now - t_step
@@ -1254,6 +1404,13 @@ def run_train(cfg: TrainConfig) -> dict:
             st = provider.stats
             provider.tune(dt - retry_s)
             ntok = sum(mb.n_tokens for mb in micros)
+            loss = loss.item()
+            peers = comm.gather({"tokens": ntok, "busy_s": round(busy_s, 3), "peak_vram_gb": torch.cuda.max_memory_allocated() / (1 << 30),
+                                 "h2d_gb": st.bytes_h2d / (1 << 30), "rss_anon_gb": _rss_anon_gb(), "loss": loss})
+            if comm.size > 1:
+                ntok, loss = sum(p["tokens"] for p in peers), sum(p["loss"] for p in peers)
+                if balancer.update([p["tokens"] for p in peers], [p["busy_s"] for p in peers]):
+                    print("rebalanced: " + " / ".join(f"{x:.0%}" for x in balancer.shares) + " of the tokens per GPU", flush=True)
             disk_gb = _nvme_read_gb(nvme_dev) - disk0
             host_read_gbs = float("nan")
             if host is not None:
@@ -1263,7 +1420,7 @@ def run_train(cfg: TrainConfig) -> dict:
                     host_read_gbs = (host.stats.disk_bytes / host.stats.read_s) / (1 << 30)
             rec = {
                 "train_clock_s": train_clock(),
-                "step": step, "loss": loss.item(), "grad_norm": gnorm.item(), "lr": sched.get_last_lr()[0],
+                "step": step, "total_steps": total_steps if budget_s <= 0 else None, "loss": loss, "grad_norm": gnorm.item(), "lr": sched.get_last_lr()[0],
                 "tokens": ntok, "step_s": dt, "tok_s": ntok / dt,
                 "oom_retry_s": retry_s if oom_attempt else 0.0, "tokens_per_micro": tokens_per_micro,
                 "t_forward": timer.t["forward"], "t_backward": timer.t["backward"], "t_loss": timer.t["loss"],
@@ -1277,6 +1434,9 @@ def run_train(cfg: TrainConfig) -> dict:
                 "nvme_c": _nvme_temp_c(nvme_dev),
                 "ac": _on_ac(), "alloc_retries": torch.cuda.memory_stats().get("num_alloc_retries", 0),
             }
+            if comm.size > 1:
+                rec.update(peak_vram_gb=max(p["peak_vram_gb"] for p in peers), h2d_gb=sum(p["h2d_gb"] for p in peers),
+                           rss_anon_gb=sum(p["rss_anon_gb"] for p in peers), wait_s=comm.wait_s, gpus=peers)
             if host is not None:
                 hs = host.stats
                 rec.update({
@@ -1316,26 +1476,34 @@ def run_train(cfg: TrainConfig) -> dict:
                 )
             if step == start + 1 and total_steps > step and budget_s <= 0:
                 rem_s = (total_steps - step) * dt
-                print(f"Calibrated ETA (from steady-state step {step}): ~{format_duration(rem_s)} remaining ({rec['tok_s']:.0f} tok/s vs est {plan.est_tok_s:.0f} tok/s)", flush=True)
-            evaluated = bool(cfg.eval_every and step % cfg.eval_every == 0)
+                print(f"Calibrated ETA (from steady-state step {step}): ~{format_duration(rem_s)} remaining ({rec['tok_s']:.0f} tok/s vs est {(gpu_plans or plan).est_tok_s:.0f} tok/s)", flush=True)
+            # The last step too: otherwise a run shorter than eval_every never compares itself with the base model
+            evaluated = bool(cfg.eval_every and (step % cfg.eval_every == 0 or step == total_steps))
             if evaluated:
                 do_eval(step)
             stop_file = out / "STOP"
-            over_budget = budget_s > 0 and train_clock() >= budget_s
+            over_budget, stop_asked = budget_s > 0 and train_clock() >= budget_s, stop_file.exists()
+            if comm.size > 1:  # all stop after the same step
+                votes = comm.gather((over_budget, stop_asked, stop_sig[0]))
+                over_budget, stop_asked = votes[0][:2]
+                stop_sig[0] = next((v[2] for v in votes if v[2] is not None), None)
             if over_budget:
                 print(f"time budget reached ({cfg.time_budget_min:g} min) after step {step}", flush=True)
                 if not evaluated and cfg.eval_every:
                     do_eval(step)
-            stopping = stop_file.exists() or stop_sig[0] is not None or over_budget
-            if (cfg.save_every and (step % cfg.save_every == 0 or step == total_steps)) or stopping:
+            stopping = stop_asked or stop_sig[0] is not None or over_budget
+            saving = bool(cfg.save_every and (step % cfg.save_every == 0 or step == total_steps)) or stopping
+            if comm.size > 1 and (saving or (cfg.ckpt_every and step % cfg.ckpt_every == 0)):
+                same_weights(step)
+            if saving and comm.main:
                 save_adapter_weights(save_lora_state(model), out / "adapter.safetensors")
             if (cfg.ckpt_every and step % cfg.ckpt_every == 0) or stopping:
                 save_ckpt(step)
             if stopping:
-                if stop_file.exists():
-                    stop_file.unlink()
+                if stop_asked and comm.main:
+                    stop_file.unlink(missing_ok=True)
                 break
-        if last_rec:
+        if last_rec and comm.main:
             saved_args["elapsed_str"] = format_duration(time.perf_counter() - run_t0)
             (out / "args.json").write_text(json.dumps(saved_args, indent=2))
             if not (out / "adapter.safetensors").exists():
@@ -1353,6 +1521,8 @@ def run_train(cfg: TrainConfig) -> dict:
             eval_cache.close()
         if wb is not None:
             wb.finish()
+    if not comm.main:
+        return last_rec
     exported_path: Path | None = None
     if last_rec and cfg.auto_export:
         # only after the model, host tier and caches are released: the export parses the base GGUF's metadata (GBs

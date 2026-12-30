@@ -177,6 +177,8 @@ ruskin push runs/qwen4_sft your-user/qwen4-my-adapter
 
 > **Dense vs. sparse GGUF adapters**: Standard `adapter.gguf` files (exported when `--expert-lora-k 0`) contain attention and shared-expert LoRAs and load in both RuskInfer and mainline `llama.cpp`. Routed-expert LoRAs also load in `llama.cpp` when exported dense (`ruskin export <run_dir>`), but every expert slot is stored, so the file grows by `n_experts / K`. Compact `adapter_sparse.gguf` files (auto-exported when `--expert-lora-k > 0`, using `.lora_map`) require [RuskInfer](https://github.com/williamkgmartin/ruskinfer), and llama.cpp refuses them at load. See [RuskInfer's LoRA guide](https://github.com/williamkgmartin/ruskinfer/blob/main/docs/LORA.md) for serving strategy details. `ruskin export --dtype f16|bf16` halves adapter size.
 >
+> **PEFT / vLLM**: `ruskin export <run_dir> --format peft --base-model-id <hf-repo>` writes `<run_dir>/peft/` (`adapter_config.json` + `adapter_model.safetensors`), the Hugging Face PEFT layout that vLLM (`--enable-lora --lora-modules name=<run_dir>/peft`) and `peft` load against the original HF checkpoint. It covers the dense targets (attention, GDN, shared expert, PLE) of `qwen4exp`, `qwen35moe`, `qwen3next` and `qwen3moe`, with the GGUF layouts undone: GDN V heads untiled, fused `attn_qkv_gate` split into `in_proj_qkv` + `in_proj_z`, Qwen3-Next's `in_proj_qkvz` re-interleaved. Routed-expert LoRA is not exported yet (`--skip-experts` drops it explicitly), and `inkling2_loop` is not supported. All modules share one rank, so a Qwen3-Next base with split `attn_qkv`/`attn_gate` doubles `r` (set vLLM's `--max-lora-rank` accordingly). *Verified by `tests/test_peft_export.py`: llama.cpp's `convert_lora_to_gguf.py` turns the PEFT export back into exactly the deltas of the verified GGUF export, and the converted adapter applies in llama.cpp as the merged weights do. vLLM support for LoRA on these architectures' GDN and PLE modules has not been tested.*
+>
 > **Ollama**: current Ollama no longer loads LoRA adapters (its Modelfile has no `ADAPTER` instruction and its API marks adapters as unsupported). To use a Ruskin adapter in Ollama you would have to merge it into the base weights first; we have not verified a merge path for these architectures.
 
 ---
@@ -295,7 +297,7 @@ Under hard VRAM caps (`RUSKIN_ENFORCE_VRAM_CAP=1`), 0.1.0 trained Qwen4-35B-A3B 
 | `ruskin precision-probe --model ... --data ...` | Compare BF16 vs. FP16-acc eval loss on consumer GeForce GPUs (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#4-precision-qlora-on-gguf-weights-ruskinkernelsf16py-ruskinprecisionpy)) |
 | `ruskin train --model ... --data ... --out ...` | Run QLoRA fine-tuning (auto-checkpoints every 25 steps, auto-exports GGUF LoRA) |
 | `ruskin sample <run_dir> "<prompt>" [--compare]` | Stream greedy completions from a trained adapter (optionally side-by-side vs. base model) |
-| `ruskin export <run_dir>` | Re-export `adapter.safetensors` (or `--ckpt`) to GGUF LoRA (`--sparse-experts` for compact `.lora_map`; `--dtype f32\|f16\|bf16`, default `f32`) |
+| `ruskin export <run_dir>` | Re-export `adapter.safetensors` (or `--ckpt`) to GGUF LoRA (`--sparse-experts` for compact `.lora_map`; `--dtype f32\|f16\|bf16`, default `f32`), or to a PEFT adapter for vLLM with `--format peft [--base-model-id <hf-repo>]` |
 | `ruskin serve --model ... [--lora ...]` | Serve a GGUF model + LoRA adapter via [RuskInfer](https://github.com/williamkgmartin/ruskinfer) (`ruskin-serve`) |
 | `ruskin push <run_dir> <hf-repo>` | Upload adapter + generated model card to Hugging Face Hub |
 
@@ -303,6 +305,7 @@ Key `ruskin train` flags:
 - `--preset {standard,fast}` — quality/speed trade-off (default `standard`)
 - `--time-budget-min <M>` — wall-clock budget with cosine LR decay and final eval
 - `--device cuda:0` — select GPU on multi-GPU hosts (or set `CUDA_VISIBLE_DEVICES`)
+- `--devices 0,1` (or `all`) — **experimental:** train on several GPUs at once ([how it works](docs/ARCHITECTURE.md#several-gpus-ruskinparallelpy-experimental)); `ruskin plan --devices all` estimates the gain
 - `--loss-on {all_assistant,last_assistant}` — multi-turn assistant loss masking (default `all_assistant`)
 - `--max-len 1024 [--truncate]` — sequence length limit (warns if >5% of examples drop)
 - `--ckpt-every 25 --resume [--force]` — resumable checkpointing with dataset/settings fingerprint checks and graceful `SIGINT`/`SIGTERM` stop (or `touch runs/.../STOP`)
@@ -318,7 +321,7 @@ Key `ruskin train` flags:
 
 ### Known Limitations
 
-- **Single GPU per run.** There is no multi-GPU or distributed training; `--device` picks one GPU.
+- **Multi-GPU training is experimental.** `--devices` works within one machine, does not combine with `--prefix-cache-layer`, and helps little when experts stream from disk. There is no training across machines.
 - **Supervised fine-tuning only.** Training uses next-token loss on assistant turns. Preference training (DPO and similar) and RL are not supported yet.
 - **Storage speed decides what fits.** When a model is larger than RAM, experts stream from disk at every step, so throughput follows disk read speed. The 397B results above need a local NVMe SSD (about 1.6 GiB/s) and 32 GB of RAM. USB hard drives and network storage are too slow to train from, and Colab's persistent disk reads about 4× slower than local NVMe.
 - **Training a model is not the same as serving it.** A 397B adapter trains on an 8 GB / 32 GB laptop, but serving 397B at interactive speed needs much more RAM and VRAM. Plan to serve it on a larger machine with RuskInfer or llama.cpp.

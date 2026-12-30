@@ -1075,7 +1075,7 @@ def _layer_major_step(model, inputs, loss_grad, provider, act_device, timer, bat
     tape = HC_TAPE and batched_ffn and select is None and rr_tok >= 1.0 and rr_seq >= 1.0
     exact_acts = act_quant == "bf16" and not recompute_mids
     taped = {li for li, layer in enumerate(L) if tape and li >= stop_layer and hasattr(layer, "set_tape")
-             and (exact_acts or (li >= len(L) - max(0, TAPE_LAYERS[0]) and layer.ple is None))}
+             and (exact_acts or (li >= len(L) - max(0, TAPE_LAYERS[0]) and layer.ple is None and layer.attn_hc.can_tape))}
     for li in taped:
         L[li].set_tape("record", model.act_arena, "bf16" if exact_acts else "fp8")
     d2h = _get_act_stream(model, dev) if (act_device != "cuda" and dev.type == "cuda") else None
@@ -1134,6 +1134,13 @@ def _layer_major_step(model, inputs, loss_grad, provider, act_device, timer, bat
             tok_off += n_m
         tok_sel = torch.cat(tok_sel_parts) if tok_sel_parts else torch.empty(0, dtype=torch.long)
         keep_m = [m for m in range(M) if rows[m] is None or len(rows[m])]
+        if not keep_m:  # with several GPUs, the step's selected rows can all be on the others
+            if provider is not None and hasattr(provider, "retire"):
+                provider.retire(L[-1].layer)
+            if model.dense is not None and len(L) > 1:
+                model.dense.release(len(L) - 1)
+            guards.check()
+            return torch.stack(losses).sum()
         rsel = [None if rows[m] is None else rows[m].to(dev) for m in keep_m]
         ids_bwd = [ids_bwd[m] if (ids_bwd[m] is None or rows[m] is None) else ids_bwd[m][rows[m]] for m in keep_m]
         for i in range(len(L)):

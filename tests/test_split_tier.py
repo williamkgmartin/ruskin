@@ -4,7 +4,9 @@ import pytest
 import torch
 from test_core import _write_merged_moe_gguf
 
+from ruskin.parallel import SOLO
 from ruskin.runtime.host_tier import HostTier
+from ruskin.runtime.shared_pool import SharedExperts
 from ruskin.runtime.streaming import StreamingExperts, split_host_slots, split_static
 
 
@@ -76,5 +78,32 @@ def test_unused_prefetches_do_not_shrink_the_window(tmp_path):
                 se.retire(l)
         assert se.stats.per_layer[0][1] <= E - s
         assert sum(se.stats.per_layer[l][1] for l in range(1, L)) == 0, dict(se.stats.per_layer)
+    finally:
+        se.close()
+
+
+@pytest.mark.gpu
+def test_shared_pool_streams_right_bytes(tmp_path):
+    """The split tier of a multi-GPU run: static experts loaded at the start, the rest streamed from the shared pool."""
+    L, E, n = 8, 16, 88
+    g = _write_merged_moe_gguf(tmp_path / "shared.gguf", L, E, seed=11)
+    s = split_static(n, L, E)
+    pool = SharedExperts(g, list(range(L)), s - 1, SOLO, threads=2)  # as if another GPU had room for one expert less
+    se = StreamingExperts(g, list(range(L)), n_slots=n, shared=pool)
+    try:
+        for _ in range(2):
+            se.stats.reset()
+            for l in [*range(L), *reversed(range(L))]:
+                se.prepare(l, range(E))
+                for part in (range(0, E, 2), range(1, E, 2)):
+                    slots = se.acquire_many(l, list(part))
+                    for e, slot in zip(part, slots):
+                        for proj, (off, nb, *_) in zip(("gate", "up", "down"), se.layout[l]):
+                            ref = torch.from_numpy(np.array(g.expert_slices(l, proj)[0][e], copy=True)).cuda()
+                            assert torch.equal(se.pool[slot, off:off + nb], ref), (l, e, proj)
+                    se.release_many(l, list(part), slots)
+        torch.cuda.synchronize()
+        assert all(k in se.lru for k in se.static) and len(se.static) == s * L
+        assert 0 < se.stats.bytes_h2d <= 2 * L * (E - s) * se.slot_bytes  # static experts never cross PCIe again
     finally:
         se.close()

@@ -93,3 +93,18 @@ def test_read_cgroup_memory_walks_hierarchy(tmp_path, monkeypatch):
     lim, cur = _env.read_cgroup_memory_bytes()
     assert lim == 16 * (1 << 30)
     assert cur == 1 * (1 << 30)
+
+
+@pytest.mark.parametrize("pre", ["", "total_"])
+def test_cgroup_file_cache_does_not_count_as_used(tmp_path, pre):
+    """A model just downloaded fills the container's page cache; training must still see that RAM as available."""
+    from ruskin import _env
+
+    gib = 1 << 30
+    (tmp_path / "memory.max").write_text(f"{30 * gib}\n")
+    (tmp_path / "memory.current").write_text(f"{27 * gib}\n")
+    pair = (tmp_path / "memory.max", tmp_path / "memory.current")
+    assert _env._read_cgroup_pair(*pair) == (30 * gib, 27 * gib)  # no memory.stat: as reported
+    (tmp_path / "memory.stat").write_text(f"anon {gib}\nfile {25 * gib}\nshmem {2 * gib}\nactive_file 0\ninactive_file 0\n"
+                                          f"{pre}inactive_file {20 * gib}\n{pre}active_file {3 * gib}\n")
+    assert _env._read_cgroup_pair(*pair) == (30 * gib, 4 * gib)  # shared memory stays used

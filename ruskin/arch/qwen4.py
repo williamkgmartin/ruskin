@@ -197,9 +197,13 @@ class GatedResidual(nn.Module):
             return r, *self._mix(rn)
         return r, *self.mix(r)
 
+    @property
+    def can_tape(self) -> bool:
+        """Whether ``mix_residual`` runs as the one fused node that the tape can record."""
+        return HC_TRITON and self.hidden <= 4096 and self.down_inject is not None and not f16_mod.ENABLED
+
     def _fused(self, r: torch.Tensor) -> bool:
-        return (HC_TRITON and r.is_cuda and self.hidden <= 4096 and self.down_inject is not None
-                and not f16_mod.ENABLED and r.numel() > 0)
+        return self.can_tape and r.is_cuda and r.numel() > 0
 
     def mix(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         return self._mix(group_rms_norm(r, self.hc_norm, self.eps, self.hc_count))
@@ -834,7 +838,7 @@ class Qwen4Layer(nn.Module):
     @property
     def rebuilds_mid(self) -> bool:
         """Whether ``mid`` can stand in for a stored copy of ``mix``'s output."""
-        return self.ple is None and self.attn_hc.tape_mode is not None and self.attn_hc.down_inject is not None and HC_TRITON
+        return self.ple is None and self.attn_hc.tape_mode is not None and self.attn_hc.can_tape
 
     @torch.no_grad()
     def mid(self, r: torch.Tensor, m: int, into: torch.Tensor | None = None) -> torch.Tensor:

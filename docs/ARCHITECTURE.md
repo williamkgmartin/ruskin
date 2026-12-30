@@ -42,6 +42,36 @@ Dense weights (`DenseOffload`) and AdamW optimizer moments (`OffloadAdamW`) can 
 
 ---
 
+### Several GPUs (`ruskin/parallel.py`, experimental)
+
+`ruskin train --devices 0,1` trains data-parallel: one process per GPU, each running the ordinary single-GPU step on its share of the step's examples. Loss weights are normalized over the whole step, so the sum of the LoRA gradients is that of the same step on one GPU, up to rounding. The sum goes through host memory (gloo) once per step, then every process applies the same update.
+
+Why this split, and not another:
+
+- With enough microbatches per step, the GPU's compute limits training, not the expert stream: each expert crosses PCIe at most twice per step however many tokens there are. Data parallelism divides the compute; the streaming is repeated on each GPU, over its own PCIe link.
+- A **layer split** (a pipeline) leaves one GPU idle while the other runs its half, because the backward pass can only start at the last layer, after the whole forward pass. With two groups of microbatches the step is at most 1.33 times as fast, and it loads the experts twice as often.
+- An **expert split** makes the GPUs meet in every layer, on consumer boards through host memory, and does not divide attention. It would win where reading the experts is the limit (a model much larger than RAM), which this feature does not speed up.
+
+Details that matter:
+
+- **Host RAM.** With the split tier, all processes map one copy of the streamed experts (`runtime/shared_pool.py`) and page-lock it, each for its own GPU. The pinned and page-cache tiers share the kernel's page cache in the same way. Stored activations grow with the tokens, so they are divided, not doubled. An NVMe cache is private to each process, and the drive is shared: expect little gain there. Each process also needs about 4.5 GiB for itself. If all do not fit, the planner tries smaller steps (unless `--tokens-per-step` is set) and says so (the same data then gives more updates); else it falls back to the best single GPU. `--max-ram-gb` sets the budget for all processes together.
+- **Unequal GPUs.** `planner.plan_gpus` gives each GPU the tokens it should finish in the same time, and leaves a GPU out if training would be at least 10% faster without it (`RUSKIN_KEEP_ALL_GPUS=1` overrides). While training, `Balancer` corrects the shares with the measured rates when that shortens the step by at least 5%, to at most 1.15 times the planned share, which the VRAM reserve covers.
+- **Failures.** A step ends at a message in which every process reports success. If one runs out of VRAM, all repeat the step, and only that one uses smaller microbatches. Any other error stops the run, and the launcher reports the process that caused it.
+- **State.** Process 0 writes the log, checkpoints and adapter. They have the single-GPU format, so a run can resume on another number of GPUs. Before each save the processes compare checksums of the LoRA weights.
+
+**Measured** on 2026-12-30 on one Kaggle machine: two Tesla T4s (FP16), 4 CPU threads, 30 GiB RAM; Qwen4-35B-A3B UD-IQ4_XS, gsm8k. Training tokens per second after the first two steps, in runs of a few steps. A range covers repeated runs.
+
+| VRAM used | preset | one GPU | two GPUs | gain |
+|---|---|---|---|---|
+| all (peak 12.3–13.0 GiB per GPU) | `standard` | 194–205 (16k-token step) | 361–378 (16k) | 1.8–1.9× |
+| all | `fast` | 320–328 (16k) | 570–598 (16k) | 1.7–1.9× |
+| capped at 8 GB (peak 6.5–7.0 GiB) | `standard` | 186–192 (8k and 16k) | 250–260 (4k) | 1.3–1.4× |
+| capped at 8 GB | `fast` | 309 (8k) | 434–477 (8k) | 1.4–1.5× |
+
+- With 8 GB cards, host RAM is the limit: less of the model fits in VRAM, and two processes with 8k-token steps do not fit in 30 GiB. The planner therefore chose 4k-token steps for `standard`. At 4k, one GPU reaches 159 tok/s, so the gain at equal steps is about 1.6×. This setup is at the limit: with less free RAM, the planner can choose one GPU.
+- In the capped `fast` run, part of the experts came from disk, so its speed varied with the disk.
+- Not measured: cards other than the T4 (an RTX 2070 SUPER, for example), unequal cards (planner tests only), more than two GPUs, BF16 on two real GPUs, models other than Qwen4, and routed-expert LoRA on several GPUs.
+
 ## 4. Precision: QLoRA on GGUF Weights (`ruskin/kernels/f16.py`, `ruskin/precision.py`)
 
 Base weights remain frozen in their GGUF quantization (e.g., 3-bit `IQ3_XXS` or 4-bit `IQ4_XS`) and dequantize on the GPU for each matmul; LoRA adapters train in FP32 master weights. BF16 and FP16 in `ruskin` output refer to matmul compute precision.

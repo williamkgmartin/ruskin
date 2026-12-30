@@ -4,6 +4,19 @@ All notable changes to **Ruskin** (`ruskin`) are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Experimental: training on several GPUs** with `ruskin train --devices 0,1` (or `all`). Each GPU takes part of every step's examples; gradients are summed once per step. GPUs may differ in speed and VRAM. Checkpoints and adapters have the same format as on one GPU. Measured with Qwen4-35B-A3B on 2× Tesla T4 with 30 GiB RAM: 1.7–1.9× the tokens per second of one T4 with all VRAM; with 8 GB of VRAM per GPU, 1.3–1.4× (`standard`) and 1.4–1.5× (`fast`), limited by host RAM. If RAM is too small for all GPUs, training uses fewer and says so. Other cards, unequal cards and more than two GPUs have not been measured.
+- `ruskin plan --devices` estimates such a run.
+- `ruskin export --format peft` writes a Hugging Face PEFT adapter (`adapter_config.json` + `adapter_model.safetensors`) of the dense LoRA targets for Qwen4, Qwen3.5-MoE, Qwen3-Next and Qwen3-MoE. llama.cpp's converter turns it back into the same deltas. Loading it in vLLM has not been tested, and routed-expert LoRA is not exported.
+
+### Changed
+- `ruskin train --resume` keeps the optimizer state where the checkpoint has it (GPU or RAM), unless `--opt-cpu` or `--no-opt-cpu` says otherwise. Before, a plan that had changed, for example with less free VRAM, could ask for the other layout.
+
+### Fixed
+- In a container or `systemd-run` scope with a memory limit, cached file pages no longer count as used RAM. Before, a model that had just been downloaded or read made the RAM look full, and `ruskin train` picked a slower plan or refused to start, for example on Kaggle.
+- Qwen4 training with `--preset standard` in FP16, the only fast precision on Turing GPUs (RTX 20xx, T4), stopped in the first step with `IndexError: list index out of range` when the machine had RAM to spare: the backward pass looked for saved results that FP16 steps do not record.
+- `ruskin train --eval-every N` also scores the held-out examples after the last step. A run shorter than N steps never compared the adapter with the base model.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

@@ -52,11 +52,21 @@ def _read_cgroup_pair(lim_p: str | Path, cur_p: str | Path) -> tuple[int, int | 
             cur = int(c_raw)
     except OSError:
         pass
+    if cur is not None:
+        # The kernel charges cached file pages too, and frees them when memory is needed: a model file just downloaded or
+        # read must not count as used. v1's counters for a whole subtree have the prefix "total_".
+        try:
+            stat = dict(ln.split(None, 1) for ln in (Path(cur_p).parent / "memory.stat").read_text().splitlines() if " " in ln)
+            pre = "total_" if "total_active_file" in stat else ""
+            cur = max(0, cur - int(stat.get(f"{pre}active_file", 0)) - int(stat.get(f"{pre}inactive_file", 0)))
+        except (OSError, ValueError):
+            pass
     return limit, cur
 
 
 def read_cgroup_memory_bytes() -> tuple[int | None, int | None]:
-    """Return ``(limit_bytes, current_bytes)`` from cgroup v2 or v1, or ``(None, None)`` if unlimited/unavailable.
+    """Return ``(limit_bytes, used_bytes)`` from cgroup v2 or v1, or ``(None, None)`` if unlimited/unavailable.
+    ``used_bytes`` leaves out the file cache, like ``psutil``'s ``available`` does.
 
     Walks the process's actual cgroup hierarchy from ``/proc/self/cgroup`` up to the cgroup root so both
     namespaced containers (Docker/Kubernetes) and host-level systemd scopes (``systemd-run --user --scope

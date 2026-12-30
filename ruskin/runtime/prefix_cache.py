@@ -18,12 +18,18 @@ from .host_tier import HostTier
 from .streaming import StreamingExperts
 
 
+def loss_norm(examples) -> tuple[int, int]:
+    """(examples with a scored token, scored tokens): what ``make_indexed_step`` divides the loss weights by."""
+    counts = [sum(e - s for s, e in normalize_spans(i, p)) for i, p in examples]
+    return sum(1 for n in counts if n), sum(counts)
+
+
 def make_indexed_step(examples: list[tuple[list[int], int | list[tuple[int, int]]]], indices: list[int],
                       tokens_per_micro: int, pad_id: int, token_mean: bool = False,
-                      micro_cost: int = 256) -> tuple[list[Micro], list[list[int]]]:
+                      micro_cost: int = 256, norm: tuple[int, int] | None = None) -> tuple[list[Micro], list[list[int]]]:
+    """``norm``: ``loss_norm`` of the whole step when ``examples`` are only one GPU's part of it."""
     normed = [(i, normalize_spans(i, p)) for i, p in examples]
-    n_ex = sum(1 for _, spans in normed if spans)
-    n_scored = sum(sum(e - s for s, e in spans) for _, spans in normed)
+    n_ex, n_scored = norm or loss_norm(examples)
     paired = sorted(zip(indices, normed), key=lambda t: len(t[1][0]))
     ex_only = [ex for _, ex in paired]
     packed_ex = _pack(ex_only, tokens_per_micro, micro_cost) if micro_cost else _pack_greedy(ex_only, tokens_per_micro)

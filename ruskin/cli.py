@@ -19,12 +19,15 @@ from ._env import resolve_preset
 
 
 def _cmd_plan(args) -> None:
+    from dataclasses import asdict, replace
+
     from ._ui import Style
     from .disk_probe import with_model_disk
     from .doctor import parse_device
     from .gguf_file import GGUFModel
     from .hf_hub import resolve_model_path
-    from .planner import auto_plan, detect_hardware, format_plan_summary, inspect_gguf
+    from .parallel import parse_devices
+    from .planner import auto_plan, detect_hardware, format_gpu_plans, format_plan_summary, inspect_gguf, plan_gpus
 
     dev_idx = parse_device(args.device)
     model_path = resolve_model_path(args.model)
@@ -41,15 +44,25 @@ def _cmd_plan(args) -> None:
                   f16_probe=load_probe(probe_key(model_path, p)))
         for p in presets
     ]
+    hws, gpu_plans = [], {}
+    if args.devices and len(devs := parse_devices(args.devices)) > 1:
+        hws = [replace(with_model_disk(detect_hardware(d), g, layers), ram_available_gb=hw.ram_available_gb) for d in devs]
+        gpu_plans = {p: plan_gpus(fp, hws, preset=p, max_ram_gb=args.max_ram_gb, max_vram_gb=[args.max_vram_gb] * len(devs),
+                                  tokens_per_step=args.tokens_per_step, rank=args.rank, expert_lora_k=args.expert_lora_k,
+                                  f16_probe=load_probe(probe_key(model_path, p))) for p in presets}
     if args.json:
         out = {
             "hardware": hw.__dict__,
             "model": fp.__dict__,
             "plans": {p: pl.to_dict() for p, pl in zip(presets, plans)},
         }
+        if gpu_plans:
+            out["multi_gpu"] = {"hardware": [h.__dict__ for h in hws], "plans": {p: asdict(gp) for p, gp in gpu_plans.items()}}
         print(json.dumps(out, indent=2))
         return
     print(format_plan_summary(fp, hw, plans))
+    for p, gp in gpu_plans.items():
+        print(f"\n[{p}] {format_gpu_plans(gp, hws, fp)}")
     st = Style()
     chosen_preset = "standard" if args.preset == "all" else args.preset
     print()
@@ -95,6 +108,7 @@ def _cmd_train(args) -> None:
         token_mean=args.token_mean,
         micro_cost=args.micro_cost,
         device=args.device,
+        devices=args.devices,
         max_ram_gb=args.max_ram_gb,
         max_vram_gb=args.max_vram_gb,
         slots=args.slots,
@@ -138,6 +152,22 @@ def _cmd_train(args) -> None:
 
 
 def _cmd_export(args) -> None:
+    if args.format == "peft":
+        from .export_peft import export_peft_lora
+
+        if args.sparse_experts:
+            raise SystemExit("--sparse-experts applies to --format gguf only")
+        export_peft_lora(
+            args.run,
+            gguf_path=args.model,
+            out_dir=args.out,
+            from_ckpt=args.ckpt,
+            base_model_id=args.base_model_id,
+            hf_prefix=args.hf_prefix,
+            skip_experts=args.skip_experts,
+            dtype=args.dtype,
+        )
+        return
     from .export import export_gguf_lora
 
     export_gguf_lora(
@@ -884,6 +914,7 @@ def main(argv: list[str] | None = None) -> None:
     p_plan.add_argument("model", help="Path to GGUF (shard 1) or hf:<repo>:<quant>")
     p_plan.add_argument("--preset", default="all", type=resolve_preset, choices=["all", "standard", "fast"])
     p_plan.add_argument("--device", default="cuda", help="CUDA device (e.g. cuda:0, cuda:1)")
+    p_plan.add_argument("--devices", default="", help="EXPERIMENTAL: plan `ruskin train --devices` (e.g. 0,1 or all)")
     p_plan.add_argument("--max-ram-gb", type=float, default=0.0,
                         help="Cap planner system RAM budget in GiB (0 = auto; env: RUSKIN_MAX_RAM_GB)")
     p_plan.add_argument("--max-vram-gb", type=float, default=0.0,
@@ -942,6 +973,9 @@ def main(argv: list[str] | None = None) -> None:
 
     g_hw = p_tr.add_argument_group("Hardware & Offload")
     g_hw.add_argument("--device", default="cuda", help="CUDA device (e.g. cuda:0, cuda:1)")
+    g_hw.add_argument("--devices", default="",
+                      help="EXPERIMENTAL: train on several GPUs at once, e.g. 0,1 or all. Each takes part of every step's examples; "
+                           "--tokens-per-step and --max-ram-gb are for all together, --max-vram-gb and --slots for each GPU")
     g_hw.add_argument("--max-ram-gb", type=float, default=0.0,
                       help="Cap planner system RAM budget in GiB (0 = auto; env: RUSKIN_MAX_RAM_GB)")
     g_hw.add_argument("--max-vram-gb", type=float, default=0.0,
@@ -982,14 +1016,25 @@ def main(argv: list[str] | None = None) -> None:
     p_tr.set_defaults(func=_cmd_train)
 
     # export
-    p_ex = sub.add_parser("export", help="Export trained adapter.safetensors to GGUF LoRA for RuskInfer / llama.cpp")
+    p_ex = sub.add_parser("export", help="Export trained adapter.safetensors to GGUF LoRA (RuskInfer / llama.cpp) "
+                                         "or a Hugging Face PEFT adapter (vLLM / PEFT)")
     p_ex.add_argument("run", help="Training output directory")
     p_ex.add_argument("--model", "--gguf", dest="model", default="", help="Base GGUF path (default: from args.json)")
-    p_ex.add_argument("--out", default="", help="Output .gguf path")
+    p_ex.add_argument("--format", choices=("gguf", "peft"), default="gguf",
+                      help="gguf: adapter.gguf for RuskInfer / llama.cpp (default); peft: adapter_config.json + "
+                           "adapter_model.safetensors for vLLM / PEFT (dense targets only)")
+    p_ex.add_argument("--out", default="", help="Output .gguf path (gguf) or directory (peft, default: <run>/peft)")
     p_ex.add_argument("--ckpt", action="store_true", help="Export from ckpt.pt instead of adapter.safetensors")
     p_ex.add_argument("--sparse-experts", action="store_true", help="Compact sparse expert LoRA (with .lora_map for RuskInfer)")
     p_ex.add_argument("--dtype", choices=("f32", "f16", "bf16"), default="f32",
                       help="On-disk dtype of the LoRA tensors (default: f32; f16/bf16 halve the file size)")
+    p_ex.add_argument("--base-model-id", default="",
+                      help="peft: Hugging Face repo (or path) of the base model, written as base_model_name_or_path")
+    p_ex.add_argument("--hf-prefix", default="",
+                      help="peft: module prefix of the decoder layers (default: per architecture, e.g. "
+                           "model.language_model.layers for Qwen3.5/Qwen4, model.layers for Qwen3-Next/Qwen3-MoE)")
+    p_ex.add_argument("--skip-experts", action="store_true",
+                      help="peft: drop routed-expert LoRA (not yet exportable to PEFT) and export the dense targets")
     p_ex.set_defaults(func=_cmd_export)
 
     # sample
