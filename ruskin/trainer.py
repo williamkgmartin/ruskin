@@ -711,9 +711,10 @@ def run_train(cfg: TrainConfig, comm: Comm | None = None) -> dict:
         gpu_plans = comm.from_main(plan_gpus(fp, hws, max_vram_gb=caps, **plan_kw) if comm.main else None)
         if gpu_plans.keep and not env_bool("KEEP_ALL_GPUS", False):
             raise UseFewer(gpu_plans.keep, f"{comm.size} processes need ~{gpu_plans.plans[0].est_ram_gb:.0f} GiB RAM at "
-                           f"{gpu_plans.tokens_per_step} tokens per step, past the budget of {gpu_plans.plans[0].ram_budget_gb:.0f} GiB"
+                           f"{gpu_plans.tokens_per_step} tokens per step, past the budget of {gpu_plans.plans[0].ram_budget_gb:.0f} GiB (--max-ram-gb sets it)"
                            if gpu_plans.ram_overcommit_gb() > 0.25 else
-                           f"estimated ~{gpu_plans.keep_tok_s:.0f} tok/s, but ~{gpu_plans.est_tok_s:.0f} tok/s with all GPUs")
+                           f"estimated ~{gpu_plans.keep_tok_s:.0f} tok/s, but ~{gpu_plans.est_tok_s:.0f} tok/s with all GPUs "
+                           "(RUSKIN_KEEP_ALL_GPUS=1 uses all)")
         plan, balancer = gpu_plans.plans[comm.rank], Balancer(gpu_plans.shares)
         planned_step_tokens = gpu_plans.tokens_per_step
     else:
@@ -1035,8 +1036,10 @@ def run_train(cfg: TrainConfig, comm: Comm | None = None) -> dict:
         sel = json.loads(Path(cfg.expert_lora_from).read_text())
         for L in model.layers:
             L.mlp.add_expert_lora(sel["layers"][str(L.layer)]["experts"], sel["rank"], cfg.alpha)
-        if comm.main:
-            (out / "expert_lora.json").write_text(json.dumps(sel))
+        sel_path = out / "expert_lora.json"
+        # on --resume it is the file just read, which the processes for other GPUs may still be reading
+        if comm.main and not (sel_path.exists() and sel_path.samefile(cfg.expert_lora_from)):
+            sel_path.write_text(json.dumps(sel))
     elif cfg.expert_lora_k > 0:
         n_prof = min(cfg.profile_n, len(train))
         prof, prof_ids = make_indexed_step([train[i] for i in range(n_prof)], list(range(n_prof)),

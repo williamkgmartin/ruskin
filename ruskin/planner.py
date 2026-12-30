@@ -1445,6 +1445,7 @@ class GpuPlans:
     tokens_per_step: int  # over all GPUs
     keep: list[int] = field(default_factory=list)  # set when a part of the GPUs is estimated to be faster than all of them
     keep_tok_s: float = 0.0
+    alone_tokens_per_step: int = 0  # set when the step is smaller than one GPU would get
 
     def ram_overcommit_gb(self) -> float:
         return max(p.ram_overcommit_gb() for p in self.plans)
@@ -1538,6 +1539,7 @@ def plan_gpus(fp: ModelFootprint, hws: list[HardwareProfile], *, tokens_per_step
         for total in (alone.tokens_per_step * k // 8 for k in (6, 4, 3, 2)):
             less = solve(total) if total >= 2048 * n else gp  # the activations of a smaller step leave more RAM
             if not poor(less):
+                less.alone_tokens_per_step = alone.tokens_per_step
                 return pruned(less)
     return pruned(gp)
 
@@ -1548,6 +1550,10 @@ def format_gpu_plans(gp: GpuPlans, hws: list[HardwareProfile], fp: ModelFootprin
         lines.append(f"  GPU {i} : {h.gpu_name}, {s:.0%} of the tokens | tier={p.expert_tier} slots={p.slots} "
                      f"({p.slots * fp.slot_bytes / GiB:.1f} GiB) | act={p.act_device}:{p.act_quant} | est VRAM ~{p.est_vram_gb:.1f} GiB, "
                      f"~{p.est_tok_s:.0f} tok/s")
+    if gp.alone_tokens_per_step > gp.tokens_per_step and not gp.keep:
+        lines.append(f"  NOTE: {gp.tokens_per_step} tokens per step, not {gp.alone_tokens_per_step} as on one GPU, so that {len(hws)} processes "
+                     f"fit in RAM: {gp.alone_tokens_per_step / gp.tokens_per_step:.1f}x as many updates per epoch. "
+                     "--tokens-per-step sets the size.")
     if gp.keep:
         why = "all together do not fit in RAM" if gp.ram_overcommit_gb() > 0.25 else "estimated to be faster without the rest"
         lines.append(f"  WARNING: only GPU {', '.join(map(str, gp.keep))} will be used (~{gp.keep_tok_s:.0f} tok/s): {why}")

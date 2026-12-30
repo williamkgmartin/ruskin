@@ -28,6 +28,7 @@ from ._env import env_bool, env_float, env_str
 
 SUM_CHUNK = 16 << 20  # elements per gradient message: bounds the extra VRAM and pinned RAM
 MAX_SHARE_GROWTH = 1.15  # a GPU's share of the tokens may outgrow its plan by this much; the VRAM reserve covers it
+KILL_AFTER_S = 20.0  # what the other processes get to stop by themselves once one has failed
 REBALANCE_GAIN = 0.05  # move work between GPUs only when the measured rates promise a step this much shorter
 
 
@@ -167,6 +168,22 @@ def split_examples(lengths: list[int], shares: list[float]) -> list[list[int]]:
     return [sorted(x) for x in out]
 
 
+def _capped_shares(rate: list[float], caps: list[float]) -> list[float]:
+    """Shares in proportion to ``rate`` that sum to 1, none above its cap (the caps sum to more than 1)."""
+    out, free, left = [0.0] * len(rate), list(range(len(rate))), 1.0
+    while True:
+        total = sum(rate[i] for i in free)
+        over = [i for i in free if left * rate[i] / total > caps[i]]
+        if not over:
+            for i in free:
+                out[i] = left * rate[i] / total
+            return out
+        for i in over:
+            out[i] = caps[i]
+            left -= caps[i]
+            free.remove(i)
+
+
 class Balancer:
     """Shares of a step's tokens, corrected with each GPU's measured rate (cards in slower slots, thermal limits)."""
 
@@ -187,8 +204,7 @@ class Balancer:
         if len(self.rates) < self.WINDOW:
             return False
         rate = [median(r) for r in zip(*self.rates[-self.WINDOW:])]
-        want = [min(r / sum(rate), p * MAX_SHARE_GROWTH) for r, p in zip(rate, self.planned)]
-        want = [w / sum(want) for w in want]
+        want = _capped_shares(rate, [p * MAX_SHARE_GROWTH for p in self.planned])
         t_now = max(s / r for s, r in zip(self.shares, rate))
         t_new = max(w / r for w, r in zip(want, rate))
         if t_new > (1 - REBALANCE_GAIN) * t_now:
@@ -205,6 +221,8 @@ def parse_devices(spec: str) -> list[int]:
     if not s:
         return []
     count = torch.cuda.device_count()
+    if not count:
+        raise ValueError(f"--devices {spec!r}: no CUDA GPU is visible (see nvidia-smi and CUDA_VISIBLE_DEVICES)")
     if s == "all":
         return list(range(count))
     try:
@@ -275,18 +293,22 @@ def launch(cfg, devs: list[int]) -> dict:
                 env = dict(os.environ, CUDA_VISIBLE_DEVICES=vis, GLOO_SOCKET_IFNAME=os.environ.get("GLOO_SOCKET_IFNAME", "lo"),
                            PYTHONPATH=os.pathsep.join([root, *filter(None, [os.environ.get("PYTHONPATH")])]), PYTHONUNBUFFERED="1")
                 f = open(logs[r], "a") if logs[r] else None
-                procs.append(subprocess.Popen([sys.executable, "-m", "ruskin.parallel", tmp, str(r), str(len(devs))], env=env,
+                procs.append(subprocess.Popen([sys.executable, "-m", "ruskin._parallel_worker", tmp, str(r), str(len(devs))], env=env,
                                               stdout=f, stderr=subprocess.STDOUT if f else None, preexec_fn=_die_with_parent,
                                               start_new_session=True))
                 if f:
                     f.close()
-            failed_at = None
-            while any(p.poll() is None for p in procs):
-                if failed_at is None and any(p.returncode for p in procs):
-                    failed_at = time.monotonic()
-                if failed_at is not None and time.monotonic() - failed_at > 20:
-                    for p in procs:
-                        if p.poll() is None:
+            first, failed_at, killed = -1, 0.0, set()
+            while True:
+                codes = [p.poll() for p in procs]  # all of them: a process may die while the others wait for it
+                if first < 0 and any(codes):
+                    first, failed_at = next(r for r, c in enumerate(codes) if c), time.monotonic()
+                if None not in codes:
+                    break
+                if first >= 0 and time.monotonic() - failed_at > KILL_AFTER_S:
+                    for r, p in enumerate(procs):
+                        if codes[r] is None:
+                            killed.add(r)
                             p.kill()
                 time.sleep(0.2)
         finally:
@@ -299,7 +321,11 @@ def launch(cfg, devs: list[int]) -> dict:
         res = []
         for r in range(len(devs)):
             p = Path(tmp) / f"result{r}.json"
-            res.append(json.loads(p.read_text()) if p.exists() else {"error": f"exited with code {procs[r].returncode}", "kind": "died"})
+            res.append(json.loads(p.read_text()) if p.exists() else {"error": f"exited with code {procs[r].returncode}",
+                                                                          "kind": "killed" if r in killed else "died"})
+    # a signal stopped the run, wherever it was: the processes stop with an interrupt, or without a word during startup
+    if got and any("error" in x for x in res) and not any(x.get("kind") in ("error", "exit") for x in res):
+        raise KeyboardInterrupt if got[0] == signal.SIGINT else SystemExit(128 + got[0])
     fewer = next((x["keep"] for x in res if x.get("kind") == "fewer"), None)
     if fewer:
         from dataclasses import replace
@@ -307,18 +333,15 @@ def launch(cfg, devs: list[int]) -> dict:
         from .trainer import run_train
 
         keep = [devs[i] for i in fewer]
-        print(f"note: training on {', '.join(f'cuda:{d}' for d in keep)} only: {res[0]['error'].removeprefix('UseFewer: ')} "
-              "(RUSKIN_KEEP_ALL_GPUS=1 uses all)", flush=True)
+        print(f"note: training on {', '.join(f'cuda:{d}' for d in keep)} only: {res[0]['error'].removeprefix('UseFewer: ')}", flush=True)
         return launch(cfg, keep) if len(keep) > 1 else run_train(replace(cfg, devices="", device=f"cuda:{keep[0]}"))
     bad = [r for r, x in enumerate(res) if "error" in x]
     if bad:
         # the cause, not the processes that stopped because of it
-        order = {"exit": 0, "error": 1, "died": 2, "peer": 3}
-        r = min(bad, key=lambda r: order[res[r]["kind"]])
+        order = {"exit": 0, "error": 1, "died": 2, "interrupt": 3, "peer": 4, "killed": 5}
+        r = min(bad, key=lambda r: (order[res[r]["kind"]], r != first))
         if res[r]["kind"] == "exit":
             raise SystemExit(res[r]["error"])
-        if got and res[r]["kind"] in ("died", "peer"):
-            raise KeyboardInterrupt
         tail = f"\n--- end of {logs[r]} ---\n{_tail(logs[r])}" if logs[r] else ""
         raise RuntimeError(f"training stopped: cuda:{devs[r]} (process {r}) failed: {res[r]['error']}{tail}")
     return res[0]["rec"]
@@ -332,15 +355,17 @@ def _worker(tmp: str, rank: int, size: int) -> int:
     cfg.device = "cuda:0"
     cfg.max_vram_gb = gpu_vram_cap(cfg, rank)
     result, code = {}, 0
-    torch.distributed.init_process_group(
-        "gloo", init_method=f"file://{tmp}/rendezvous", rank=rank, world_size=size,
-        timeout=timedelta(minutes=env_float("PEER_TIMEOUT_MIN", 60.0)))
     try:
+        torch.distributed.init_process_group(
+            "gloo", init_method=f"file://{tmp}/rendezvous", rank=rank, world_size=size,
+            timeout=timedelta(minutes=env_float("PEER_TIMEOUT_MIN", 60.0)))
         result["rec"] = run_train(cfg, Comm(rank, size))
     except BaseException as exc:  # noqa: BLE001 - reported by the launcher
         code = 1
         lost = isinstance(exc, PeerFailed) or "gloo" in str(exc).lower() or "Connection" in str(exc)
-        kind = "fewer" if isinstance(exc, UseFewer) else "peer" if lost else "exit" if isinstance(exc, SystemExit) else "error"
+        stopped = isinstance(exc, KeyboardInterrupt) or (isinstance(exc, SystemExit) and exc.code == 128 + signal.SIGTERM)
+        kind = ("fewer" if isinstance(exc, UseFewer) else "interrupt" if stopped else "peer" if lost else
+                "exit" if isinstance(exc, SystemExit) else "error")
         result = {"error": f"{exc}" if kind == "exit" else f"{type(exc).__name__}: {exc}", "kind": kind}
         if kind == "fewer":
             result["keep"] = exc.keep
@@ -354,9 +379,3 @@ def _worker(tmp: str, rank: int, size: int) -> int:
         os._exit(code)  # do not wait for threads or messages of the broken run
     torch.distributed.destroy_process_group()
     return 0
-
-
-if __name__ == "__main__":
-    # run_train checks isinstance against this module's classes: use the imported copy, not __main__
-    from ruskin import parallel as _p
-    sys.exit(_p._worker(sys.argv[1], int(sys.argv[2]), int(sys.argv[3])))

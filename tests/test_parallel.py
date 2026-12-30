@@ -7,8 +7,11 @@ from __future__ import annotations
 import json
 import os
 import random
+import signal
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -16,7 +19,7 @@ import pytest
 import torch
 from test_qwen35moe import _make_synthetic_qwen35moe_gguf
 
-from ruskin.parallel import MAX_SHARE_GROWTH, Balancer, Comm, PeerFailed, check_supported, parse_devices, split_examples
+from ruskin.parallel import MAX_SHARE_GROWTH, Balancer, Comm, PeerFailed, check_supported, launch, parse_devices, split_examples
 from ruskin.planner import HardwareProfile, ModelFootprint, auto_plan, format_gpu_plans, plan_gpus
 from ruskin.runtime.prefix_cache import loss_norm, make_indexed_step
 from ruskin.trainer import TrainConfig, _choose_rows
@@ -67,10 +70,12 @@ def test_balancer_moves_work_only_for_a_real_difference():
     b = Balancer([0.5, 0.5])  # measured on 2x T4 with experts coming off the disk: noise, not a slower card
     busy = [(142.4, 142.2), (42.8, 42.7), (23.4, 22.5), (18.6, 17.8), (17.0, 15.7), (16.5, 13.0), (17.1, 17.0), (20.7, 20.0), (16.1, 17.6)]
     assert not any(b.update([4000, 4000], list(t)) for t in busy)
-    b = Balancer([0.5, 0.5])  # never past what the VRAM reserve was sized for
-    for _ in range(20):
-        b.update([round(8000 * s) for s in b.shares], [8000 * b.shares[0] / 900, 8000 * b.shares[1] / 100])
-    assert max(b.shares) <= 0.5 * MAX_SHARE_GROWTH / (0.5 * MAX_SHARE_GROWTH + 0.1) + 1e-6
+    for planned, rate in (([0.5, 0.5], (900, 100)), ([0.5, 0.5], (400, 200)), ([0.3, 0.7], (500, 100)), ([0.25] * 4, (100, 900, 900, 100))):
+        b = Balancer(planned)  # never past what the VRAM reserve was sized for
+        for _ in range(20):
+            b.update([round(8000 * s) for s in b.shares], [8000 * s / v for s, v in zip(b.shares, rate)])
+        assert b.shares != planned and sum(b.shares) == pytest.approx(1)
+        assert all(s <= p * MAX_SHARE_GROWTH + 1e-9 for s, p in zip(b.shares, planned)), b.shares
 
 
 def test_choose_rows_is_the_same_for_every_process():
@@ -143,6 +148,77 @@ def test_one_gpu_sends_no_messages():
         c._checked([(None, 0), ((True, "x"), None)])
 
 
+# ------------------------------------------------------------------------------------------------ the launcher
+
+_STARTUP = """
+import os, signal, sys, time
+if "ruskin._parallel_worker" in sys.orig_argv:
+    what, tmp, rank = os.environ["DP_TEST"], *sys.orig_argv[-3:-1]
+    if what == "dies" and rank == "1":
+        os._exit(9)
+    if what != "dies":
+        import ruskin.trainer as T
+        def run_train(cfg, comm):
+            if what == "SIGINT twice":  # as the trainer does while it trains
+                def first(*_):
+                    signal.signal(signal.SIGINT, signal.default_int_handler)
+                    open(f"{cfg.out}/saw{rank}", "w").close()
+                signal.signal(signal.SIGINT, first)
+            open(f"{cfg.out}/up{rank}", "w").close()
+            end = time.monotonic() + 60
+            while time.monotonic() < end:
+                time.sleep(0.05)
+        T.run_train = run_train
+"""
+
+
+@pytest.fixture
+def start_two(tmp_path, monkeypatch):
+    """Launch two processes that misbehave before they train; needs no GPU."""
+    def go(what):
+        d = tmp_path / "hook"
+        d.mkdir()
+        (d / "sitecustomize.py").write_text(_STARTUP)
+        (tmp_path / "m.gguf").touch()
+        monkeypatch.setenv("PYTHONPATH", f"{d}{os.pathsep}{ROOT}")
+        monkeypatch.setenv("DP_TEST", what)
+        monkeypatch.setenv("RUSKIN_PEER_TIMEOUT_MIN", "0.7")  # else a launcher that does not notice would hang for an hour
+        monkeypatch.setattr("ruskin.parallel.KILL_AFTER_S", 2.0)
+        return launch(TrainConfig(model=str(tmp_path / "m.gguf"), data="d", out=str(tmp_path)), [0, 1])
+    return go
+
+
+def test_a_process_that_dies_at_startup_ends_the_run_and_is_named(start_two):
+    t = time.monotonic()
+    with pytest.raises(RuntimeError, match=r"\(process 1\) failed: exited with code 9"):
+        start_two("dies")
+    assert time.monotonic() - t < 35
+
+
+@pytest.mark.parametrize("what, exc", [("SIGINT", KeyboardInterrupt), ("SIGINT twice", KeyboardInterrupt), ("SIGTERM", SystemExit)])
+def test_a_signal_before_the_first_step_is_no_error(start_two, tmp_path, what, exc):
+    def wait(name):
+        end = time.monotonic() + 40
+        while not all((tmp_path / f"{name}{r}").exists() for r in (0, 1)) and time.monotonic() < end:
+            time.sleep(0.05)
+        return time.monotonic() < end  # else do not press: it would stop pytest
+
+    def press():
+        if wait("up"):
+            os.kill(os.getpid(), getattr(signal, what.split()[0]))
+        if "twice" in what and wait("saw"):
+            os.kill(os.getpid(), signal.SIGINT)
+
+    t = threading.Thread(target=press)
+    t.start()
+    try:
+        with pytest.raises(exc) as e:
+            start_two(what)
+    finally:
+        t.join()
+    assert what != "SIGTERM" or e.value.code == 128 + signal.SIGTERM
+
+
 # ------------------------------------------------------------------------------------------------ options
 
 def test_devices_option(monkeypatch):
@@ -151,6 +227,10 @@ def test_devices_option(monkeypatch):
     for bad, msg in (("0,3", "no CUDA device 3"), ("0,0", "twice"), ("0;1", "must be")):
         with pytest.raises(ValueError, match=msg):
             parse_devices(bad)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
+    for spec in ("all", "0,1"):
+        with pytest.raises(ValueError, match="no CUDA GPU is visible"):
+            parse_devices(spec)
     for kw, msg in ((dict(prefix_cache_layer=20), "prefix-cache-layer"), (dict(examples=1), "at least one example")):
         with pytest.raises(ValueError, match=msg):
             check_supported(TrainConfig(model="m", data="d", out="o", **kw), 2)
@@ -193,6 +273,25 @@ def test_plan_never_runs_more_processes_than_fit_in_ram(ram, tokens, preset):
         assert gp.keep == [0] or gp.ram_overcommit_gb() > 0.25
 
 
+@pytest.mark.parametrize("cap, preset, tokens, peak_gb", [(0.0, "standard", 16384, 23.8), (0.0, "fast", 16384, 17.1),
+                                                          (8.0, "standard", 4096, 24.1), (8.0, "fast", 8192, 23.7)])
+def test_ram_estimate_covers_what_two_processes_were_measured_to_hold(cap, preset, tokens, peak_gb):
+    """Peak use of a 30 GiB container (without file cache) on 2x T4."""
+    hw = replace(T4, ram_total_gb=30.0, ram_available_gb=28.3)
+    gp = plan_gpus(QWEN4, [hw, hw], max_vram_gb=[cap, cap], tokens_per_step=tokens, preset=preset)
+    assert 0.95 * peak_gb < gp.plans[0].est_ram_gb < 1.15 * peak_gb
+
+
+def test_plan_says_when_the_step_is_smaller_than_on_one_gpu():
+    def text(ram, **kw):
+        hw = replace(T4, ram_total_gb=ram, ram_available_gb=ram - 1.7)
+        gp = plan_gpus(QWEN4, [hw, hw], **kw)
+        return gp.tokens_per_step, format_gpu_plans(gp, [hw, hw], QWEN4)
+    size, out = text(24.0)
+    assert size == 6144 and "6144 tokens per step, not 16384 as on one GPU" in out and "2.7x as many updates" in out
+    assert "as on one GPU" not in text(64.0)[1] and "as on one GPU" not in text(24.0, tokens_per_step=6144)[1]
+
+
 def test_plan_unequal_gpus():
     big = HardwareProfile("NVIDIA GeForce RTX 3090", 24.0, 23.5, 64.0, 58.0, 8, 6, True, 71.0, 780.0, 20.0, 3.0, 142.0, cpu_count=16)
     small = replace(T4, ram_total_gb=64.0, ram_available_gb=58.0, cpu_count=16)
@@ -231,8 +330,9 @@ def tiny(tmp_path_factory):
 
 def _train(tiny, out, *args, env=None, ok=True):
     model, data = tiny
-    # the same activation storage for all runs: with little free RAM the plan for two processes would round it (int4)
-    cmd = [sys.executable, "-m", "ruskin", "train", "--act-quant", "bf16", "--no-recompute-mids", "--model", model, "--data", data, "--out", out, "--examples", "16", "--warmup", "1",
+    # The same plan for all runs, whatever RAM is free now (the merge gate caps pytest at 14 GB): else two processes would
+    # round the activations (int4), or the run would fall back to one GPU.
+    cmd = [sys.executable, "-m", "ruskin", "train", "--act-quant", "bf16", "--no-recompute-mids", "--max-ram-gb", "12", "--model", model, "--data", data, "--out", out, "--examples", "16", "--warmup", "1",
            "--lr", "1e-3", "--eval-every", "2", "--eval-n", "7", "--max-vram-gb", "3", "--ckpt-every", "2", "--max-len", "128", *args]
     r = subprocess.run([str(c) for c in cmd], env=os.environ | {"PYTHONPATH": str(ROOT), "RUSKIN_SHARE_GPU": "1", "RUSKIN_DISK_PROBE": "0"}
                        | (env or {}), capture_output=True, text=True, timeout=900)
@@ -337,6 +437,14 @@ def test_oom_on_one_gpu_repeats_the_step_on_all(tiny, reference, patch_env, tmp_
 
 
 @pytest.mark.gpu
+def test_too_little_ram_for_two_processes_trains_on_one_gpu(tiny, reference, tmp_path):
+    got = _train(tiny, tmp_path / "fewer", "--steps", "6", "--devices", DEVS, "--max-ram-gb", "6")
+    assert "note: training on cuda:0 only: 2 processes need" in got[3] and "--max-ram-gb sets it" in got[3]
+    assert not any("gpus" in r for r in got[0])
+    _assert_same_training(got, reference)
+
+
+@pytest.mark.gpu
 def test_error_on_one_gpu_stops_the_run_with_its_cause(tiny, patch_env, tmp_path):
     text = _train(tiny, tmp_path / "bug", "--steps", "6", "--devices", DEVS, env=patch_env("bug"), ok=False)
     assert "injected bug" in text and "process 1" in text
@@ -350,6 +458,28 @@ def test_resume_with_another_number_of_gpus(tiny, reference, tmp_path, first, th
     (out / "STOP").touch()  # stops after its first step, with a checkpoint
     assert len(_train(tiny, out, "--steps", "6", *first)[0]) == 1 and not (out / "STOP").exists()
     _assert_same_training(_train(tiny, out, "--steps", "6", "--resume", *then), reference)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("devices", [(), ("--devices", DEVS)])
+def test_the_last_step_is_evaluated(tiny, tmp_path, devices):
+    evals = _train(tiny, tmp_path / "r", "--steps", "3", *devices)[1]  # --eval-every 2
+    assert [e["step"] for e in evals] == [0, 2, 3]
+
+
+@pytest.mark.gpu
+def test_expert_lora_with_two_processes(tiny, tmp_path):
+    """Both choose the same experts, and --resume only reads that choice: another process may be reading the file."""
+    out = tmp_path / "x"
+    out.mkdir()
+    (out / "STOP").touch()
+    args = ("--steps", "6", "--expert-lora-k", "2", "--devices", DEVS)
+    assert len(_train(tiny, out, *args)[0]) == 1
+    sel = out / "expert_lora.json"
+    os.utime(sel, ns=(1, 1))
+    got = _train(tiny, out, *args, "--resume")
+    assert sel.stat().st_mtime_ns == 1 and len(got[0]) == 6
+    assert got[1][-1]["eval_loss"] < got[1][0]["eval_loss"] and "weights differ" not in got[3]
 
 
 @pytest.mark.gpu
