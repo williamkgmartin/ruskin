@@ -211,7 +211,8 @@ def tiny(tmp_path_factory):
 
 def _train(tiny, out, *args, env=None, ok=True):
     model, data = tiny
-    cmd = [sys.executable, "-m", "ruskin", "train", "--model", model, "--data", data, "--out", out, "--examples", "16", "--warmup", "1",
+    # the same activation storage for all runs: with little free RAM the plan for two processes would round it (int4)
+    cmd = [sys.executable, "-m", "ruskin", "train", "--act-quant", "bf16", "--no-recompute-mids", "--model", model, "--data", data, "--out", out, "--examples", "16", "--warmup", "1",
            "--lr", "1e-3", "--eval-every", "2", "--eval-n", "7", "--max-vram-gb", "3", "--ckpt-every", "2", "--max-len", "128", *args]
     r = subprocess.run([str(c) for c in cmd], env=os.environ | {"PYTHONPATH": str(ROOT), "RUSKIN_SHARE_GPU": "1", "RUSKIN_DISK_PROBE": "0"}
                        | (env or {}), capture_output=True, text=True, timeout=900)
