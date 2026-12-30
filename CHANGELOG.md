@@ -4,6 +4,11 @@ All notable changes to **Ruskin** (`ruskin`) are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `ruskin export --format peft` writes a Hugging Face PEFT adapter (`adapter_config.json` + `adapter_model.safetensors`) of the dense LoRA targets for Qwen4, Qwen3.5-MoE, Qwen3-Next and Qwen3-MoE. llama.cpp's converter turns it back into the same deltas. Loading it in vLLM has not been tested, and routed-expert LoRA is not exported.
+- Experimental preference training: `ruskin train --pref-beta <beta>` runs DPO / SPIN on rows with `chosen` and `rejected` answers, `--pref-nll` adds a likelihood term on the chosen side. Not for Inkling 2. Use it with `--preset standard`.
+- `ruskin train --keep-saves` keeps the adapter of every save as `adapter_step{N}.safetensors`.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added
