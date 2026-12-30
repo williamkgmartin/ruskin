@@ -123,6 +123,7 @@ t = [torch.full((5,), 1.0 + rank)]
 assert not c.in_sync(t)
 c.copy_from_main(t)
 assert c.in_sync(t) and t[0][0] == 1.0
+torch.distributed.destroy_process_group()  # as training does: without it, gloo's threads sometimes abort the exit
 """
 
 
@@ -530,6 +531,7 @@ c.exchange()
 seen = c.gather(int(p.buf[0]))
 assert seen[0] == seen[1]  # one copy, not two
 p.close()
+torch.distributed.destroy_process_group()
 """
 
 
