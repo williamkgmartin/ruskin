@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Ruskin",
+  "identifier": "com.ruskin.desktop",
+  "build": { "frontendDist": "./ui" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [{ "title": "Ruskin", "width": 1180, "height": 860, "minWidth": 760, "minHeight": 560 }],
+    "security": { "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost http://127.0.0.1:*" }
+  },
+  "bundle": { "active": false, "icon": ["icons/icon.ico"] }
+}

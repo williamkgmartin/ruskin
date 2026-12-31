@@ -1,0 +1,24 @@
+[package]
+name = "ruskin-app"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "Ruskin"
+path = "src/main.rs"
+
+[dependencies]
+ruskin-setup = { path = "../setup" }
+serde_json = "1"
+tauri = { version = "2", features = ["custom-protocol"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+
+[build-dependencies]
+tauri-build = "2"
+
+[profile.release]
+strip = true
+lto = true

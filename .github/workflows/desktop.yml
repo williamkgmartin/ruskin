@@ -1,0 +1,283 @@
+name: Desktop setup
+
+on:
+  push:
+    branches: ["claude/**"]
+    paths: ["desktop/**", ".github/workflows/desktop.yml"]
+  pull_request:
+    paths: ["desktop/**", ".github/workflows/desktop.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Job queue
+        run: |
+          cd desktop/jobs
+          grep -oP 'def \Ktest_\w+' test_jobs.py | xargs -P 6 -I{} python3 test_jobs.py Queue.{}
+          grep -oP 'def \Ktest_\w+' test_serve.py | xargs -P 6 -I{} python3 test_serve.py Serve.{}
+      - run: sudo desktop/image/build.sh "$PWD/rootfs.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with: { name: rootfs, path: rootfs.tar.gz, compression-level: 0 }
+
+  exe:
+    needs: image
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: rootfs }
+      - name: Test and build
+        working-directory: desktop/setup
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static # no Visual C++ runtime needed
+        run: |
+          $env:RUSKIN_ROOTFS = "$env:GITHUB_WORKSPACE\rootfs.tar.gz"
+          cargo test --release; if ($LASTEXITCODE) { exit 1 }
+          cargo build --release; if ($LASTEXITCODE) { exit 1 }
+          Get-Item target\release\ruskin-setup.exe | Select-Object Length
+      - uses: actions/upload-artifact@v4
+        with: { name: ruskin-setup, path: desktop/setup/target/release/ruskin-setup.exe }
+
+  # The page against the real queue, with a stand-in for training
+  page:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: |
+          uv venv && uv pip install torch --index-url https://download.pytorch.org/whl/cpu && uv pip install --no-deps -e .
+          cd desktop/app && npm install --no-save --no-package-lock playwright && npx playwright install --with-deps chromium
+      - run: PYTHON=$PWD/.venv/bin/python node desktop/app/test/ui.js
+
+  # The app itself: one exe with a window, installing and queueing a job for real
+  app:
+    needs: image
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: rootfs }
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            desktop/app/target
+          key: app-${{ hashFiles('desktop/app/Cargo.lock') }}
+      - name: Build
+        working-directory: desktop/app
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          $env:RUSKIN_ROOTFS = "$env:GITHUB_WORKSPACE\rootfs.tar.gz"
+          cargo build --release; if ($LASTEXITCODE) { exit 1 }
+          Get-Item target\release\Ruskin.exe | Select-Object Length
+      - uses: actions/upload-artifact@v4
+        with: { name: Ruskin, path: desktop/app/target/release/Ruskin.exe }
+
+  window:
+    needs: app
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: Ruskin }
+      - name: Use the window
+        run: |
+          # The test talks to the page through this port. Set as policy: runners are administrators, whose apps may ignore the environment.
+          $k = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          New-Item -Force $k | Out-Null; Set-ItemProperty $k 'Ruskin.exe' '--remote-debugging-port=9333'
+          npm install --no-save --no-package-lock playwright-core; if ($LASTEXITCODE) { exit 1 }
+          node desktop/app/test/windows.js .\Ruskin.exe
+
+  # Same user with administrator rights stripped, as a normal double-click runs.
+  not-admin:
+    if: "!contains(github.event.head_commit.message, 'only]')"
+    needs: exe
+    runs-on: windows-2025
+    timeout-minutes: 10
+    env: { WSL_UTF8: "1" }
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: ruskin-setup }
+      - shell: pwsh
+        run: |
+          "@echo off`r`ncd /d $PWD`r`nnet session >nul 2>&1 && echo ADMIN || echo NOT ADMIN`r`nruskin-setup.exe install --no-gpu --no-packages`r`necho code %errorlevel%`r`nwsl -d RuskinDesktop --exec whoami`r`necho END" | Set-Content -Encoding ascii t.cmd
+          runas /trustlevel:0x20000 "cmd /c $PWD\t.cmd > $PWD\out.txt 2>&1"
+          foreach ($i in 1..90) { Start-Sleep 1; if (Select-String -Quiet '^END' out.txt -ErrorAction Ignore) { break } }
+          $out = Get-Content out.txt; $out
+          if ($out -notcontains 'NOT ADMIN ' -and $out -notcontains 'NOT ADMIN') { throw 'still admin' }
+          if ($out -notcontains 'code 0') { throw 'needs admin' }
+
+  # Hosted runners have no GPU, never show UAC and cannot restart: those need a real PC.
+  mechanics:
+    if: "!contains(github.event.head_commit.message, 'only]')"
+    needs: exe
+    runs-on: windows-2025
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [has-wsl, no-wsl, interrupted, keeps-others, keeps-others-2, keeps-others-3, keeps-others-4]
+    defaults: { run: { shell: pwsh } }
+    env: { WSL_UTF8: "1" }
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: ruskin-setup }
+      - name: Before
+        run: |
+          wsl --version; "exit $LASTEXITCODE"
+          wsl --list --verbose; "exit $LASTEXITCODE"
+          .\ruskin-setup.exe check --no-gpu
+          $global:LASTEXITCODE = 0
+      - name: Remove WSL
+        if: matrix.case == 'no-wsl'
+        run: |
+          wsl --uninstall; "exit $LASTEXITCODE"
+          wsl --version; "exit $LASTEXITCODE"
+          $global:LASTEXITCODE = 0
+      - name: Leave a half-finished import
+        if: matrix.case == 'interrupted'
+        run: |
+          $dir = "C:\My Files\Ruskin"
+          .\ruskin-setup.exe install --no-gpu --no-packages --dir $dir; if ($LASTEXITCODE) { exit 1 }
+          New-Item "$dir\importing" -ItemType File | Out-Null
+          wsl -d RuskinDesktop -u root --exec rm -rf /home/ruskin
+      - name: Someone else's distro
+        if: startsWith(matrix.case, 'keeps-others')
+        timeout-minutes: 6
+        run: |
+          .\ruskin-setup.exe install --no-gpu --no-packages; if ($LASTEXITCODE) { exit 1 }
+          "export"; wsl --export RuskinDesktop other.tar
+          "import"; wsl --import Ruskin C:\other other.tar --version 2
+          "touch"
+          wsl -d Ruskin --exec touch /home/ruskin/precious
+          "uninstall"
+          .\ruskin-setup.exe uninstall; if ($LASTEXITCODE) { exit 1 }
+      - name: Install into a path with spaces
+        timeout-minutes: 8
+        run: |
+          $t = Measure-Command { .\ruskin-setup.exe install --no-gpu --no-packages --dir "C:\My Files\Ruskin" | Out-Default }
+          $code = $LASTEXITCODE
+          Get-Content "C:\My Files\Ruskin\enable-wsl.log" -ErrorAction Ignore
+          if ($code) { exit 1 }
+          "installed in $([int]$t.TotalSeconds) s"
+          wsl --list --verbose
+          $who = wsl -d RuskinDesktop --exec whoami
+          if ($who -ne 'ruskin') { throw "runs as $who" }
+          wsl -d RuskinDesktop --exec ls -d /home/ruskin; if ($LASTEXITCODE) { exit 1 }
+      - name: Install again changes nothing
+        timeout-minutes: 8
+        run: |
+          wsl -d RuskinDesktop --exec touch /home/ruskin/my-run
+          .\ruskin-setup.exe install --no-gpu --no-packages --dir "C:\My Files\Ruskin"; if ($LASTEXITCODE) { exit 1 }
+          wsl -d RuskinDesktop --exec ls /home/ruskin/my-run; if ($LASTEXITCODE) { exit 1 }
+      - name: Uninstall
+        timeout-minutes: 5
+        run: |
+          .\ruskin-setup.exe uninstall --dir "C:\My Files\Ruskin"; if ($LASTEXITCODE) { exit 1 }
+          if (Test-Path "C:\My Files\Ruskin") { throw "files left behind" }
+          if ((wsl --list --quiet) -contains 'RuskinDesktop') { throw "distro left behind" }
+          if ('${{ matrix.case }}' -like 'keeps-others*') { wsl -d Ruskin --exec ls /home/ruskin/precious; if ($LASTEXITCODE) { exit 1 } }
+          $global:LASTEXITCODE = 0
+
+  full:
+    if: "!contains(github.event.head_commit.message, 'only]')"
+    needs: exe
+    runs-on: windows-2025
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [cuda13, cuda12, killed]
+    defaults: { run: { shell: pwsh } }
+    env: { WSL_UTF8: "1", WSLENV: RUSKIN_CUDA, RUSKIN_CUDA: "${{ matrix.case == 'cuda12' && '12' || '' }}" }
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: ruskin-setup }
+      - name: Kill setup in the middle of the downloads
+        if: matrix.case == 'killed'
+        timeout-minutes: 5
+        run: |
+          $p = Start-Process .\ruskin-setup.exe -ArgumentList 'install --no-gpu --dir D:\Ruskin' -PassThru -NoNewWindow
+          while (-not ((Test-Path D:\Ruskin\setup.log) -and (Get-Content D:\Ruskin\setup.log -Raw) -match 'driver CUDA')) { Start-Sleep -Milliseconds 200 }
+          Start-Sleep 6; $p.Kill(); Get-Process wsl -ErrorAction Ignore | Stop-Process -Force
+          wsl -d RuskinDesktop --exec cat /home/ruskin/.provisioned; "finished before the kill: $($LASTEXITCODE -eq 0)"
+          exit 0
+      - name: Install everything
+        run: |
+          $t = Measure-Command { .\ruskin-setup.exe install --no-gpu --dir D:\Ruskin | Out-Default }
+          $code = $LASTEXITCODE
+          Get-Content D:\Ruskin\setup.log -Tail 25
+          if ($code) { exit 1 }
+          "installed in $([int]$t.TotalSeconds) s"
+          Get-ChildItem D:\Ruskin\linux | Select-Object Name, Length
+      - name: Install again is quick
+        run: |
+          $t = Measure-Command { .\ruskin-setup.exe install --no-gpu --dir D:\Ruskin | Out-Default }
+          if ($LASTEXITCODE) { exit 1 }
+          "checked in $([int]$t.TotalSeconds) s"
+      - name: Two queued jobs, the runner outlives the command that started it
+        timeout-minutes: 6
+        run: |
+          $OutputEncoding = [Text.UTF8Encoding]::new($false) # no BOM into the pipe
+          New-Item -ItemType Directory -Force 'D:\my files' | Out-Null
+          Set-Content 'D:\my files\chats é.jsonl' '{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"}]}'
+          foreach ($n in 1, 2) {
+            @{ kind = 'train'; name = "Run $n"; args = @{ model = 'D:\none.gguf'; data = 'D:\my files\chats é.jsonl'; steps = 5 } } |
+              ConvertTo-Json -Compress | .\ruskin-setup.exe jobs add
+            if ($LASTEXITCODE) { exit 1 }
+          }
+          .\ruskin-setup.exe jobs start; if ($LASTEXITCODE) { exit 1 }
+          foreach ($i in 1..60) {
+            Start-Sleep 4
+            $jobs = .\ruskin-setup.exe jobs list | ConvertFrom-Json
+            if (-not ($jobs | Where-Object { $_.status -in 'queued', 'running' })) { break }
+          }
+          $jobs | Format-List id, name, status, error, args
+          # No GPU here: both must reach Ruskin itself and come back with its own explanation
+          if ($jobs.Count -ne 2 -or ($jobs | Where-Object { $_.status -ne 'failed' -or $_.error -notmatch 'CUDA|GPU' })) { exit 1 }
+      - name: Uninstall
+        run: .\ruskin-setup.exe uninstall --dir D:\Ruskin
+
+  # A Windows 11 that never had WSL, in a VM we can restart. Uses Microsoft's evaluation image, which is never stored.
+  clean-pc:
+    if: "!contains(github.event.head_commit.message, '[window only]')"
+    needs: exe
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: ruskin-setup }
+      - name: Host
+        run: |
+          sudo chmod 666 /dev/kvm
+          grep -m1 'model name' /proc/cpuinfo; cat /sys/module/kvm_*/parameters/nested; nproc; free -g; df -h / /mnt
+          sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils ovmf xorriso imagemagick
+          qemu-system-x86_64 --version
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/hostedtoolcache/CodeQL
+          sudo mkdir -p /mnt/vm && sudo chown "$USER" /mnt/vm
+          df -h / /mnt
+      - name: Download Windows 11 evaluation
+        run: |
+          curl -fL --retry 5 -sS -o /mnt/vm/windows.iso -w '%{url_effective}\n%{size_download} bytes\n' \
+            'https://go.microsoft.com/fwlink/?linkid=2289031&clcid=0x409&culture=en-us&country=us'
+      - name: Use it like a person
+        run: python3 desktop/clean-pc/run.py /mnt/vm/windows.iso ruskin-setup.exe /mnt/vm/work
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: clean-pc-screens, path: /mnt/vm/work/shots, retention-days: 14 }
