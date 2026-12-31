@@ -1,57 +1,47 @@
 # Ruskin Desktop: status and next steps
 
-Written 2026-12-31 for whoever continues on a Linux PC with an RTX 4060 that can later restart into Windows.
-Read `desktop/HANDOFF.md` on the desktop branch first: it explains the design and lists the checks for a real Windows PC.
+Updated 2026-12-31 after testing on a Linux PC with an RTX 4060 that can later restart into Windows.
+Read `desktop/HANDOFF.md` first: it explains the design and lists the checks for a real Windows PC.
 
 ## Where things are
 
-- The app is on `claude/nifty-cray-svack7` (`ec09a1e`), not merged. Its last CI run was green on 2026-12-27.
-- That branch is 40 commits behind `main`. Merging conflicts in `CHANGELOG.md` and `ruskin/trainer.py` only. `main` already
-  has the branch's trainer changes (score after the last step, `total_steps`, `eval_examples`), so take `main`'s side of
-  both, then check that no changelog line was lost.
+- The app is merged into `claude/eloquent-bell-7ikuaw`, which is up to date with `main` as of 2026-12-31. It is not merged into `main`.
 - The app installs ruskin 0.2.0 and ruskinfer 0.2.0 (`PACKAGES`, `RUSKIN`, `RUSKINFER` in `setup/src/lib.rs`). 0.2.0 does not
   log `total_steps`, so there is no percentage or time left, and short runs get no "Trained" score. 0.2.1 fixes this but is
   not on PyPI yet. Publishing is the maintainer's decision: ruskinfer first, then ruskin.
+- **ruskinfer 0.2.1 should not be tagged without `fix/lending-probe-race`** (branch in the ruskinfer repo). Without it a start
+  can stop with "CUDA error: an illegal memory access was encountered". 0.2.0 does not have this code.
 
-Checked 2026-12-31 in a Linux container without a GPU, on the desktop branch as it is: queue and serving tests, setup's
-Rust tests and the page test pass; the Linux image builds; `Ruskin.exe` cross-compiles with mingw. That exe was never run
-(`ruskin-setup.exe` crashed under Wine), and CI's MSVC build is the one to ship. No gate was run.
+## 1. On Linux, with the GPU: done 2026-12-31
 
-## 1. On Linux, with the GPU
+RTX 4060 Laptop (8 GB), 32 GB RAM, Qwen4-35B-A3B UD-IQ4_XS, ruskin and ruskinfer 0.2.1 from source, jobs limited to 25 GB of RAM.
+`app/test/gpu.js` repeats the main path through the real page in about 5 minutes; its first lines say how to start it.
 
-`desktop/jobs/` is plain Linux code, so the real programs can run without Windows. Nothing here has run on a GPU yet.
+- [x] Progress, time left, VRAM and the loss curve fill in; Base is scored first and Trained at the end (0.65, then 0.42 after 12 steps)
+- [x] Stop saves and Continue goes on from that step; stopping twice kills it and frees the GPU. Also while still loading
+- [x] A run killed from outside continues when the queue starts again, from its last checkpoint
+- [x] Serve the trained model: 62 s the first time, 35 s after that. Compare with base gives different answers
+- [x] After Stop the GPU is empty (4.7 s); training and serving never run together
+- [x] Real failures end in a message a person can act on
+- [x] With 16 GB of RAM: trains at 616 tokens/s (about 870 with 25 GB), reading experts from the SSD, and serves. With 8 GB (WSL on
+      a 16 GB PC) this model does not train, and the message says so; it does serve
+- [x] The released 0.2.0 serves on a system without `nvcc`, `ninja` and `g++`, like the app's distro: 76 s, then 57 s
 
-Set up: merge the desktop branch into a `claude/**` branch from `main` (pushes there run the Windows CI). Use one venv with
-ruskin and ruskinfer 0.2.1 from source; ruskinfer needs its extensions built, see its CLAUDE.md. Then:
+Fixed on the way, each with a test:
 
-```bash
-export RUSKIN_BIN=/path/to/venv/bin RUSKIN_JOBS=/path/with/space/jobs   # a scratch folder, not ~/jobs
-cd desktop/jobs
-echo '{"kind":"train","name":"first","args":{"model":"/path/model.gguf","data":"/path/train.jsonl","steps":20}}' | python3 jobs.py add
-python3 jobs.py run & python3 jobs.py list      # also: show ID, stop ID, retry ID
-echo '{"model":"/path/model.gguf","name":"first","adapter":"/path/from/jobs.py/show"}' | python3 serve.py set 8000
-python3 serve.py run & python3 serve.py status  # then: stop
-```
+- Serving any model by name (every model in the list, and Chat on a job trained from one) failed: RuskInfer takes files only
+- "Off" came about 4 s before the engine had given its memory back, and training started in that time
+- A full disk stopped the queue itself and left the job marked as running
+- Error messages for no GPU memory, too little RAM, a full disk, no internet and a wrong model name
 
-`desktop/app/test/ui.js` drives the real page against this queue, but puts stand-ins for both programs in a temporary
-`RUSKIN_BIN`. Its timeouts and expected texts fit the stand-ins. For the real programs write a separate script that reuses
-its `backend` function; leave `ui.js` as it is.
+Not done, or not covered:
 
-Check, with at least 10 examples so that some are held out:
-
-- [ ] Progress, time left, VRAM and the loss curve fill in; Base is scored first and Trained at the end
-- [ ] Stop saves and Continue goes on from that step; stopping twice kills it and frees the GPU
-- [ ] A run killed from outside continues when the queue starts again
-- [ ] Serve the trained model: time the first and second start; Compare with base gives different answers
-- [ ] After Stop, `nvidia-smi` shows the memory free; training and serving never run together
-- [ ] Real failures (out of memory, wrong file, full disk) end in a message a person can act on
-- [ ] What a PC with 32 GB of RAM would feel like in WSL: repeat with about half the RAM (a `systemd-run` scope with
-      `MemoryMax`). This imitates the limit, not WSL itself
-
-With `/dev/kvm`, `desktop/clean-pc/run.py windows.iso ruskin-setup.exe workdir` runs the clean Windows 11 VM here too, using
-Microsoft's evaluation ISO (link in `.github/workflows/desktop.yml`). It hides virtualization from Windows because GitHub's
-machines failed with it on. Trying with it on is worthwhile here: if it works, first-time WSL can be tested in one go.
-The VM has no GPU.
+- The clean Windows VM with virtualization on (`clean-pc/run.py`): the ISO and its disk would have left less than 30 GB free
+- The other two listed models, and a real model download from inside the app
+- `ruskin serve --model owner/repo:quant` has the same gap on the command line; only the app is fixed
+- While a model loads, the page says "loading" without a percentage: RuskInfer reported no progress for this GGUF
+- Chrome 142 and later ask before a page may reach a server on the same PC. The app's window did not in CI (2026-12-31). If a later
+  WebView2 does, Chat would say "No answer from the model."
 
 ## 2. Features proposed for the first release
 
