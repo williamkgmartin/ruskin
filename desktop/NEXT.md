@@ -27,6 +27,10 @@ RTX 4060 Laptop (8 GB), 32 GB RAM, Qwen4-35B-A3B UD-IQ4_XS, ruskin and ruskinfer
       a 16 GB PC) this model does not train, and the message says so; it does serve
 - [x] The released 0.2.0 serves on a system without `nvcc`, `ninja` and `g++`, like the app's distro: 76 s, then 57 s
 
+- [x] First-time WSL in one go: `clean-pc/run.py ... --virtualization` installs Windows 11 in a VM that never had WSL, and setup asks
+      once, restarts, continues by itself, starts Linux and installs everything. 12 of 12 checks in 18 minutes, 25 GB of disk. No GPU
+      in the VM. Microsoft's "Welcome to Windows Subsystem for Linux" window opens behind setup
+
 Fixed on the way, each with a test:
 
 - Serving any model by name (every model in the list, and Chat on a job trained from one) failed: RuskInfer takes files only
@@ -36,7 +40,6 @@ Fixed on the way, each with a test:
 
 Not done, or not covered:
 
-- The clean Windows VM with virtualization on (`clean-pc/run.py`): the ISO and its disk would have left less than 30 GB free
 - The other two listed models, and a real model download from inside the app
 - `ruskin serve --model owner/repo:quant` has the same gap on the command line; only the app is fixed
 - While a model loads, the page says "loading" without a percentage: RuskInfer reported no progress for this GGUF
@@ -67,7 +70,7 @@ Push first: a Linux session ends with the restart. Download the `Ruskin` artifac
 follow "Not verified: needs a real PC" in `HANDOFF.md`. Only Windows can show:
 
 - CUDA in WSL, its limit on pinned memory, and training speed there compared with Linux on the same PC
-- First-time WSL straight through. This works once per PC, so if WSL was never enabled, do it first and keep the logs
+- First-time WSL with a GPU. It passed in a VM without one. This works once per PC, so if WSL was never enabled, do it first and keep the logs
 - Closing the window, sleep and restart during a long run; the SmartScreen warning
 
 Copy `setup.log`, `events.log`, `enable-wsl.log` and `wsl-error.log` before trying again: setup overwrites some of them.
