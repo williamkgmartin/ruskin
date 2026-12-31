@@ -17,6 +17,8 @@ STATE, LOG = ROOT / "serve.json", ROOT / "serve.log"
 START = 20  # seconds between `set` and `run` taking over
 GRACE = 20  # seconds to end by itself
 GONE = 30  # seconds to give its memory back after that
+# RuskInfer takes files only. Ruskin finds or downloads the file a name stands for, the same one training used, and makes way for RuskInfer
+BY_NAME = "import os, sys; from ruskin.hf_hub import resolve_model_path as f; a = sys.argv[1:]; a[3] = f(a[3]); os.execv(a[0], a)"
 web = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -84,6 +86,8 @@ def command(s):
         argv += ["--max-seq-len", str(int(s["context"]))]
     if s.get("adapter"):
         argv += ["--lora", f"{s['id']}={s['adapter']}"]
+    if re.match(r"hf:|[^/.~][^/]*/[^/]+:", s["model"]):  # hf:owner/repository:quant, with or without the hf:
+        argv = [str(jobs.BIN / "python"), "-c", BY_NAME, *argv]
     return argv
 
 
@@ -134,8 +138,9 @@ def run():
         while time.time() < end and alive(p.pid):  # the engine: its GPU memory and pinned RAM take seconds to come back
             time.sleep(0.1)
     if told is None:
-        error = jobs.tail(LOG)[-1:] or [f"RuskInfer stopped ({code})."]
-        error = error[0].strip()
+        error = jobs.explain(jobs.tail(LOG), code)
+    elif error:
+        error = jobs.explain(error.split("\n")[:1], 1)
     ended(error)
     return {"finished": True}
 

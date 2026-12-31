@@ -72,6 +72,20 @@ class Serve(unittest.TestCase):
         self.serve("download")
         self.assertEqual(self.until(lambda s: s.get("download", {}).get("percent", 0) >= 50)["download"]["total"], "10.0G")
 
+    def test_a_model_by_name_is_the_file_training_used(self):
+        """RuskInfer only takes files, so Ruskin finds or downloads the one the name stands for."""
+        (self.t / "ruskin").mkdir()
+        (self.t / "ruskin/__init__.py").touch()
+        (self.t / "ruskin/hf_hub.py").write_text("def resolve_model_path(spec):\n    if 'No-Such' in spec: raise FileNotFoundError('no ' + spec)\n    return '/cache/' + spec.split(':')[-1] + '.gguf'\n")
+        (self.t / "bin/python").symlink_to(sys.executable)
+        self.env["PYTHONPATH"] = str(self.t)
+        self.serve("owner/repo:Q4", adapter=str(self.t / "adapter.gguf"))
+        s = self.until(lambda s: s["status"] == "ready")
+        self.assertEqual(json.loads(s["log"][0][5:])[:2], ["--model", "/cache/Q4.gguf"])
+        self.assertEqual(self.cmd("stop")["status"], "off")
+        self.serve("owner/No-Such:Q4")
+        self.assertIn("no owner/No-Such:Q4", self.until(lambda s: s["status"] == "off")["error"])
+
     def test_failures_are_explained(self):
         self.serve("bad")
         self.assertEqual(self.until(lambda s: s["status"] == "off")["error"], "Error: model not found")
@@ -79,7 +93,7 @@ class Serve(unittest.TestCase):
     def test_a_broken_engine_gives_the_gpu_back(self):
         self.serve("breaks").wait(20)
         s = self.cmd("status")
-        self.assertEqual((s["status"], s["error"]), ("off", "CUDA out of memory"))
+        self.assertEqual((s["status"], s["error"]), ("off", "The graphics card ran out of memory. Close other programs that use it, then try again."))
 
     def test_one_that_ignores_stop_is_killed(self):
         self.serve("deaf")

@@ -1,6 +1,8 @@
 """python3 -m unittest desktop/jobs/test_jobs.py. A stand-in for `ruskin train` writes the same files."""
-import json, os, signal, subprocess, sys, tempfile, time, unittest
+import errno, json, os, signal, subprocess, sys, tempfile, time, unittest, unittest.mock
 from pathlib import Path
+
+import jobs
 
 JOBS = Path(__file__).with_name("jobs.py")
 FAKE = f"#!{sys.executable}\n" + r'''
@@ -9,6 +11,13 @@ a = dict(x[2:].split("=", 1) if "=" in x else (x[2:], True) for x in sys.argv[2:
 out, steps, stop = a["out"], int(a["steps"]), []
 print("args", json.dumps(a), flush=True)
 if a["model"] == "bad": sys.exit("\x1b[31merror:\x1b[0m model not found")
+if a["model"] == "typo": sys.exit("""  File "x.py", line 1, in f
+huggingface_hub.errors.RepositoryNotFoundError: 401 Client Error. (Request ID: Root=1-6b36)
+
+Repository Not Found for url: https://huggingface.co/api/models/a/b.
+For more details, see https://huggingface.co/docs/huggingface_hub/authentication
+Invalid username or password.""")
+if a["model"] == "killed": print("step 3/9 loss 0.5", flush=True); os.kill(os.getpid(), signal.SIGKILL)
 if a["model"] == "crash": os.kill(os.getppid(), signal.SIGKILL); time.sleep(0.2); os.kill(os.getpid(), signal.SIGKILL)
 signal.signal(signal.SIGTERM, lambda *_: a["model"] == "deaf" or stop.append(1))
 log = open(out + "/log.jsonl", "a")
@@ -180,6 +189,38 @@ class Queue(unittest.TestCase):
         a = self.add()
         self.cmd("remove", a)
         self.assertEqual(self.add(), a + 1)
+
+
+    def test_failures_say_what_to_do(self):
+        ids = [self.add(m) for m in ("typo", "killed", "bad")]
+        self.runner().wait(30)
+        errors = [self.job(i)["error"] for i in ids]
+        self.assertIn("Check the name", errors[0])
+        self.assertIn("ran out of memory (RAM)", errors[1])
+        self.assertEqual(errors[2], "error: model not found")  # already clear
+
+    def test_known_failures(self):
+        """The ends of real logs."""
+        for text, want in (
+            ("Error: CUDA out of memory. Tried to allocate 48.00 MiB. GPU 0 has a total capacity of 7.62 GiB", "graphics card"),
+            ("OutOfMemoryError: CUDA out of memory. Tried to allocate 20.00 MiB.", "graphics card"),
+            ("error: this plan needs ~10.8 GiB RAM, past the 3.5 GiB budget (the step's stashed activations)", "needs about 10.8 GB of memory (RAM), but only 3.5 GB"),
+            ("Error: [enforce fail at inline_container.cc:672] . unexpected pos 62752640 vs 62752592", "disk is full"),
+            ("OSError: [Errno 28] No space left on device", "disk is full"),
+            ("httpx.ConnectError: [Errno -3] Temporary failure in name resolution", "internet"),
+            ("CUDA out of memory, trying again\nError: something else", "Error: something else"),
+            ("", "Exit code 1"),
+        ):
+            self.assertIn(want, jobs.explain(text.split("\n") if text else [], 1))
+
+    def test_a_full_disk_does_not_stop_the_queue(self):
+        with tempfile.TemporaryDirectory() as t:
+            f = Path(t) / "state.json"
+            jobs.write(f, {"status": "running", "a": "long" * 50})
+            with unittest.mock.patch.object(Path, "write_text", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+                jobs.write(f, {"status": "failed"})
+                self.assertRaises(OSError, jobs.write, Path(t) / "new.json", {})
+            self.assertEqual(json.loads(f.read_text()), {"status": "failed"})
 
 
 if __name__ == "__main__":

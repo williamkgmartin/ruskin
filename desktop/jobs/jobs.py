@@ -12,7 +12,7 @@ jobs.py run            work through the queue, one job at a time, then exit
 One folder per job: request.json (never changes), state.json, output.txt, out/ (what the job made).
 A new kind of job is one more entry in KINDS.
 """
-import ctypes, fcntl, hashlib, json, os, re, shutil, signal, subprocess, sys, time
+import ctypes, errno, fcntl, hashlib, json, os, re, shutil, signal, subprocess, sys, time
 from pathlib import Path
 
 ROOT = Path(os.environ.get("RUSKIN_JOBS") or Path.home() / "jobs")
@@ -109,9 +109,16 @@ CURVES = {"train": train_curve}
 # ---- storage
 
 def write(path, data):
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data))
-    os.replace(tmp, path)
+    tmp, text = path.with_suffix(".tmp"), json.dumps(data)
+    try:
+        tmp.write_text(text)
+        os.replace(tmp, path)
+    except OSError as e:
+        if e.errno != errno.ENOSPC or not path.exists():
+            raise
+        with open(path, "r+") as f:  # the disk is full, but the old file's own block can still be written
+            f.write(text)
+            f.truncate()
 
 
 def linux_path(path):
@@ -139,16 +146,37 @@ def keep_file(path):
     return str(dst)
 
 
-def tail(path):
-    """The last lines of a program's output. A line that was rewritten in place, like a progress bar, counts once."""
+def tail(path, start=0):
+    """The last lines of a program's output, from byte `start` on. A line that was rewritten in place, like a progress bar, counts once."""
     try:
         with open(path, "rb") as f:
-            f.seek(max(0, f.seek(0, 2) - 20000))
+            f.seek(max(start, f.seek(0, 2) - 20000))
             text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", f.read().decode("utf-8", "replace"))
     except FileNotFoundError:
         return []
     lines = [next((s for s in reversed(line.split("\r")) if s.strip()), "").rstrip() for line in text.split("\n")]
     return [s for s in lines if s][-40:]
+
+
+KNOWN = (
+    (r"CUDA out of memory", "The graphics card ran out of memory. Close other programs that use it, then try again."),
+    (r"needs ~([\d.]+) GiB RAM, past the ([\d.]+) GiB", r"This needs about \1 GB of memory (RAM), but only \2 GB can be used."),
+    (r"No space left on device|inline_container\.cc.*unexpected pos", "The disk is full. Free some space, then try again."),  # the second is PyTorch's way to say it
+    (r"Repository ?Not ?Found", "Not found on Hugging Face, or private. Check the name."),
+    (r"name resolution|ConnectError|ConnectionError|ConnectTimeout", "Could not reach Hugging Face. Check the internet connection, then try again."))
+
+
+def explain(lines, code):
+    """Why a program failed, from the end of its output: what to do about it where that is known, else its last line."""
+    if code == -signal.SIGKILL:
+        return "Linux ended it, most likely because the PC ran out of memory (RAM)."
+    for line in reversed(lines[-8:]):
+        for pattern, message in KNOWN:
+            if m := re.search(pattern, line):
+                return m.expand(message)
+        if re.match(r"(error|Error): ", line):
+            break  # Ruskin's own message, not the end of a longer one
+    return (lines or [""])[-1].strip() or (f"Killed by signal {-code}" if code < 0 else f"Exit code {code}")
 
 
 def progress(line):
@@ -323,6 +351,7 @@ def run():
         argv = KINDS[j.request["kind"]][1](j.request["args"], j.out, resume)
         code, error = None, None
         with open(j.dir / "output.txt", "ab") as log:
+            began = log.tell()
             try:
                 # The job inherits the lock, so no second runner can start next to it even if this one is killed
                 p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=j.dir,
@@ -348,7 +377,7 @@ def run():
                 status = "done"
             else:
                 status = "failed"
-                error = error or j.last_words() or (f"Killed by signal {-code}" if code < 0 else f"Exit code {code}")
+                error = error or explain(tail(j.dir / "output.txt", began), code)
             j.set(status=status, ended=time.time(), error=error)
     return {"finished": True}
 
