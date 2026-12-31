@@ -16,6 +16,7 @@ from jobs import ROOT, Refused, change, locked, write
 STATE, LOG = ROOT / "serve.json", ROOT / "serve.log"
 START = 20  # seconds between `set` and `run` taking over
 GRACE = 20  # seconds to end by itself
+GONE = 30  # seconds to give its memory back after that
 web = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -31,6 +32,14 @@ def held(name, wait=0):
     if f:
         f.close()
     return f is None
+
+
+def alive(group):
+    try:
+        os.killpg(group, 0)
+        return True
+    except ProcessLookupError:
+        return False
 
 
 def health(port):
@@ -121,6 +130,9 @@ def run():
         except ProcessLookupError:
             pass
         code = p.wait()
+        end = time.time() + GONE
+        while time.time() < end and alive(p.pid):  # the engine: its GPU memory and pinned RAM take seconds to come back
+            time.sleep(0.1)
     if told is None:
         error = jobs.tail(LOG)[-1:] or [f"RuskInfer stopped ({code})."]
         error = error[0].strip()
@@ -158,7 +170,7 @@ def stop():
         s = state()
         if s and not s.get("ended"):
             write(STATE, s | {"stop": 1})
-    if held(".serve", GRACE + 15):
+    if held(".serve", GRACE + GONE + 5):
         raise Refused("RuskInfer did not stop.")
     return status()
 

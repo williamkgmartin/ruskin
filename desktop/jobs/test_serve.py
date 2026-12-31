@@ -86,6 +86,12 @@ class Serve(unittest.TestCase):
         self.until(lambda s: s["status"] == "ready")
         self.assertEqual(self.cmd("stop")["status"], "off")
 
+    def test_off_means_the_gpu_is_free(self):
+        self.serve("slow")
+        self.until(lambda s: s["status"] == "ready")
+        self.assertEqual(self.cmd("stop")["status"], "off")
+        self.assertTrue((self.t / "jobs/freed").exists())
+
     def test_ends_with_its_runner(self):
         r = self.serve()
         self.until(lambda s: s["status"] == "ready")

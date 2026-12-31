@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests only: answers like `ruskinfer serve`, without a model or a GPU."""
-import json, signal, sys, threading, time
+import json, os, signal, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 a = sys.argv[2:]
@@ -9,6 +9,10 @@ model, lora = get("--model"), (get("--lora") or "").split("=")[0]
 print("args", json.dumps(a), flush=True)
 if model == "bad": sys.exit("Error: model not found")
 if model == "deaf": signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if model == "slow" and not os.fork():  # an engine that is still giving memory back 2 s after it was killed
+    group = os.getpgrp(); os.setpgid(0, 0); os.closerange(3, 256)
+    if not (engine := os.fork()): os.setpgid(0, group); time.sleep(60); os._exit(0)
+    os.waitid(os.P_PID, engine, os.WEXITED | os.WNOWAIT); time.sleep(2); open("freed", "w").close(); os._exit(0)
 if model == "download":
     for i in range(0, 101, 5): print(f"\rm.gguf: {i:3}%|##   | {i / 10}G/10.0G [00:01<00:02]", end="", file=sys.stderr, flush=True); time.sleep(.1)
 born = time.time()
