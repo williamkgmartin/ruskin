@@ -5,6 +5,8 @@
 #[cfg_attr(not(windows), allow(dead_code))]
 mod check;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod memory;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod wsl;
 #[cfg(windows)]
 mod win;
@@ -29,7 +31,7 @@ pub fn installed() -> bool {
 
 #[cfg(windows)]
 mod app {
-    use crate::{check, win, wsl};
+    use crate::{check, memory, win, wsl};
     use serde_json::{json, Value};
     use std::fs;
     use std::io::Write;
@@ -94,6 +96,7 @@ mod app {
             }
             Some("enable-wsl") => enable_wsl(&o),
             Some(name @ ("jobs" | "serve")) => script(name, &args[1..]),
+            Some("memory") => memory_limit(args.get(1)),
             Some("data") => wait(wsl::inside(&["/home/ruskin/env/bin/python", "/home/ruskin/data_check.py"])),
             Some("uninstall") => uninstall(&o),
             None | Some("install") | Some(_) => install(&o),
@@ -307,6 +310,51 @@ mod app {
             }
             _ => wait(c),
         }
+    }
+
+    /// `memory` tells how much WSL may use and what else runs in it. `memory GB` changes it, which restarts WSL.
+    fn memory_limit(new: Option<&String>) -> i32 {
+        let path = PathBuf::from(std::env::var_os("USERPROFILE").expect("USERPROFILE")).join(".wslconfig");
+        let old = match fs::read(&path) {
+            Ok(b) => match String::from_utf8(b) {
+                Ok(s) => Some(s),
+                Err(_) => return fail("memory", format!("Cannot read {}.", path.display())),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return fail("memory", format!("Cannot read {}: {e}", path.display())),
+        };
+        let ram = win::ram_gb();
+        let mut config = old.clone().unwrap_or_default();
+        if let Some(new) = new {
+            let Some(gb) = new.parse().ok().filter(|gb| (memory::MIN_GB..=memory::max_gb(ram)).contains(gb)) else {
+                return fail("memory", format!("Choose between {} and {} GB.", memory::MIN_GB, memory::max_gb(ram)));
+            };
+            config = memory::with_limit(&config, gb);
+            // The first copy is the file as it was before Ruskin, so it is never replaced
+            let copy = path.with_file_name(".wslconfig.before-ruskin");
+            let kept = old.is_none() || copy.exists() || fs::copy(&path, &copy).is_ok();
+            if !kept || fs::write(&path, &config).is_err() {
+                return fail("memory", format!("Cannot write to {}.", path.display()));
+            }
+            // WSL reads the file only when it starts. Starting it here proves that it still can.
+            let restart = || {
+                wsl::run("wsl.exe", &["--shutdown"]);
+                wsl::run_for(&mut wsl::inside(&["true"]), Duration::from_secs(120)).0 == 0
+            };
+            if !restart() {
+                let _ = match &old {
+                    Some(s) => fs::write(&path, s),
+                    None => fs::remove_file(&path),
+                };
+                restart();
+                return fail("memory", "Linux did not start with this limit, so the old one is back.");
+            }
+        }
+        // Fails when nothing runs, with a sentence instead of names
+        let (ok, list) = wsl::run("wsl.exe", &["--list", "--running", "--quiet"]);
+        let running = if ok { memory::others(&list) } else { Vec::new() };
+        emit(json!({"ram": ram, "limit": memory::limit_gb(&config, ram), "min": memory::MIN_GB, "max": memory::max_gb(ram), "running": running}));
+        0
     }
 
     fn port_free(port: u16) -> bool {

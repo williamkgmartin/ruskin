@@ -8,7 +8,8 @@ button { min-height:42px; padding:0 16px; border:1px solid var(--edge); border-r
 button:hover:not(:disabled) { background:#f7faf7 } button:disabled { opacity:.45; cursor:default }
 button.primary { border-color:var(--green); background:var(--green); color:#fff } button.primary:hover:not(:disabled) { background:#28542f }
 :focus-visible { outline:3px solid #8fb898; outline-offset:2px }
-input:not([type=radio], [type=checkbox]) { width:100%; height:42px; padding:0 12px; border:1px solid var(--edge); border-radius:9px; background:#fff; font-weight:400; font-size:14px }
+input:not([type=radio], [type=checkbox], [type=range]) { width:100%; height:42px; padding:0 12px; border:1px solid var(--edge); border-radius:9px; background:#fff; font-weight:400; font-size:14px }
+input[type=range] { width:100%; height:24px; margin:0; accent-color:var(--green); cursor:pointer } input[type=range]:disabled { cursor:default }
 label { display:flex; flex-direction:column; gap:6px }
 .line { display:flex; gap:8px; align-items:center } .line input { flex:1 }
 .card { margin:0; padding:20px 22px; border:1px solid var(--line); border-radius:12px; background:#fff; min-width:0 }
@@ -27,7 +28,7 @@ nav { display:flex; gap:4px; padding:4px; border-radius:11px; background:#e9eee9
 #app > main { flex:1; width:100%; max-width:1180px; margin:0 auto; padding:26px 24px 32px }
 footer { display:flex; justify-content:space-between; gap:20px; padding:10px 24px; border-top:1px solid var(--line); background:#fff; font-size:13px; color:var(--dim) } #status { color:var(--ink); font-weight:600 }
 .columns { display:flex; flex-wrap:wrap; gap:18px; align-items:flex-start } .wide { flex:999 1 480px; min-width:0 } div.wide, aside { display:flex; flex-direction:column; gap:18px } aside { flex:1 1 280px; min-width:0 }
-aside .card:first-child:not(.queue) { display:flex; flex-direction:column; gap:16px }
+aside .card:not(.queue) { display:flex; flex-direction:column; gap:16px }
 .pair, .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr)); gap:12px } .grid { grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); padding-top:14px }
 .choice { position:relative; display:flex; flex-direction:row; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:2px 16px; min-height:54px; padding:9px 16px; border:2px solid var(--line); border-radius:10px; font-size:15px; cursor:pointer }
 .choice + .choice { margin-top:8px } .pair .choice { margin:0 } .choice:has(:checked) { border-color:var(--green); background:var(--tint) } .choice:has(:focus-visible) { outline:3px solid #8fb898; outline-offset:2px }

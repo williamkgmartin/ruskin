@@ -15,6 +15,7 @@ fs.writeFileSync(tmp + '/support replies.jsonl', '\ufeff' + rows(200) + '\nbroke
 fs.writeFileSync(tmp + '/bad.csv', 'a,b\n1,2\n');
 
 (async () => {
+  const ram = { ram: 32, limit: 16, min: 4, max: 28, running: ['Ubuntu'] };
   const browser = await chromium.launch(), errors = [], asked = [];
   const page = async (state) => {
     const p = await browser.newPage({ viewport: { width: 1180, height: 860 } });
@@ -23,6 +24,11 @@ fs.writeFileSync(tmp + '/bad.csv', 'a,b\n1,2\n');
       if (cmd === 'state') return { dir: 'C:\\Users\\me\\AppData\\Local\\Ruskin', ready: true, resumed: false, update: false, ...state };
       if (cmd !== 'call') return null;
       if (a.args[0] === 'check') return { pc: { gpu: 'NVIDIA RTX 4060' } };
+      if (a.args[0] === 'memory') {
+        if (a.args[1] === '5') return { __error: 'Linux did not start with this limit, so the old one is back.' };
+        if (a.args[1]) ram.limit = Number(a.args[1]);
+        return { ...ram };
+      }
       if (a.args[1] === 'start') { spawn('python3', [`${jobsDir}/${a.args[0]}.py`, 'run'], { env, stdio: 'ignore' }); return null; }
       const [exe, file, rest] = a.args[0] === 'data' ? [python, 'data_check', []] : ['python3', a.args[0], a.args.slice(1)];
       return new Promise((done) => {
@@ -63,9 +69,19 @@ fs.writeFileSync(tmp + '/bad.csv', 'a,b\n1,2\n');
   assert.equal(await p.textContent('#file-note'), '200 examples, 1 skipped (Line 201: not valid JSON)');
   assert.equal(await p.inputValue('#name'), 'support replies');
   await shot(p, 'new');
+  // Memory: nothing changes without a yes
+  const slide = (gb) => p.fill('#m-gb', String(gb)), note = () => p.textContent('#m-note');
+  assert.equal(await p.textContent('#m-text'), 'Ruskin can use 16 of 32 GB'); assert(await p.isHidden('#m-set'));
+  assert.equal(await p.getAttribute('#m-gb', 'max'), '28');
+  await slide(28); assert.equal(await p.textContent('#m-text'), 'Let Ruskin use 28 of 32 GB'); assert.match(await note(), /^Leaves 4 GB for Windows/); await shot(p, 'memory');
+  p.decline = true; asked.length = 0; await p.click('#m-set'); await p.waitForSelector('#m-set:enabled'); p.decline = false;
+  assert.deepEqual(asked, ['Let Linux use up to 28 GB? This counts for everything in WSL and restarts it now. It closes Ubuntu.']); assert.equal(ram.limit, 16);
+  await p.click('#m-set'); await p.waitForSelector('#m-set', { state: 'hidden' }); assert.equal(ram.limit, 28);
+  await slide(5); await p.click('#m-set'); await p.waitForSelector('text=the old one is back'); assert.equal(ram.limit, 28); await slide(28); assert(await p.isHidden('#m-oops'));
   const set = async (steps) => p.evaluate((n) => { ADVANCED.length = 7; ADVANCED[7] = ['steps', '', 0]; if (!document.getElementById('a-steps')) { const i = document.createElement('input'); i.id = 'a-steps'; document.getElementById('advanced').append(i); } document.getElementById('a-steps').value = n; }, steps);
   await set(90); await p.click('#go'); await p.waitForSelector('#job');
   await p.waitForSelector('#chart path');
+  assert(await p.isDisabled('#m-gb')); assert.match(await note(), /when nothing is running/);
   await p.click('#j-copy'); assert.equal(await p.textContent('#go'), 'Add to queue');
   assert.equal(await p.textContent('#file'), 'support replies.jsonl');
   await p.click('text=Inkling 2 Mini'); await p.fill('#name', 'second'); await set(8); await p.click('#go');
@@ -83,6 +99,7 @@ fs.writeFileSync(tmp + '/bad.csv', 'a,b\n1,2\n');
   // Serve and chat with what was just trained
   await p.click('[data-tab=serve]'); await p.click('#serve summary:text("Advanced")'); await p.fill('#s-port', process.env.PORT || '8123');
   assert.match(await p.textContent('#s-models'), /second.*support replies|support replies/); await shot(p, 'serve');
+  assert(await p.isVisible('#serve #m-gb')); await p.waitForSelector('#m-gb:enabled');
   await p.click('#s-models .choice:has-text("support replies")'); await p.click('#s-go');
   await p.waitForSelector('#s-api:not([hidden])', { timeout: 20000 }); await shot(p, 'serving');
   assert.equal(await p.inputValue('#s-id'), 'support-replies'); assert.equal(await p.textContent('#status'), 'Serving support replies');

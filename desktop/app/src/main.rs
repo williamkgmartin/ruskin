@@ -92,7 +92,7 @@ fn install(app: AppHandle, dir: String) -> Result<(), String> {
 /// One of setup's commands that answer with a line of JSON.
 #[tauri::command(async)]
 fn call(args: Vec<String>, input: Option<String>) -> Result<Value, String> {
-    if !matches!(args.first().map(String::as_str), Some("check" | "jobs" | "serve" | "data")) {
+    if !matches!(args.first().map(String::as_str), Some("check" | "jobs" | "serve" | "data" | "memory")) {
         return Err("unknown command".into());
     }
     let mut c = me()?;

@@ -17,6 +17,13 @@ fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain([0]).collect()
 }
 
+pub fn ram_gb() -> u64 {
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    unsafe { GlobalMemoryStatusEx(&mut mem) };
+    (mem.ullTotalPhys + (1 << 29)) >> 30
+}
+
 pub fn probe(dir: &Path) -> Pc {
     let (_, reg) = run("reg.exe", &["query", r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "/v", "CurrentBuildNumber"]);
     let build = reg.split_whitespace().last().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -24,9 +31,6 @@ pub fn probe(dir: &Path) -> Pc {
     let hypervisor = std::arch::x86_64::__cpuid(1).ecx >> 31 == 1;
     let virtualization = hypervisor || unsafe { IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED) } != 0;
     let (ok, smi) = run("nvidia-smi.exe", &["--query-gpu=name,driver_version", "--format=csv,noheader"]);
-    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    unsafe { GlobalMemoryStatusEx(&mut mem) };
     // The folder may not exist yet: measure its nearest existing parent.
     let mut free = 0u64;
     if let Some(p) = dir.ancestors().find(|p| p.exists()) {
@@ -36,7 +40,7 @@ pub fn probe(dir: &Path) -> Pc {
         build,
         virtualization,
         gpu: if ok { parse_gpu(&smi) } else { None },
-        ram_gb: (mem.ullTotalPhys + (1 << 29)) >> 30,
+        ram_gb: ram_gb(),
         disk_gb: free >> 30,
     }
 }

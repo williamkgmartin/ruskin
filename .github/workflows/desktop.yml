@@ -2,7 +2,7 @@ name: Desktop setup
 
 on:
   push:
-    branches: ["claude/**"]
+    branches: ["claude/**", "feat/desktop*"]
     paths: ["desktop/**", ".github/workflows/desktop.yml"]
   pull_request:
     paths: ["desktop/**", ".github/workflows/desktop.yml"]

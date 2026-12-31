@@ -35,6 +35,17 @@ async function shot(page, name) {
   await w.page.waitForSelector('#j-error:not([hidden])', { timeout: 120000 }); await shot(w.page, 'job');
   assert.match(await w.page.textContent('#j-error'), /CUDA GPU not detected/); say('job ran and explained itself');
 
+  // Memory: a limit someone set before, moved with the slider, measured inside Linux after WSL restarted
+  const config = process.env.USERPROFILE + '\\.wslconfig', memGB = () => Number(execFileSync('wsl', ['-d', 'RuskinDesktop', '--exec', 'grep', 'MemTotal', '/proc/meminfo']).toString().match(/\d+/)[0]) / 1048576;
+  fs.writeFileSync(config, '[wsl2]\r\nmemory=5GB # mine\r\nswap=1GB\r\n'); execSync('wsl --shutdown'); const small = memGB(); assert(small > 4 && small < 5, small);
+  await w.page.evaluate(() => readMemory()); await w.page.click('#j-new'); assert.match(await w.page.textContent('#m-text'), /can use 5 of/);
+  const top = Number(await w.page.getAttribute('#m-gb', 'max')); assert(top >= 8, top);
+  w.page.once('dialog', (d) => { say('asked: ' + d.message()); d.accept(); });
+  await w.page.fill('#m-gb', String(top)); await shot(w.page, 'memory'); await w.page.click('#m-set'); await w.page.waitForSelector('#m-set', { state: 'hidden', timeout: 180000 });
+  assert(await w.page.isHidden('#m-oops'), await w.page.textContent('#m-oops'));
+  assert.equal(fs.readFileSync(config, 'utf8'), `[wsl2]\r\nmemory=${top}GB # mine\r\nswap=1GB\r\n`); assert.match(fs.readFileSync(config + '.before-ruskin', 'utf8'), /memory=5GB/);
+  const big = memGB(); assert(big > top * 0.93 && big <= top, big); say(`memory in Linux: ${small.toFixed(1)} GB, then ${big.toFixed(1)} of ${top}`);
+
   // Serve and chat: the real RuskInfer explains what is wrong, then a stand-in answers in its place
   const serve = async (model) => { await w.page.click('[data-tab=serve]'); await w.page.click('#s-models .choice:has-text("Other")'); await w.page.fill('#s-other', model); await w.page.click('#s-go'); };
   const chat = async (text) => {

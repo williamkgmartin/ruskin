@@ -7,7 +7,7 @@ const show = (id, on) => { $(id).hidden = !on; };
 
 // ---- setup
 
-const STEPS = { check: [4, 'Preparing'], linux: [10, 'Preparing'], permission: [16, 'Waiting for your permission'], packages: [30, 'Downloading'], test: [92, 'Testing your GPU'] };
+const STEPS = { check: [4, 'Preparing'], linux: [10, 'Preparing'], permission: [16, 'Waiting for your permission. If you see no question, click the shield in the taskbar.'], packages: [30, 'Downloading'], test: [92, 'Testing your GPU'] };
 const setupView = (view) => ['where', 'installing', 'restart', 'failed'].forEach((v) => show(v, v === view));
 
 async function install() {
@@ -255,6 +255,38 @@ function drawServe() {
   show('s-details', !!srv.log.length); $('s-log').textContent = srv.log.join('\n');
 }
 
+// ---- memory: what WSL may use, for training and serving alike
+
+let mem = null, applying = false;
+const idle = () => !pending() && srv.status === 'off' && !starting;
+async function readMemory() {
+  try { mem = await call(['memory']); } catch { return; } // the rest works without it
+  $('m-gb').min = mem.min; $('m-gb').max = Math.max(mem.max, mem.limit); $('m-gb').value = mem.limit;
+  drawMemory();
+}
+function drawMemory() {
+  show('memory', !!mem && mem.max > mem.min);
+  if (!mem) return;
+  const gb = Number($('m-gb').value);
+  $('m-text').textContent = `${gb === mem.limit ? 'Ruskin can use' : 'Let Ruskin use'} ${gb} of ${mem.ram} GB`;
+  $('m-note').textContent = applying ? 'Restarting Linux' : idle() ? `Leaves ${mem.ram - gb} GB for Windows. More is faster.` : 'You can change this when nothing is running.';
+  $('m-gb').disabled = applying || !idle();
+  show('m-set', gb !== mem.limit); $('m-set').disabled = applying || !idle() || gb > mem.max;
+}
+$('m-gb').oninput = () => { show('m-oops', false); drawMemory(); };
+$('m-set').onclick = async () => {
+  const gb = Number($('m-gb').value);
+  show('m-oops', false); applying = true; drawMemory();
+  try {
+    await refresh();
+    const { running } = await call(['memory']);
+    if (idle() && confirm(`Let Linux use up to ${gb} GB? This counts for everything in WSL and restarts it now.` + (running.length ? ` It closes ${running.join(', ')}.` : ''))) {
+      mem = await call(['memory', String(gb)]);
+    }
+  } catch (e) { $('m-oops').textContent = e; show('m-oops', true); }
+  applying = false; drawMemory();
+};
+
 // ---- chat: up to two conversations side by side, the served model and the one it was trained from
 
 let chats = { model: [], base: [] }, sending = null, talkingTo = null;
@@ -319,13 +351,14 @@ $('c-text').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isCo
 
 function go(to) {
   tab = to;
+  if (to !== 'chat') $(to === 'train' ? 'go' : 's-go').parentElement.after($('memory')); // one setting, on both forms
   ['train', 'serve', 'chat'].forEach((t) => { show(t, t === to); document.querySelector(`[data-tab=${t}]`).setAttribute('aria-pressed', t === to); });
   draw(); refresh();
 }
 document.querySelectorAll('[data-tab]').forEach((b) => { b.onclick = () => go(b.dataset.tab); });
 
 function draw() {
-  drawQueue(); drawServe(); drawChat();
+  drawQueue(); drawServe(); drawChat(); drawMemory();
   const a = active(), waiting = jobs.filter((j) => j.status === 'queued').length, on = srv.status !== 'off';
   show('new', current === null); show('job', current !== null);
   $('go').textContent = pending() ? 'Add to queue' : 'Start training';
@@ -353,6 +386,7 @@ async function refresh() {
 async function main() {
   show('setup', false); show('app', true);
   call(['check']).then((c) => { $('gpu').textContent = c.pc.gpu || ""; }).catch(() => {});
+  readMemory();
   await refresh();
   if (active()) { current = active().id; refresh(); }
   if (srv.status === 'off' && pending()) call(['jobs', 'start']).catch(() => {}); // cut off by a restart

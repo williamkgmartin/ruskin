@@ -5,7 +5,7 @@ Read `desktop/HANDOFF.md` first: it explains the design and lists the checks for
 
 ## Where things are
 
-- The app is merged into `claude/eloquent-bell-7ikuaw`, which is up to date with `main` as of 2026-12-31. It is not merged into `main`.
+- The app is merged into `feat/desktop-app`, which is up to date with `main` as of 2026-12-31. It is not merged into `main`.
 - The app installs ruskin 0.2.0 and ruskinfer 0.2.0 (`PACKAGES`, `RUSKIN`, `RUSKINFER` in `setup/src/lib.rs`). 0.2.0 does not
   log `total_steps`, so there is no percentage or time left, and short runs get no "Trained" score. 0.2.1 fixes this but is
   not on PyPI yet. Publishing is the maintainer's decision: ruskinfer first, then ruskin.
@@ -48,13 +48,14 @@ Not done, or not covered:
 
 ## 2. Features proposed for the first release
 
-Not yet approved by the maintainer. In order:
+Only number 3 is approved by the maintainer. In order:
 
 1. **Save the adapter to Windows.** The GGUF stays in the hidden distro; the page has no way to get it out.
 2. **Uninstall that protects work.** It is only a command (`uninstall`) and deletes the distro with every adapter. Offer to
    save them first. There is no Start menu or "Installed apps" entry.
-3. **Memory.** WSL gets half of the PC's RAM by default. `win.rs` reads the RAM size, but nothing uses it. Warn, and explain
-   or offer the `.wslconfig` change: that file affects every distro, and applying it needs `wsl --shutdown`, so always ask.
+3. **Memory (done).** A slider on Train and Serve sets WSL's `memory=` in `.wslconfig`, up to the PC's RAM minus 4 GB. It asks first,
+   names the distros a restart of WSL closes, changes only that line, keeps the first version as `.wslconfig.before-ruskin`, and
+   puts the old file back if Linux does not start. Uninstall leaves the limit as it is.
 4. **Disk and models.** Setup asks for 12 GB; the listed models are 16 to 78 GB. Check before a download, show what is
    stored, allow deleting. Deleting inside WSL does not by itself shrink its disk file on Windows. A model on `C:\` is read
    through a slow path: say so, or copy it in.
@@ -71,6 +72,9 @@ follow "Not verified: needs a real PC" in `HANDOFF.md`. Only Windows can show:
 
 - CUDA in WSL, its limit on pinned memory, and training speed there compared with Linux on the same PC
 - First-time WSL with a GPU. It passed in a VM without one. This works once per PC, so if WSL was never enabled, do it first and keep the logs
+- Whether Windows opens the permission question in front of the app. On GitHub's slow VM it once only blinked in the taskbar
+  (`clean-pc` job, 2026-12-31), so that job can fail without a fault in setup. The app's text points to the shield
+- Windows itself with the memory slider at its end: a browser open, a long run, pinned memory
 - Closing the window, sleep and restart during a long run; the SmartScreen warning
 
 Copy `setup.log`, `events.log`, `enable-wsl.log` and `wsl-error.log` before trying again: setup overwrites some of them.
