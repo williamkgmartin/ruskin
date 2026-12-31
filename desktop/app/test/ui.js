@@ -8,6 +8,7 @@ fs.mkdirSync(tmp + '/bin');
 const fake = execFileSync('python3', ['-c', 'import test_jobs; print(test_jobs.FAKE)'], { cwd: jobsDir }).toString();
 fs.writeFileSync(tmp + '/bin/ruskin', fake, { mode: 0o755 });
 fs.copyFileSync(jobsDir + '/fake_ruskinfer.py', tmp + '/bin/ruskinfer'); fs.chmodSync(tmp + '/bin/ruskinfer', 0o755);
+fs.writeFileSync(tmp + '/bin/python', '#!/bin/sh\nshift 2\nexec "$@"\n', { mode: 0o755 }); // serve.py finds the file for a model's name with it: here the name will do
 const env = { ...process.env, RUSKIN_JOBS: tmp + '/jobs', RUSKIN_BIN: tmp + '/bin', PYTHONDONTWRITEBYTECODE: '1' };
 const rows = (n) => Array.from({ length: n }, (_, i) => JSON.stringify({ prompt: `My order ${i} arrived with a cracked lid. What do I do?`, completion: 'Send us a photo and we’ll post a new lid today.' })).join('\n');
 fs.writeFileSync(tmp + '/support replies.jsonl', '\ufeff' + rows(200) + '\nbroken\n');
