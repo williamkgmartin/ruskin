@@ -19,7 +19,7 @@ fs.writeFileSync(tmp + '/bad.csv', 'a,b\n1,2\n');
   const browser = await chromium.launch(), errors = [], asked = [];
   const page = async (state) => {
     const p = await browser.newPage({ viewport: { width: 1180, height: 860 } });
-    p.setDefaultTimeout(8000); p.on('pageerror', (e) => errors.push(e.message)); p.on('dialog', (d) => { asked.push(d.message()); p.decline ? d.dismiss() : d.accept(); });
+    p.setDefaultTimeout(8000); p.on('pageerror', (e) => errors.push(e.message));
     await p.exposeFunction('backend', async (cmd, a) => {
       if (cmd === 'state') return { dir: 'C:\\Users\\me\\AppData\\Local\\Ruskin', ready: true, resumed: false, update: false, ...state };
       if (cmd !== 'call') return null;
@@ -37,9 +37,11 @@ fs.writeFileSync(tmp + '/bad.csv', 'a,b\n1,2\n');
         c.on('close', (code) => { const v = JSON.parse(out); done(code ? { __error: v.error } : v); });
       });
     });
+    await p.exposeFunction('question', (text) => { asked.push(text); return !p.decline; });
     await p.addInitScript(() => {
+      window.confirm = window.alert = () => { throw new Error('Tauri does not wait for these'); };
       const heard = {}; window.fire = (e, payload) => heard[e]({ payload });
-      window.__TAURI__ = { event: { listen: (e, f) => { heard[e] = f; } }, dialog: { open: async () => window.pickNext },
+      window.__TAURI__ = { event: { listen: (e, f) => { heard[e] = f; } }, dialog: { open: async () => window.pickNext, confirm: (text) => window.question(text) },
         core: { invoke: async (c, a) => { const v = await window.backend(c, a || {}); if (v && v.__error) throw v.__error; return v; } } };
     });
     await p.goto('file://' + here + '/ui/index.html');

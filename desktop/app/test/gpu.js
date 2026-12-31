@@ -25,7 +25,7 @@ const backend = async (cmd, a) => {
   p.setDefaultTimeout(240000); p.on('pageerror', (e) => errors.push(e.message)); p.on('dialog', (d) => { say('asked:', d.message()); d.accept(); });
   await p.exposeFunction('backend', backend);
   await p.addInitScript((file) => {
-    window.__TAURI__ = { event: { listen: () => {} }, dialog: { open: async () => file },
+    window.__TAURI__ = { event: { listen: () => {} }, dialog: { open: async () => file, confirm: async () => true },
       core: { invoke: async (c, a) => { const v = await window.backend(c, a || {}); if (v && v.__error) throw v.__error; return v; } } };
   }, path.resolve(data));
   // The window's own address: RuskInfer answers pages from there, and not one opened from disk

@@ -1,5 +1,7 @@
 'use strict';
-const { invoke } = window.__TAURI__.core, { listen } = window.__TAURI__.event, { open } = window.__TAURI__.dialog;
+const { invoke } = window.__TAURI__.core, { listen } = window.__TAURI__.event, { open, confirm: ask } = window.__TAURI__.dialog;
+// Always `await sure(...)`. Tauri's own window.confirm looks like the browser's but gives a promise, which counts as a yes.
+const sure = (question) => ask(question, { title: 'Ruskin' });
 const $ = (id) => document.getElementById(id);
 const call = (args, input) => invoke('call', { args, input: input === undefined ? null : JSON.stringify(input) });
 const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
@@ -43,7 +45,7 @@ let data = null, jobs = [], current = null, named = false;
 // Training needs the GPU to itself. If serving goes on, the job waits until it stops.
 async function startQueue() {
   if (srv.status !== 'off') {
-    if (!confirm(`Stop serving ${srv.name} and start training?`)) return;
+    if (!await sure(`Stop serving ${srv.name} and start training?`)) return;
     await stopServing();
   }
   await call(['jobs', 'start']);
@@ -125,7 +127,7 @@ function action(j) {
 }
 async function act(j) {
   const [, cmd] = action(j);
-  if (cmd === 'remove' && j.status === 'done' && !confirm(`Delete ${j.name}?`)) return;
+  if (cmd === 'remove' && j.status === 'done' && !await sure(`Delete ${j.name}?`)) return;
   try {
     await call(['jobs', cmd, String(j.id)]);
     if (cmd === 'retry') await startQueue();
@@ -216,7 +218,7 @@ async function startServing(what) {
   if (starting) return;
   serveOops(); starting = true;
   try {
-    if (srv.status !== 'off') { if (!confirm(`Stop serving ${srv.name}?`)) return; await stopServing(); }
+    if (srv.status !== 'off') { if (!await sure(`Stop serving ${srv.name}?`)) return; await stopServing(); }
     const context = $('s-context').value;
     srv = { ...what, status: 'loading', log: [] }; draw();
     srv = await call(['serve', 'set', $('s-port').value], { ...what, preset: picked('s-preset'), context: context ? Number(context) : null });
@@ -280,7 +282,7 @@ $('m-set').onclick = async () => {
   try {
     await refresh();
     const { running } = await call(['memory']);
-    if (idle() && confirm(`Let Linux use up to ${gb} GB? This counts for everything in WSL and restarts it now.` + (running.length ? ` It closes ${running.join(', ')}.` : ''))) {
+    if (idle() && await sure(`Let Linux use up to ${gb} GB? This counts for everything in WSL and restarts it now.` + (running.length ? ` It closes ${running.join(', ')}.` : ''))) {
       mem = await call(['memory', String(gb)]);
     }
   } catch (e) { $('m-oops').textContent = e; show('m-oops', true); }

@@ -34,6 +34,8 @@ RTX 4060 Laptop (8 GB), 32 GB RAM, Qwen4-35B-A3B UD-IQ4_XS, ruskin and ruskinfer
 Fixed on the way, each with a test:
 
 - Serving any model by name (every model in the list, and Chat on a job trained from one) failed: RuskInfer takes files only
+- No question was ever shown: deleting a job, or stopping serving for a training, went ahead at once. Tauri's `confirm()` gives a
+  promise, which counts as a yes. The page now waits for the dialog plugin, and `windows.js` presses the buttons of the real dialog
 - "Off" came about 4 s before the engine had given its memory back, and training started in that time
 - A full disk stopped the queue itself and left the job marked as running
 - Error messages for no GPU memory, too little RAM, a full disk, no internet and a wrong model name

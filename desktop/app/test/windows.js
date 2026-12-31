@@ -17,6 +17,13 @@ async function launch(args = []) {
   }
 }
 async function quit({ app }) { app.kill(); await new Promise((r) => setTimeout(r, 3000)); }
+// Do something that must ask first, and answer the question in Windows' own dialog
+async function answered(answer, act) {
+  const p = spawn('pwsh', ['-NoProfile', '-File', __dirname + '\\answer.ps1', answer]); let text = '';
+  for (const s of [p.stdout, p.stderr]) s.on('data', (d) => { text += d; });
+  const end = new Promise((r) => p.on('close', r)); await act();
+  assert.equal(await end, 0, text); say(`asked: ${text.trim()} -> ${answer}`);
+}
 async function shot(page, name) {
   const text = (await page.screenshot({ type: 'jpeg', quality: 45 })).toString('base64');
   console.log(`PICTURE ${name}`); for (let i = 0; i < text.length; i += 4000) console.log(`B64 ${text.slice(i, i + 4000)}`);
@@ -40,8 +47,9 @@ async function shot(page, name) {
   fs.writeFileSync(config, '[wsl2]\r\nmemory=5GB # mine\r\nswap=1GB\r\n'); execSync('wsl --shutdown'); const small = memGB(); assert(small > 4 && small < 5, small);
   await w.page.evaluate(() => readMemory()); await w.page.click('#j-new'); assert.match(await w.page.textContent('#m-text'), /can use 5 of/);
   const top = Number(await w.page.getAttribute('#m-gb', 'max')); assert(top >= 8, top);
-  w.page.once('dialog', (d) => { say('asked: ' + d.message()); d.accept(); });
-  await w.page.fill('#m-gb', String(top)); await shot(w.page, 'memory'); await w.page.click('#m-set'); await w.page.waitForSelector('#m-set', { state: 'hidden', timeout: 180000 });
+  await w.page.fill('#m-gb', String(top)); await shot(w.page, 'memory');
+  await answered('no', () => w.page.click('#m-set')); await w.page.waitForSelector('#m-set:enabled', { timeout: 60000 }); assert.match(fs.readFileSync(config, 'utf8'), /memory=5GB/);
+  await answered('yes', () => w.page.click('#m-set')); await w.page.waitForSelector('#m-set', { state: 'hidden', timeout: 180000 });
   assert(await w.page.isHidden('#m-oops'), await w.page.textContent('#m-oops'));
   assert.equal(fs.readFileSync(config, 'utf8'), `[wsl2]\r\nmemory=${top}GB # mine\r\nswap=1GB\r\n`); assert.match(fs.readFileSync(config + '.before-ruskin', 'utf8'), /memory=5GB/);
   const big = memGB(); assert(big > top * 0.93 && big <= top, big); say(`memory in Linux: ${small.toFixed(1)} GB, then ${big.toFixed(1)} of ${top}`);
